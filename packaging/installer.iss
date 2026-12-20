@@ -39,7 +39,7 @@ CloseApplications=no
 RestartApplications=no
 
 [Messages]
-WelcomeLabel2=Keyframes+ is a live keyframes editor for the Fusion page.%n%nIt needs DaVinci Resolve Studio 21.1 or later. Resolve can stay open while you install.
+WelcomeLabel2=Keyframes+ is a live keyframes editor for the Fusion page.%n%nIt is made for DaVinci Resolve Studio 21.1 and later. Resolve can stay open while you install.
 SelectTasksDesc=How should the panel start?
 SelectTasksLabel2=Without this option you open the panel yourself on the Fusion page: Workspace > Workflow Integrations > Keyframes+. It closes when Resolve closes.%n%nWith it, a small background process starts with Windows, waits for Resolve and docks the panel over Fusion's Keyframes view every time. You can change this later in the panel's Settings ("Start with Windows").
 FinishedLabel=Open the Fusion page in DaVinci Resolve and choose Workspace > Workflow Integrations > Keyframes+.%n%nOne-time setting: Preferences > System > General > External scripting using: Local (then restart Resolve).
@@ -98,24 +98,6 @@ begin
   Result := ExpandConstant('{userstartup}\Keyframes.lnk');
 end;
 
-{ Resolve writes e.g. "21.1.10010" (21.1.1 build 10) }
-function ResolveVersionOk(var Found: String): Boolean;
-var
-  V, Major, Minor: String;
-  P: Integer;
-begin
-  Result := False;
-  Found := '';
-  if not RegQueryStringValue(HKLM, 'SOFTWARE\Blackmagic Design\DaVinci Resolve', 'Version', V) then exit;
-  Found := V;
-  P := Pos('.', V);
-  if P = 0 then exit;
-  Major := Copy(V, 1, P - 1);
-  V := Copy(V, P + 1, Length(V));
-  Minor := Copy(V, 1, 1);
-  Result := (StrToIntDef(Major, 0) > 21) or ((StrToIntDef(Major, 0) = 21) and (StrToIntDef(Minor, 0) >= 1));
-end;
-
 { the panel's processes: its Electron (main and helpers) and its Python worker and window watcher }
 function PanelPs(Action: String): String;
 begin
@@ -138,21 +120,8 @@ begin
 end;
 
 function InitializeSetup(): Boolean;
-var
-  Ver: String;
 begin
-  Result := False;
-  if not FileExists(ResolveDir() + '\Resolve.exe') then begin
-    MsgBox('DaVinci Resolve Studio was not found in ' + ResolveDir() + '.' + #13#10#13#10 +
-      'The panel needs DaVinci Resolve Studio 21.1 or later, installed in its default folder.', mbCriticalError, MB_OK);
-    exit;
-  end;
-  if (not ResolveVersionOk(Ver)) or (not FileExists(ResolveDir() + '\ResolvePython\ResolvePython.exe')) or
-     (not FileExists(ElectronExe(''))) then begin
-    MsgBox('The panel needs DaVinci Resolve Studio 21.1 or later (found: ' + Ver + ').' + #13#10#13#10 +
-      'Please update Resolve, then run this setup again.', mbCriticalError, MB_OK);
-    exit;
-  end;
+  { no version check: the panel is made for Resolve Studio 21.1+, but older versions may work (Joshua) }
   Result := True;
 end;
 
