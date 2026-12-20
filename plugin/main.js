@@ -168,6 +168,8 @@ function saveFloat() { try { if (win && !docked) { undockedBounds = win.getBound
 // undock (like the native panel's float button): close Fusion's Keyframes view and float freely above Resolve.
 // Opening the Keyframes view again snaps the panel back.
 let sawViewHidden = false;
+// docked: the Keyframes view was closed on the Fusion page and is open again -> the panel zooms to the render range
+let viewWasOn = null, viewPage = '', viewOpened = false;
 ipcMain.handle('kf:setDock', async (_e, on, openView) => {
     docked = !!on;
     applyMode();
@@ -502,6 +504,11 @@ async function dockLoop() {
             if (!win || !docked) throw 0;
             if (r.ok && r.rpid) resolvePid = r.rpid;
             if (r.ok && r.rh) winWatch(r.rh);
+            if (r.ok) {
+                const pg = r.page || 'fusion', on = !!r.visible && pg === 'fusion';
+                if (on && viewWasOn === false && viewPage === 'fusion') viewOpened = true;
+                viewWasOn = on; viewPage = pg;
+            }
             // closed with X: stays closed until the Keyframes view itself is closed (a page switch does not count)
             if (closedUntilHidden) { if (r.ok && !r.visible) closedUntilHidden = false; if (win.isVisible()) win.hide(); win.webContents.send('kf:dockState', { docked, shown: false }); throw 0; }
             if (r.ok && r.page && r.page !== 'fusion') r.visible = false;   // the view only counts on the Fusion page
@@ -542,7 +549,8 @@ async function dockLoop() {
             } else if (win.isVisible() && (!win.isFocused() || (r.ok && !r.visible))) {
                 win.hide();
             }
-            if (win) win.webContents.send('kf:dockState', { docked, visible: !!(r.ok && r.visible), shown: win.isVisible(), err: r.ok ? null : r.err });
+            if (win) win.webContents.send('kf:dockState', { docked, visible: !!(r.ok && r.visible), shown: win.isVisible(), err: r.ok ? null : r.err, opened: viewOpened && win.isVisible() });
+            if (win && win.isVisible()) viewOpened = false;
         } else if (win) {
             const r = await askT('dock', { pids: [process.pid] }, 5000);
             if (r.ok) {

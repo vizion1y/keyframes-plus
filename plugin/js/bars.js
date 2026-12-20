@@ -145,7 +145,7 @@ $('dockBtn').onclick = () => { UI.dock = !UI.dock; save('ui', UI); syncMenu(); a
 // X on the floating window: close it; it comes back docked the next time Fusion's Keyframes view is opened
 $('floatX').onclick = () => { UI.dock = true; save('ui', UI); syncMenu(); applyDock(false); };
 // the main process docks us again when Fusion's Keyframes view is opened while floating
-window.kf.onDocked(() => { UI.dock = true; save('ui', UI); syncMenu(); document.body.classList.remove('undocked'); syncDockBtn(); });
+window.kf.onDocked(() => { fitted = false; UI.dock = true; save('ui', UI); syncMenu(); document.body.classList.remove('undocked'); syncDockBtn(); });
 // resizing the floating window (a transparent frameless window has no native resize border); the main process
 // follows the cursor in screen units, so Windows' display scaling does not matter
 for (const g of document.querySelectorAll('#grips i')) {
@@ -198,6 +198,7 @@ window.kf.onDockState((s) => {
   baseStatus('dock', s.err ? 'dock: ' + s.err : '');
   const was = panelShown; panelShown = s.shown !== false;
   if (panelShown && !was) { tlNow = true; redraw(); }   // back on screen: catch up right away
+  if (s.opened) { fitted = false; redraw(); }   // the Keyframes view was opened again: show the render range (Joshua)
 });
 
 let statusText = '';
