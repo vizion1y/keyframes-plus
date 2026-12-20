@@ -1,36 +1,29 @@
 {{NAME}} {{VERSION}}
 by {{PUBLISHER}}  {{REPO_URL}}
 
-A live keyframes editor for the Fusion page of DaVinci Resolve Studio. It opens as "{{UI_NAME}}" and docks over
-Fusion's own Keyframes view.
+A keyframes editor for the Fusion page in DaVinci Resolve Studio. It docks over Fusion's Keyframes view.
 
 REQUIREMENTS
-- DaVinci Resolve Studio 21.1 or later on Windows 10/11 (64-bit). The free version of Resolve has no Python
-  scripting and no workflow integrations, so the panel cannot run there.
-- Nothing else: the panel uses the Electron and Python that come with Resolve.
+DaVinci Resolve Studio 21.1 or later on Windows 10/11. The free version of Resolve does not include Python
+scripting or Workflow Integrations, which {{UI_NAME}} needs.
 
-ONE-TIME SETTING IN RESOLVE
-Preferences > System > General > External scripting using: Local. Restart Resolve after changing it.
+SETUP
+In Resolve, set Preferences > System > General > External scripting using: Local, then restart Resolve.
 
-OPEN THE PANEL
-Fusion page, then Workspace > Workflow Integrations > {{UI_NAME}}.
-"Start with Windows" (background mode) in the panel's settings keeps it ready between Resolve sessions.
+OPEN
+Open the Keyframes view on the Fusion page, or use Workspace > Workflow Integrations > {{UI_NAME}}.
 
-INSTALL FROM THE ZIP (the installer does all of this for you)
-1. Close the panel.
-2. Copy the folder com.vizion1y.keyframes from the zip into
-   C:\ProgramData\Blackmagic Design\DaVinci Resolve\Support\Workflow Integration Plugins\
-   replacing an older copy.
-3. Restart Resolve.
+INSTALL FROM THE ZIP
+Copy the folder com.vizion1y.keyframes into
+C:\ProgramData\Blackmagic Design\DaVinci Resolve\Support\Workflow Integration Plugins\
+(replace any older copy) and restart Resolve.
 
-WHERE THINGS ARE KEPT
-- Settings: %APPDATA%\vizion1y-keyframes
-- Log for bug reports: %LOCALAPPDATA%\vizion1y-keyframes\worker.log
-- Background mode shortcut: %APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\Keyframes.lnk
+FILES
+Settings: %APPDATA%\vizion1y-keyframes
+Log: %LOCALAPPDATA%\vizion1y-keyframes\worker.log
 
 UNINSTALL
-Use Windows Settings > Apps > Installed apps, or delete the plugin folder, the shortcut above and, if you like,
-the settings and log folders.
+Windows Settings > Apps, or delete the plugin folder.
 
 LICENCES
-See LICENSE.txt for this panel and THIRD-PARTY-NOTICES.txt for koffi (MIT) and the Open Sans font (SIL OFL 1.1).
+LICENSE.txt (MIT) and THIRD-PARTY-NOTICES.txt (koffi, Open Sans).
