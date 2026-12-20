@@ -1,9 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- Closing Resolve no longer pops up the panel with the External scripting hint (background mode)
-
 ## 1.0.1 (2026-12-20)
 
 - Settings shows the version and can check for updates; a daily check puts a small red dot on the gear when a newer version is out
@@ -13,6 +9,7 @@
 - Timeline bars of tools without an end (for example shapes) stop at the render range
 - Row hover highlight clears when the mouse leaves the panel
 - Close panel (in the ••• menu) keeps the panel closed until it is opened again from Workspace > Workflow Integrations or Resolve is restarted
+- Closing Resolve no longer pops up the panel with the External scripting hint (background mode)
 
 ## 1.0.0 (2026-12-20)
 
