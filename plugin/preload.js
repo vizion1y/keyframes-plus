@@ -13,6 +13,9 @@ contextBridge.exposeInMainWorld('kf', {
     onDockState: (fn) => ipcRenderer.on('kf:dockState', (_e, s) => fn(s)),
     onPlace: (fn) => ipcRenderer.on('kf:place', (_e, r) => fn(r)),
     capture: (rects, drag) => ipcRenderer.invoke('kf:capture', rects, drag),
+    version: () => ipcRenderer.invoke('kf:version'),
+    checkUpdate: () => ipcRenderer.invoke('kf:checkUpdate'),
+    openRelease: (url) => ipcRenderer.invoke('kf:openRelease', url),
     greyUi: () => ipcRenderer.invoke('kf:greyUi'),
     onGreyUi: (fn) => ipcRenderer.on('kf:greyUi', (_e, v) => fn(v)),
 });
