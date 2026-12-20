@@ -1,0 +1,2090 @@
+# Keyframes panel - Fusion worker (by vizion1y)
+# External scripting (fusionscript). Talks to the panel over stdin/stdout, one JSON object per line.
+import sys, os, json, time, tempfile, threading
+
+MOD = r"C:\ProgramData\Blackmagic Design\DaVinci Resolve\Support\Developer\Scripting\Modules"
+if MOD not in sys.path:
+    sys.path.append(MOD)
+
+
+_out_lock = threading.Lock()
+
+# a small rotating log, so a bug report has something to look at: %LOCALAPPDATA%\vizion1y-keyframes\worker.log
+try:
+    import logging, logging.handlers
+    _ld = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "vizion1y-keyframes")
+    os.makedirs(_ld, exist_ok=True)
+    _lh = logging.handlers.RotatingFileHandler(os.path.join(_ld, "worker.log"), maxBytes=512 * 1024, backupCount=2, encoding="utf-8")
+    _lh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    log = logging.getLogger("kf")
+    log.addHandler(_lh)
+    log.setLevel(logging.INFO)
+except Exception:
+    import logging
+    log = logging.getLogger("kf")
+    log.addHandler(logging.NullHandler())
+try:
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")   # the panel sends UTF-8 (tool names, expressions)
+except Exception:
+    pass
+
+
+def _finite(o):
+    if isinstance(o, float):
+        return o if o == o and o not in (float("inf"), float("-inf")) else None
+    if isinstance(o, dict):
+        return dict((k, _finite(v)) for k, v in o.items())
+    if isinstance(o, (list, tuple)):
+        return [_finite(v) for v in o]
+    return o
+
+
+def out(o):
+    try:
+        s = json.dumps(o, allow_nan=False) + "\n"
+    except Exception:
+        try:
+            s = json.dumps(_finite(o), allow_nan=False, default=str) + "\n"
+        except Exception as e:
+            s = json.dumps({"id": o.get("id") if isinstance(o, dict) else None, "ok": False, "err": "reply not encodable: %s" % e}) + "\n"
+    with _out_lock:
+        sys.stdout.write(s)
+        sys.stdout.flush()
+
+
+try:
+    import DaVinciResolveScript as dvr
+    resolve = dvr.scriptapp("Resolve")
+    fu = resolve.Fusion() if resolve else None
+    if not fu:
+        raise RuntimeError("scriptapp('Resolve') returned nothing - is External scripting set to Local?")
+except Exception as e:
+    out({"id": 0, "ok": False, "err": "worker init: " + str(e)})
+    log.error("init failed: %s", e)
+    sys.exit(1)
+
+out({"id": 0, "ok": True, "ready": True, "py": sys.version.split()[0]})
+log.info("worker started, pid %d, python %s", os.getpid(), sys.version.split()[0])
+
+def _lua_tmp():
+    d = tempfile.gettempdir()
+    try:
+        d.encode("ascii")
+        return d
+    except UnicodeEncodeError:
+        pass
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(1024)
+        if ctypes.windll.kernel32.GetShortPathNameW(d, buf, 1024):
+            buf.value.encode("ascii")
+            return buf.value
+    except Exception:
+        pass
+    for d2 in (os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "Documents"), os.environ.get("PUBLIC", ""), r"C:\ProgramData"):
+        try:
+            d2.encode("ascii")
+            if d2 and os.path.isdir(d2) and os.access(d2, os.W_OK):
+                return d2
+        except Exception:
+            pass
+    return d
+
+
+TMP = _lua_tmp()
+
+
+def _pid_alive(pid):
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x1000, False, int(pid))   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return ctypes.GetLastError() == 5          # access denied: it exists
+        code = ctypes.c_ulong(0)
+        k.GetExitCodeProcess(h, ctypes.byref(code))
+        k.CloseHandle(h)
+        return code.value == 259                       # STILL_ACTIVE
+    except Exception:
+        return True
+
+
+def _tmp_cleanup(all_old=False):
+    # result files are per worker process (vizion1y_kf_<job>_<pid>.txt[.tmp]): remove ours on a normal exit, and on
+    # start those of workers that are no longer running (main.js may have had to kill one, which skips atexit)
+    import glob, re
+    for f in glob.glob(os.path.join(TMP, "vizion1y_kf_*")):
+        m_ = re.search(r"_(\d+)\.txt", os.path.basename(f))
+        if not m_:
+            continue
+        pid = int(m_.group(1))
+        try:
+            if pid == os.getpid() or (all_old and not _pid_alive(pid)):
+                os.remove(f)
+        except Exception:
+            pass
+
+
+try:
+    import atexit
+    _tmp_cleanup(True)
+    atexit.register(_tmp_cleanup)
+except Exception:
+    pass
+FLAGS_FILE = os.path.join(TMP, "vizion1y_kf_flags_%d.txt" % os.getpid()).replace("\\", "/")
+
+
+def now():
+    return time.perf_counter()
+
+
+class S:
+    comp = None
+    comp_name = None
+    tools = []            # [{name, regid, rows:[{s, label, via, sub}]}] in comp order
+    splines = {}          # spline name -> spline object
+    sent = {}             # spline name -> serialized keys last sent
+    flags = {}            # spline name -> {frame(str): [flag, ...]}
+    flags_pending = set()
+    flags_token = 0
+    flags_wait = None     # (token, names, t0)
+    count_sig = None
+    t_struct = 0.0
+    t_sel = 0.0
+    sel_wait = None       # pending selection read: (token, asked at)
+    t_keys = 0.0
+    t_slow = 0.0
+    t_rr = 0.0
+    t_tl = 0.0
+    tl_sig = None
+    gen = {}              # tool name -> has GlobalIn/GlobalOut (generator extent)
+    cats = {}             # RegID -> registry category (Generator, Transform, Mask, ...)
+    reqimg = {}           # RegID -> ids of required image inputs
+    scan_wait = None      # pending structure read: (token, asked at)
+    tl_wait = None        # pending timeline read: (token, asked at, send even if unchanged)
+    conn = {}             # tool name -> (checked at, required image input connected, source tool names)
+    warm = None           # Keyframes-mode prewarm of the timeline caches: None = not looked yet, {RegID: tool} = to read, True = done
+    warm_wait = None      # pending prewarm pass: (token, asked at)
+    warm_from = 1         # prewarm listing: index in the tool list to go on from (None = listing done)
+    warm_part = {}        # RegID -> (next input index, required image ids so far) of a list read only in part
+    t_warm = 0.0
+    rr_index = 0
+    rr_play = 0
+    playing = False
+    t_comp = 0.0
+    sel = []
+    struct_ver = 0
+    force = True
+    keys_want = {}        # spline name -> True: curves to read by the next keys pass (in order asked)
+    keys_force = set()    # of those, ones sent even if unchanged
+    keys_wait = None      # pending keys pass: (token, names, asked at, kgen)
+    kgen = 0              # bumped by every edit / undo: a keys pass asked before it may hold old keys
+    meta_wait = None      # pending meta pass (tool counts, range, markers): (token, asked at)
+    meta_send = True      # send range + markers with the next meta pass
+    count_adopt = False   # remember the next tool count without rescanning (a rescan is already on its way)
+    t_marks = 0.0
+
+
+def reset():
+    S.comp = None; S.comp_name = None; S.tools = []; S.splines = {}; S.sent = {}; S.flags = {}
+    S.flags_pending = set(); S.flags_wait = None; S.count_sig = None; S.force = True; S.sel = []; S.tl_wait = None; S.gen = {}
+    S.warm = None; S.warm_wait = None; S.scan_wait = None; S.sel_wait = None; S.warm_from = 1; S.warm_part = {}
+    S.keys_want = {}; S.keys_force = set(); S.keys_wait = None; S.meta_wait = None; S.meta_send = True; S.count_adopt = False
+
+
+def attr(o, k):
+    try:
+        return o.GetAttrs(k)
+    except Exception:
+        try:
+            return (o.GetAttrs() or {}).get(k)
+        except Exception:
+            return None
+
+
+_item = {"t": 0.0, "id": None}
+
+
+def current_item_id():
+    # comps of different clips can share the name "Composition 1": use the timeline item's id too
+    t = now()
+    if t - _item["t"] > 0.5:
+        _item["t"] = t
+        try:
+            tl = resolve.GetProjectManager().GetCurrentProject().GetCurrentTimeline()
+            it = tl.GetCurrentVideoItem() if tl else None
+            _item["id"] = it.GetUniqueId() if it else None
+        except Exception:
+            _item["id"] = None
+    return _item["id"]
+
+
+_reconn = {"t": 0.0}
+
+
+def reconnect():
+    # a worker that connected while Resolve was still starting can hold a Fusion object that never gets a comp:
+    # fetch Resolve / Fusion again (at most once a second)
+    global resolve, fu
+    t = now()
+    if t - _reconn["t"] < 1.0:
+        return False
+    _reconn["t"] = t
+    try:
+        r2 = dvr.scriptapp("Resolve")
+        f2 = r2.Fusion() if r2 else None
+        if f2:
+            resolve, fu = r2, f2
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def get_comp():
+    try:
+        c = fu.GetCurrentComp()
+    except Exception:
+        c = None
+    if c is None and reconnect():
+        try:
+            c = fu.GetCurrentComp()
+        except Exception:
+            c = None
+    if c is None:
+        return None
+    nm = "%s|%s" % (attr(c, "COMPS_FileName") or attr(c, "COMPS_Name"), current_item_id())
+    if S.comp is None or nm != S.comp_name:
+        reset()
+        S.comp_name = nm
+    S.comp = c
+    return c
+
+
+# ---------------- structure: which controls are animated ----------------
+def first_output(tool):
+    try:
+        ol = tool.GetOutputList() or {}
+        for k in sorted(ol):
+            return ol[k]
+    except Exception:
+        pass
+    return None
+
+
+def connected_inputs(tool):
+    o = first_output(tool)
+    if o is None:
+        return []
+    try:
+        d = o.GetConnectedInputs() or {}
+        return [d[k] for k in sorted(d)]
+    except Exception:
+        return []
+
+
+
+# ---------------- whole-comp reads in one Lua pass ----------------
+# Asking Fusion about each tool from outside costs a round trip per call (≈0.3 ms × attributes × tools);
+# Lua runs inside Fusion and reads everything at once. Results come back through a temp file with a token.
+_lua_tok = [0]
+LUA_FILES = {}
+
+
+def lua_file(job):
+    if job not in LUA_FILES:
+        LUA_FILES[job] = os.path.join(TMP, "vizion1y_kf_%s_%d.txt" % (job, os.getpid())).replace("\\", "/")
+    return LUA_FILES[job]
+
+
+LUA_TAIL = r"""
+out[#out + 1] = "#token\t%d"
+local f = io.open("%s.tmp", "w")
+if f then f:write(table.concat(out, "\n")) f:close() os.remove("%s") os.rename("%s.tmp", "%s") end
+"""
+
+LUA_HEAD = r"""
+local out = {}
+local function esc(v) return (tostring(v == nil and "" or v):gsub("[\t\r\n]", " ")) end
+local function n1(v) if type(v) == "table" then v = v[1] end if v == nil then return "" end return string.format("%.10g", v) end
+local function sortedvals(tbl) local ks = {} for k in pairs(tbl or {}) do ks[#ks + 1] = k end table.sort(ks) local r = {} for _, k in ipairs(ks) do r[#r + 1] = tbl[k] end return r end
+"""
+
+
+def lua_request(c, job, body):
+    _lua_tok[0] += 1
+    tok = _lua_tok[0]
+    f = lua_file(job)
+    try:
+        os.remove(f)
+    except Exception:
+        pass
+    c.Execute(LUA_HEAD + body + LUA_TAIL % (tok, f, f, f, f))
+    return tok
+
+
+def lua_collect(job, tok):
+    try:
+        with open(lua_file(job), "r", encoding="utf-8", errors="replace") as fh:
+            ls = fh.read().split("\n")
+    except Exception:
+        return None
+    if ls and ls[-1] == "#token\t%d" % tok:
+        return ls[:-1]
+    return None
+
+
+def lua_wait(c, job, body, timeout=5.0):
+    tok = lua_request(c, job, body)
+    t0 = now()
+    while now() - t0 < timeout:
+        r = lua_collect(job, tok)
+        if r is not None:
+            return r
+        time.sleep(0.003)
+    return None
+
+
+SCAN_LUA = r"""
+for _, t in ipairs(sortedvals(comp:GetToolList(false))) do
+  local a = t:GetAttrs()
+  out[#out + 1] = "O\t" .. esc(a.TOOLS_Name) .. "\t" .. esc(a.TOOLS_RegID)
+end
+local function firstout(t) local ol = sortedvals(t:GetOutputList()) return ol[1] end
+for _, s in ipairs(sortedvals(comp:GetToolList(false, "BezierSpline"))) do
+  local sname = s:GetAttrs().TOOLS_Name
+  out[#out + 1] = "S\t" .. esc(sname)
+  local o = firstout(s)
+  for _, inp in ipairs(sortedvals(o and o:GetConnectedInputs() or {})) do
+    local owner = inp:GetTool()
+    local oa = owner:GetAttrs()
+    local ia = inp:GetAttrs()
+    if oa.TOOLB_Visible == false then
+      local oo = firstout(owner)
+      for _, tinp in ipairs(sortedvals(oo and oo:GetConnectedInputs() or {})) do
+        local real = tinp:GetTool()
+        local ra = real:GetAttrs()
+        local ta = tinp:GetAttrs()
+        out[#out + 1] = "V\t" .. esc(ra.TOOLS_Name) .. "\t" .. esc(ra.TOOLS_RegID) .. "\t" .. esc(ta.INPS_ID) .. "\t" .. esc(ta.INPS_Name) ..
+          "\t" .. esc(oa.TOOLS_Name) .. "\t" .. esc(ia.INPS_ID) .. "\t" .. esc(ia.INPS_Name)
+      end
+    else
+      out[#out + 1] = "D\t" .. esc(oa.TOOLS_Name) .. "\t" .. esc(oa.TOOLS_RegID) .. "\t" .. esc(ia.INPS_ID) .. "\t" .. esc(ia.INPS_Name)
+    end
+  end
+end
+"""
+
+TL_LUA = r"""
+-- req (required image inputs per tool type) and gens (generator per tool) are cached by the worker and
+-- injected above this script: reading an input list is by far the most expensive call
+for _, t in ipairs(sortedvals(comp:GetToolList(false))) do
+  local a = t:GetAttrs()
+  if a.TOOLB_Visible ~= false then
+    local rid = a.TOOLS_RegID
+    local gen = gens[a.TOOLS_Name]
+    if gen == nil then gen = t.GlobalOut ~= nil out[#out + 1] = "G\t" .. esc(a.TOOLS_Name) .. "\t" .. (gen and "1" or "0") end
+    local tile = "-"
+    local tc = t.TileColor
+    if type(tc) == "table" and tc.R then tile = n1(tc.R) .. "," .. n1(tc.G) .. "," .. n1(tc.B) end
+    local conn, srcs = "-", {}
+    if not gen then
+      if not req[rid] then
+        req[rid] = {}
+        for _, i in ipairs(sortedvals(t:GetInputList())) do
+          local ia = i:GetAttrs()
+          if ia.INPS_DataType == "Image" and ia.INPB_Required then req[rid][#req[rid] + 1] = ia.INPS_ID end
+        end
+        out[#out + 1] = "R\t" .. esc(rid) .. "\t" .. table.concat(req[rid], ",")
+      end
+      conn = "1"
+      for _, iid in ipairs(req[rid]) do
+        local inp = t[iid]
+        local o = inp and inp:GetConnectedOutput()
+        if o then srcs[#srcs + 1] = esc(o:GetTool():GetAttrs().TOOLS_Name) else conn = "0" end
+      end
+    end
+    local gi, go = "", ""
+    if gen then gi = n1(t:GetInput("GlobalIn")) go = n1(t:GetInput("GlobalOut")) end
+    out[#out + 1] = table.concat({ esc(a.TOOLS_Name), esc(rid), gen and "1" or "0", tile, conn, table.concat(srcs, ","), gi, go,
+      n1(a.TOOLNT_Region_Start), n1(a.TOOLNT_Region_End), n1(a.TOOLNT_EnabledRegion_Start), n1(a.TOOLNT_EnabledRegion_End) }, "\t")
+  end
+end
+"""
+
+
+WARM_LUA = r"""
+-- prewarm for timeline mode, in slices of about 30 ms of Fusion time (it runs on Fusion's thread, so a longer pass
+-- stutters the viewer): the first passes list the tool types whose input list is not cached yet (and which tools
+-- are generators), going on from tool index `from`; later passes read those lists, going on from the input where
+-- the last pass stopped (one Text+ alone has ~300 inputs, ~130 ms)
+local t0 = os.clock()
+local over = function() return os.clock() - t0 > 0.03 end
+if from then
+  local seen = {}
+  local list = sortedvals(comp:GetToolList(false))
+  for k = from, #list do
+    if k > from and over() then out[#out + 1] = "L\t" .. k break end
+    local t = list[k]
+    local a = t:GetAttrs()
+    if a.TOOLB_Visible ~= false then
+      local n, rid = a.TOOLS_Name, a.TOOLS_RegID
+      local gen = gens[n]
+      if gen == nil then gen = t.GlobalOut ~= nil out[#out + 1] = "G\t" .. esc(n) .. "\t" .. (gen and "1" or "0") end
+      if not gen and not req[rid] and not seen[rid] then seen[rid] = true out[#out + 1] = "U\t" .. esc(rid) .. "\t" .. esc(n) end
+    end
+  end
+else
+  local nread, stop = 0, false
+  for rid, n in pairs(todo) do
+    if stop or (nread > 0 and over()) then break end
+    local t = comp:FindTool(n)
+    if t then
+      local p = part[rid]
+      local r = p and p[2] or {}
+      local inputs = sortedvals(t:GetInputList())
+      local done = true
+      for j = p and p[1] or 1, #inputs do
+        if nread > 0 and over() then
+          out[#out + 1] = "P\t" .. esc(rid) .. "\t" .. j .. "\t" .. table.concat(r, ",") done = false stop = true break
+        end
+        nread = nread + 1
+        local ia = inputs[j]:GetAttrs()
+        if ia.INPS_DataType == "Image" and ia.INPB_Required then r[#r + 1] = ia.INPS_ID end
+      end
+      if done then out[#out + 1] = "R\t" .. esc(rid) .. "\t" .. table.concat(r, ",") end
+    else
+      out[#out + 1] = "X\t" .. esc(rid)
+    end
+  end
+end
+"""
+
+
+def warm_script():
+    def q(x):
+        return '"' + str(x).replace('\\', '').replace('"', '') + '"'
+    todo = ",".join("[%s]=%s" % (q(r), q(n)) for r, n in (S.warm if isinstance(S.warm, dict) else {}).items())
+    req = ",".join("[%s]=true" % q(r) for r in S.reqimg)
+    gens = ",".join("[%s]=%s" % (q(n), "true" if v else "false") for n, v in S.gen.items())
+    part = ",".join("[%s]={%d,{%s}}" % (q(r), i, ",".join(q(x) for x in ids)) for r, (i, ids) in S.warm_part.items())
+    frm = "nil" if S.warm_from is None else str(int(S.warm_from))
+    return ("local todo = {%s}\nlocal req = {%s}\nlocal gens = {%s}\nlocal part = {%s}\nlocal from = %s\n"
+            % (todo, req, gens, part, frm)) + WARM_LUA
+
+
+def warm_tick(c, m, t, res):
+    if m.get("busy"):
+        return   # a drag or a slider is running: leave Fusion's thread to the preview
+    # read the expensive timeline facts (input lists per tool type) a slice at a time while Keyframes mode is idle,
+    # then fetch the timeline bars once, so the first switch to Timeline mode shows them right away
+    if S.warm_wait is not None:
+        lines = lua_collect("warm", S.warm_wait[0])
+        if lines is None and t - S.warm_wait[1] < 3.0:
+            return
+        S.warm_wait = None
+        if lines is None:
+            return
+        todo = S.warm if isinstance(S.warm, dict) else {}
+        listing, more = S.warm_from is not None, None
+        for ln in lines:
+            p = ln.split("\t")
+            if p[0] == "U" and len(p) >= 3:
+                todo[p[1]] = p[2]
+            elif p[0] == "R" and len(p) >= 3:
+                S.reqimg[p[1]] = [x for x in p[2].split(",") if x]
+                todo.pop(p[1], None)
+                S.warm_part.pop(p[1], None)
+            elif p[0] == "P" and len(p) >= 4:   # input list read in part: go on from input p[2] next pass
+                S.warm_part[p[1]] = (int(p[2]), [x for x in p[3].split(",") if x])
+            elif p[0] == "L" and len(p) >= 2:   # tool listing cut at the time budget: go on from tool p[1]
+                more = int(p[1])
+            elif p[0] == "X" and len(p) >= 2:
+                todo.pop(p[1], None)   # tool gone: the first timeline pass reads this type itself
+                S.warm_part.pop(p[1], None)
+            elif p[0] == "G" and len(p) >= 3:
+                S.gen[p[1]] = p[2] == "1"
+        if listing:
+            S.warm_from = more
+        S.warm = todo
+        if not todo and S.warm_from is None:
+            S.warm = True
+            if not (m.get("timeline") or m.get("search")) and S.tl_wait is None:
+                S.t_tl = t
+                S.tl_wait = (lua_request(c, "tl", tl_script()), t, True)
+        return
+    if S.warm is True or S.force or m.get("timeline") or m.get("search") or res.get("playing") or S.tl_wait is not None:
+        return
+    if t - S.t_warm > 0.25:
+        S.t_warm = t
+        S.warm_wait = (lua_request(c, "warm", warm_script()), t)
+
+
+def fnum(x):
+    try:
+        return float(x) if x not in ("", None) else None
+    except Exception:
+        return None
+
+
+def tl_script():
+    # the cached tool-type / generator facts, as Lua tables in front of the timeline script
+    def q(x):
+        return '"' + str(x).replace('\\', '').replace('"', '') + '"'
+    req = ",".join("[%s]={%s}" % (q(r), ",".join(q(i) for i in ids)) for r, ids in S.reqimg.items())
+    gens = ",".join("[%s]=%s" % (q(n), "true" if v else "false") for n, v in S.gen.items())
+    return "local req = {%s}\nlocal gens = {%s}\n" % (req, gens) + TL_LUA
+
+
+def parse_timeline(lines):
+    out = []
+    for ln in lines:
+        p = ln.split("\t")
+        if p[0] == "R" and len(p) >= 3:
+            S.reqimg[p[1]] = [x for x in p[2].split(",") if x]
+            continue
+        if p[0] == "G" and len(p) >= 3:
+            S.gen[p[1]] = p[2] == "1"
+            continue
+        if len(p) < 12:
+            continue
+        n, rid, gen = p[0], p[1], p[2] == "1"
+        if rid not in S.cats:
+            try:
+                S.cats[rid] = (fu.GetRegAttrs(rid) or {}).get("REGS_Category")
+            except Exception:
+                S.cats[rid] = None
+        tile = [float(x) for x in p[3].split(",")] if p[3] != "-" else None
+        S.gen[n] = gen
+        out.append({"name": n, "regid": rid, "cat": S.cats[rid], "tile": tile,
+                    "conn": None if gen else p[4] == "1", "src": [x for x in p[5].split(",") if x] if not gen else [],
+                    "gi": fnum(p[6]), "go": fnum(p[7]), "r0": fnum(p[8]), "r1": fnum(p[9]), "e0": fnum(p[10]), "e1": fnum(p[11]),
+                    "gen": gen})
+    return out
+
+
+def scan(c):
+    lines = lua_wait(c, "scan", SCAN_LUA)
+    if lines is not None:
+        return scan_from(c, lines)
+    return scan_slow(c)
+
+
+def cat_of(rid):
+    if rid not in S.cats:
+        try:
+            S.cats[rid] = (fu.GetRegAttrs(rid) or {}).get("REGS_Category")
+        except Exception:
+            S.cats[rid] = None
+    return S.cats[rid]
+
+
+def scan_from(c, lines):
+    order, regids, tools, splines = {}, {}, {}, []
+    sname = None
+    for ln in lines:
+        p = ln.split("\t")
+        if p[0] == "O" and len(p) >= 3:
+            order.setdefault(p[1], len(order)); regids[p[1]] = p[2]
+        elif p[0] == "S" and len(p) >= 2:
+            sname = p[1]; splines.append(sname)
+        elif p[0] == "D" and len(p) >= 5 and sname:
+            tools.setdefault(p[1], {"name": p[1], "regid": p[2], "cat": cat_of(p[2]), "rows": []})
+            tools[p[1]]["rows"].append({"s": sname, "label": p[4] or p[3], "via": None, "sub": None, "own": p[1], "oid": p[3]})
+        elif p[0] == "V" and len(p) >= 8 and sname:
+            tools.setdefault(p[1], {"name": p[1], "regid": p[2], "cat": cat_of(p[2]), "rows": []})
+            tools[p[1]]["rows"].append({"s": sname, "label": p[4] or p[3], "via": p[5], "sub": p[7] or p[6], "own": p[5], "oid": p[6]})
+    # spline objects for reading keys / writing: a fresh lookup by name (a cached object can be stale)
+    S.splines = {}
+    for n in splines:
+        try:
+            sp = c.FindTool(n)
+        except Exception:
+            sp = None
+        if sp is not None:
+            S.splines[n] = sp
+    for n in S.sel:
+        if n in regids and n not in tools:
+            tools[n] = {"name": n, "regid": regids[n], "cat": cat_of(regids[n]), "rows": []}
+    S.tools = sorted(tools.values(), key=lambda t: order.get(t["name"], 1e9))
+    S.struct_ver += 1
+    for n in list(S.sent):
+        if n not in S.splines:
+            S.sent.pop(n, None); S.flags.pop(n, None)
+    S.flags_pending |= set(n for n in S.splines if n not in S.flags)
+
+
+def scan_slow(c):
+    all_tools = c.GetToolList(False) or {}
+    order = {}
+    objs = {}
+    for i, k in enumerate(sorted(all_tools)):
+        t = all_tools[k]
+        n = attr(t, "TOOLS_Name")
+        if n:
+            order[n] = i
+            objs[n] = t
+    try:
+        splines = c.GetToolList(False, "BezierSpline") or {}
+    except Exception:
+        splines = {}
+    if not splines:
+        splines = dict((i, objs[n]) for i, n in enumerate(objs) if attr(objs[n], "TOOLS_RegID") == "BezierSpline")
+    tools = {}
+    S.splines = {}
+    for k in sorted(splines):
+        sp = splines[k]
+        sname = attr(sp, "TOOLS_Name")
+        if not sname:
+            continue
+        S.splines[sname] = sp
+        for inp in connected_inputs(sp):
+            try:
+                owner = inp.GetTool()
+                oname = attr(owner, "TOOLS_Name")
+                ia = inp.GetAttrs() or {}
+            except Exception:
+                continue
+            visible = attr(owner, "TOOLB_Visible")
+            if visible is False:
+                # owner is a modifier (e.g. Path): show under the tool it drives
+                for tinp in connected_inputs(owner):
+                    try:
+                        real = tinp.GetTool()
+                        rname = attr(real, "TOOLS_Name")
+                        ta = tinp.GetAttrs() or {}
+                    except Exception:
+                        continue
+                    tools.setdefault(rname, {"name": rname, "regid": attr(real, "TOOLS_RegID"), "rows": []})
+                    tools[rname]["rows"].append({"s": sname, "label": ta.get("INPS_Name") or ta.get("INPS_ID"),
+                                                 "via": oname, "sub": ia.get("INPS_Name") or ia.get("INPS_ID"),
+                                                 "own": oname, "oid": ia.get("INPS_ID")})
+            else:
+                tools.setdefault(oname, {"name": oname, "regid": attr(owner, "TOOLS_RegID"), "rows": []})
+                tools[oname]["rows"].append({"s": sname, "label": ia.get("INPS_Name") or ia.get("INPS_ID"),
+                                             "via": None, "sub": None, "own": oname, "oid": ia.get("INPS_ID")})
+    # selected tools are listed too, even if not animated
+    for n in S.sel:
+        if n in objs and n not in tools:
+            tools[n] = {"name": n, "regid": attr(objs[n], "TOOLS_RegID"), "rows": []}
+    S.tools = sorted(tools.values(), key=lambda t: order.get(t["name"], 1e9))
+    S.struct_ver += 1
+    for n in list(S.sent):
+        if n not in S.splines:
+            S.sent.pop(n, None); S.flags.pop(n, None)
+    S.flags_pending |= set(n for n in S.splines if n not in S.flags)
+
+
+# Fusion's Python bridge never frees a table it hands to Python: measured in Resolve 21.1.1, one GetKeyFrames() of a
+# 151-key curve keeps ~200 KB, GetToolList(False) ~7 KB, comp GetAttrs() / GetMarkers() ~3 KB, for good. Read on every
+# tick that grew the worker by ~0.5 MB a second (290 MB after a while). So everything the tick reads over and over
+# comes from Lua passes inside Fusion as text (Lua frees its tables), and Python only calls Fusion directly for
+# edits and one-off reads.
+
+KEYS_LUA = r"""
+for _, n in ipairs({%s}) do
+  local s = comp:FindTool(n)
+  if s then
+    local k = s:GetKeyFrames() or {}
+    local ts = {}
+    for t in pairs(k) do if type(t) == "number" then ts[#ts + 1] = t end end
+    table.sort(ts)
+    local row = {"K", n}
+    for _, t in ipairs(ts) do
+      local e = k[t]
+      if type(e) == "table" then
+        local lh, rh = e.LH or {}, e.RH or {}
+        row[#row + 1] = g(t) .. "," .. g(e[1]) .. "," .. g(lh[1]) .. "," .. g(lh[2]) .. "," .. g(rh[1]) .. "," .. g(rh[2])
+      else
+        row[#row + 1] = g(t) .. "," .. g(e)
+      end
+    end
+    out[#out + 1] = table.concat(row, "\t")
+  else
+    out[#out + 1] = "X\t" .. n
+  end
+end
+"""
+
+META_LUA = r"""
+local nt, ns = 0, 0
+for _ in pairs(comp:GetToolList(false) or {}) do nt = nt + 1 end
+for _ in pairs(comp:GetToolList(false, "BezierSpline") or {}) do ns = ns + 1 end
+out[#out + 1] = "C\t" .. nt .. "\t" .. ns
+local a = comp:GetAttrs() or {}
+out[#out + 1] = "R\t" .. g(a.COMPN_GlobalStart) .. "\t" .. g(a.COMPN_GlobalEnd) .. "\t" .. g(a.COMPN_RenderStart) .. "\t" .. g(a.COMPN_RenderEnd)
+for k, v in pairs(comp:GetMarkers() or {}) do
+  if type(v) == "table" then
+    out[#out + 1] = "M\t" .. g(v.time or k) .. "\t" .. g(v.duration or 1) .. "\t" .. esc(v.name) .. "\t" .. esc(v.color)
+  end
+end
+"""
+
+LUA_G = 'local function g(v) if type(v) ~= "number" then return "" end return string.format("%.17g", v) end\n'
+
+
+def num(x):
+    return float(x) if x != "" else None
+
+
+def parse_keys_line(p):
+    ks = []
+    for e in p[2:]:
+        f = e.split(",")
+        if len(f) == 6:
+            ks.append([num(f[0]), num(f[1]), num(f[2]), num(f[3]), num(f[4]), num(f[5])])
+        elif len(f) == 2:
+            ks.append([num(f[0]), num(f[1]), None, None, None, None])
+    return ks
+
+
+def refresh_keys(names, res=None, force=False):
+    # asks for the curves: the next keys pass reads them inside Fusion, a later tick sends what changed
+    for n in names:
+        if n in S.splines:
+            S.keys_want[n] = True
+            if force:
+                S.keys_force.add(n)
+
+
+def keys_tick(c, t, res):
+    if S.keys_wait is not None:
+        tok, names, t0, kg = S.keys_wait
+        lines = lua_collect("keys", tok)
+        if lines is not None and kg != S.kgen:
+            lines = None; t0 = -1e9          # an edit ran meanwhile: these may be the old keys, read again
+        if lines is not None or t - t0 > 2.0:
+            S.keys_wait = None
+            if lines is None:
+                for n in names:
+                    S.keys_want.setdefault(n, True)
+            else:
+                changed = {}
+                for ln in lines:
+                    p = ln.split("\t")
+                    if p[0] != "K" or len(p) < 2 or p[1] not in S.splines:
+                        continue
+                    n = p[1]
+                    ks = parse_keys_line(p)
+                    sig = json.dumps(ks)
+                    if n in S.keys_force or S.sent.get(n) != sig:
+                        S.sent[n] = sig
+                        changed[n] = ks
+                        S.flags_pending.add(n)
+                    S.keys_force.discard(n)
+                if changed:
+                    res.setdefault("keys", {}).update(changed)
+    if S.keys_wait is None and S.keys_want:
+        S.keys_want = {n: True for n in S.keys_want if n in S.splines}
+        names = list(S.keys_want)[:40]
+        for n in names:
+            S.keys_want.pop(n)
+        if names:
+            body = LUA_G + KEYS_LUA % ",".join(json.dumps(n) for n in names)
+            try:
+                S.keys_wait = (lua_request(c, "keys", body), names, t, S.kgen)
+            except Exception:
+                pass
+
+
+# ---------------- flags (Linear / StepIn ...) via Lua, written to a file ----------------
+def request_flags(c):
+    if S.flags_wait is not None or not S.flags_pending:
+        return
+    names = sorted(S.flags_pending)[:40]
+    S.flags_pending -= set(names)
+    S.flags_token += 1
+    tok = S.flags_token
+    lua_names = ",".join('"%s"' % n.replace('"', '') for n in names)
+    lua = (
+        'local out = {} '
+        'for _, n in ipairs({%s}) do '
+        '  local s = comp:FindTool(n) '
+        '  if s then '
+        '    local ok, st = pcall(function() return s:SaveSettings() end) '
+        '    local kf = ok and st and st.Tools and st.Tools[n] and st.Tools[n].KeyFrames '
+        '    if kf then for t, k in pairs(kf) do '
+        '      if type(k) == "table" and type(k.Flags) == "table" then '
+        '        local fl = {} for fk, fv in pairs(k.Flags) do if fv and string.sub(fk, 1, 2) ~= "__" then fl[#fl + 1] = fk end end '
+        '        if #fl > 0 then out[#out + 1] = n .. "\\t" .. string.format("%%.17g", t) .. "\\t" .. table.concat(fl, ",") end '
+        '      end end end '
+        '    out[#out + 1] = n .. "\\t#" '
+        '  end '
+        'end '
+        'out[#out + 1] = "#token\\t%d" '
+        'local f = io.open("%s.tmp", "w") if f then f:write(table.concat(out, "\\n")) f:close() os.remove("%s") os.rename("%s.tmp", "%s") end'
+    ) % (lua_names, tok, FLAGS_FILE, FLAGS_FILE, FLAGS_FILE, FLAGS_FILE)
+    try:
+        c.Execute(lua)
+        S.flags_wait = (tok, names, now())
+    except Exception:
+        pass
+
+
+def collect_flags(res):
+    if S.flags_wait is None:
+        return
+    tok, names, t0 = S.flags_wait
+    try:
+        with open(FLAGS_FILE, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.read().split("\n")
+    except Exception:
+        lines = []
+    if not lines or lines[-1] != "#token\t%d" % tok:
+        if now() - t0 > 2.0:
+            S.flags_wait = None   # give up, retry later
+            S.flags_pending |= set(names)
+        return
+    S.flags_wait = None
+    got = {}
+    for ln in lines[:-1]:
+        p = ln.split("\t")
+        if len(p) == 2 and p[1] == "#":
+            got.setdefault(p[0], {})
+        elif len(p) == 3:
+            try:
+                got.setdefault(p[0], {})[str(float(p[1]))] = p[2].split(",")
+            except Exception:
+                pass
+    for n, fl in got.items():
+        S.flags[n] = fl
+    if got:
+        res.setdefault("flags", {}).update(got)
+
+
+# ---------------- all controls of tools (search, non-animated rows, expressions, modifiers) ----------------
+INPUTS_FILE = os.path.join(TMP, "vizion1y_kf_inputs_%d.txt" % os.getpid()).replace("\\", "/")
+_inp_token = [0]
+
+INPUTS_LUA = r"""
+local want = { %s }
+local all = %s
+local list = {}
+if all then
+  local tl = comp:GetToolList(false)
+  local ks = {} for k in pairs(tl) do ks[#ks + 1] = k end table.sort(ks)
+  for _, k in ipairs(ks) do list[#list + 1] = tl[k] end
+else
+  for _, n in ipairs(want) do local t = comp:FindTool(n) if t then list[#list + 1] = t end end
+end
+local skip = { NestControl = true, SeparatorControl = true, SpacerControl = true, LabelControl = true, ButtonControl = true }
+local function esc(v) return (tostring(v or ""):gsub("[\t\r\n]", " ")) end
+local out = {}
+for _, t in ipairs(list) do
+  local ta = t:GetAttrs()
+  if ta.TOOLB_Visible ~= false then
+    out[#out + 1] = "T\t" .. esc(ta.TOOLS_Name) .. "\t" .. esc(ta.TOOLS_RegID)
+    local il = t:GetInputList() or {}
+    local ks = {} for k in pairs(il) do ks[#ks + 1] = k end table.sort(ks)
+    for _, k in ipairs(ks) do
+      local inp = il[k]
+      local a = inp:GetAttrs()
+      local typ = a.INPS_DataType
+      if (typ == "Number" or typ == "Point") and not a.INPB_Passive and (a.INPS_Name or "") ~= "" and not skip[a.INPID_InputControl or ""] then
+        local cr, cn = "", ""
+        local o = inp:GetConnectedOutput()
+        if o then local ca = o:GetTool():GetAttrs() cr = ca.TOOLS_RegID or "" cn = ca.TOOLS_Name or "" end
+        local ex = ""
+        local okx, e = pcall(function() return inp:GetExpression() end)
+        if okx and e then ex = e end
+        out[#out + 1] = "I\t" .. esc(a.INPS_ID) .. "\t" .. esc(a.INPS_Name) .. "\t" .. typ .. "\t" .. esc(cr) .. "\t" .. esc(cn) .. "\t" .. esc(ex)
+      end
+    end
+  end
+end
+out[#out + 1] = "#token\t%d"
+local f = io.open("%s.tmp", "w")
+if f then f:write(table.concat(out, "\n")) f:close() os.remove("%s") os.rename("%s.tmp", "%s") end
+"""
+
+
+def read_inputs(c, names, all_tools):
+    _inp_token[0] += 1
+    tok = _inp_token[0]
+    lua = INPUTS_LUA % (",".join('"%s"' % n.replace('"', '') for n in (names or [])), "true" if all_tools else "false",
+                        tok, INPUTS_FILE, INPUTS_FILE, INPUTS_FILE, INPUTS_FILE)
+    try:
+        os.remove(INPUTS_FILE)   # never read an answer left over from an earlier run
+    except Exception:
+        pass
+    c.Execute(lua)
+    t0 = now()
+    lines = None
+    while now() - t0 < 3.0:
+        try:
+            with open(INPUTS_FILE, "r", encoding="utf-8", errors="replace") as f:
+                ls = f.read().split("\n")
+            if ls and ls[-1] == "#token\t%d" % tok:
+                lines = ls[:-1]
+                break
+        except Exception:
+            pass
+        time.sleep(0.01)
+    if lines is None:
+        raise RuntimeError("reading controls timed out")
+    tools = []
+    for ln in lines:
+        p = ln.split("\t")
+        if p[0] == "T" and len(p) >= 3:
+            tools.append({"name": p[1], "regid": p[2], "inputs": []})
+        elif p[0] == "I" and len(p) >= 7 and tools:
+            tools[-1]["inputs"].append({"id": p[1], "name": p[2], "type": p[3], "cr": p[4], "cn": p[5], "expr": p[6]})
+    return tools
+
+
+_typeinp = {}
+
+
+def type_inputs(c, regids):
+    # control names are the same for every tool of a type: read one sample tool per type, cache it
+    out = {}
+    for rid in regids:
+        if rid in _typeinp:
+            out[rid] = _typeinp[rid]
+            continue
+        sample = None
+        try:
+            tl = c.GetToolList(False, rid) or {}
+            for k in sorted(tl):
+                sample = attr(tl[k], "TOOLS_Name")
+                if sample:
+                    break
+        except Exception:
+            sample = None
+        if not sample:
+            out[rid] = []
+            continue
+        d = read_inputs(c, [sample], False)
+        names = [{"id": i["id"], "name": i["name"], "type": i["type"]} for i in (d[0]["inputs"] if d else [])]
+        _typeinp[rid] = names
+        out[rid] = names
+    return out
+
+
+def animate(c, tool_name, oid, t):
+    tool = c.FindTool(tool_name)
+    if tool is None:
+        raise RuntimeError("tool not found")
+    inp = getattr(tool, oid, None)
+    dt = attr(inp, "INPS_DataType") if inp is not None else None
+    if dt != "Number":
+        # a BezierSpline animates one number; Points need a path, which this panel does not create
+        raise RuntimeError("only number controls can be animated here (%s is %s)" % (oid, dt or "unknown"))
+    v = tool.GetInput(oid, float(t))
+    # AddModifier keys the current frame with the value there: put the playhead on t for it
+    t_saved = c.CurrentTime
+    moved = abs(t_saved - float(t)) > 1e-9
+    c.StartUndo("Keyframes panel animate")
+    try:
+        if moved:
+            c.CurrentTime = float(t)
+        try:
+            tool.AddModifier(oid, "BezierSpline")
+        finally:
+            if moved:
+                c.CurrentTime = t_saved
+        o = getattr(tool, oid).GetConnectedOutput()
+        sp = o.GetTool() if o else None
+        if sp is None:
+            raise RuntimeError("could not animate " + oid)
+    finally:
+        c.EndUndo(True)
+    S.count_sig = None
+    return {"s": attr(sp, "TOOLS_Name"), "v": v}
+
+
+def unanimate(c, tool_name, oid, t):
+    tool = c.FindTool(tool_name)
+    if tool is None:
+        raise RuntimeError("tool not found")
+    v = tool.GetInput(oid, float(t))
+    c.StartUndo("Keyframes panel unanimate")
+    try:
+        o = getattr(tool, oid).GetConnectedOutput()
+        sp = o.GetTool() if o else None
+        tool.ConnectInput(oid, None)
+        if sp is not None and attr(sp, "TOOLS_RegID") == "BezierSpline":
+            sp.Delete()
+        if v is not None:
+            tool.SetInput(oid, v)
+    finally:
+        c.EndUndo(True)
+    S.count_sig = None
+    return {"v": v}
+
+
+def set_expr(c, tool_name, oid, expr):
+    tool = c.FindTool(tool_name)
+    if tool is None:
+        raise RuntimeError("tool not found")
+    inp = getattr(tool, oid)
+    before = inp.GetExpression() or ""
+    c.StartUndo("Expression")
+    try:
+        inp.SetExpression(expr or "")
+    finally:
+        c.EndUndo(True)
+    return {"before": before, "after": inp.GetExpression() or ""}
+
+
+# ---------------- docking ----------------
+_win = {"hwnd": None, "pid": None}
+
+
+_exe_ok = {}
+
+
+def _is_resolve_window(hh):
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    k = ctypes.windll.kernel32
+    pid = wintypes.DWORD()
+    u.GetWindowThreadProcessId(hh, ctypes.byref(pid))
+    if pid.value in _exe_ok:
+        return _exe_ok[pid.value]
+    ok = False
+    h = k.OpenProcess(0x1000, False, pid.value)
+    if h:
+        buf = ctypes.create_unicode_buffer(1024)
+        n = wintypes.DWORD(1024)
+        if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
+            ok = os.path.basename(buf.value).lower() == "resolve.exe"
+        k.CloseHandle(h)
+    _exe_ok[pid.value] = ok
+    return ok
+
+
+def resolve_window():
+    # Resolve's main window. At startup the splash / project manager also carry the "DaVinci Resolve" title and
+    # get hidden later (an owned panel would then stay hidden too), so only a visible window counts, the largest one.
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    h = _win["hwnd"]
+    if h and u.IsWindow(h) and u.IsWindowVisible(h) and (time.time() - _win.get("t", 0) < 2.0):
+        return h
+    try:
+        u.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        pass
+    found = []
+    def cb(hh, _):
+        if u.IsWindowVisible(hh):
+            n = u.GetWindowTextLengthW(hh)
+            b = ctypes.create_unicode_buffer(n + 1)
+            u.GetWindowTextW(hh, b, n + 1)
+            # the title alone also matches e.g. a browser tab about Resolve: the window must belong to Resolve.exe
+            if b.value.startswith("DaVinci Resolve") and _is_resolve_window(hh):
+                rc = wintypes.RECT()
+                u.GetWindowRect(hh, ctypes.byref(rc))
+                found.append(((rc.right - rc.left) * (rc.bottom - rc.top), hh))
+        return True
+    u.EnumWindows(ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)(cb), 0)
+    _win["t"] = time.time()
+    if found:
+        hh = max(found)[1]
+        _win["hwnd"] = hh
+        pid = wintypes.DWORD()
+        u.GetWindowThreadProcessId(hh, ctypes.byref(pid))
+        _win["pid"] = pid.value
+        return hh
+    _win["hwnd"] = None
+    return None
+
+
+# the Keyframes view object, looked up again only when the comp changes, the view was hidden, or every 5 s: the
+# table GetViewList() hands to Python is never freed (~1.7 KB a call; the dock check runs 10 times a second)
+_kview = {"v": None, "comp": None, "t": 0.0}
+
+
+_VIEWN = ("VIEWN_Left", "VIEWN_Top", "VIEWN_Right", "VIEWN_Bottom")
+
+
+def view_attrs(v, whole):
+    # a view's full GetAttrs() table is never freed either (~0.5 KB a call, and the dock checks run 10-20 times a
+    # second): read the four numbers one by one (no table, ~1.5 ms). While the mouse button is down (a splitter or
+    # the window being dragged) the one-call table is used, so the four edges always come from the same moment.
+    if whole:
+        return v.GetAttrs()
+    a = {}
+    for k in _VIEWN:
+        a[k] = v.GetAttrs(k)
+        if not isinstance(a[k], (int, float)):
+            return None
+    return a
+
+
+def mouse_down():
+    import ctypes
+    return bool(ctypes.windll.user32.GetAsyncKeyState(1) & 0x8000)
+
+
+def keyframes_view(c):
+    v = (c.CurrentFrame.GetViewList() or {}).get("Keyframes")
+    _kview.update(v=v, comp=S.comp_name, t=time.perf_counter())
+    return v
+
+
+def dock_info(c, mypids):
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    r = {"visible": False}
+    h = resolve_window()
+    if not h:
+        return r
+    try:
+        r["visible"] = bool(c.IsViewShowing("Keyframes"))
+    except Exception:
+        r["visible"] = False
+    fg = u.GetForegroundWindow()
+    pid = wintypes.DWORD()
+    u.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+    r["fg"] = pid.value == _win["pid"] or pid.value in (mypids or [])
+    r["minimized"] = bool(u.IsIconic(h))
+    r["rh"] = int(h)
+    r["rpid"] = _win.get("pid")
+    try:
+        r["page"] = resolve.GetCurrentPage()
+    except Exception:
+        r["page"] = None
+    if not r["visible"]:
+        _kview["v"] = None   # shown again it may be another view object
+        return r
+    a = None
+    v = _kview["v"]
+    if v is not None and _kview["comp"] == S.comp_name and time.perf_counter() - _kview["t"] < 5.0:
+        try:
+            a = view_attrs(v, mouse_down())
+        except Exception:
+            a = None
+    if not a or "VIEWN_Left" not in a:
+        v = keyframes_view(c)
+        if v is None:
+            r["visible"] = False
+            return r
+        a = view_attrs(v, mouse_down())
+        if not a:
+            r["visible"] = False
+            return r
+    dpi = 96
+    try:
+        dpi = u.GetDpiForWindow(h)
+    except Exception:
+        pass
+    s = dpi / 96.0
+    # Fusion's view rectangles are screen coordinates (maximized the window sits at 0,0, so it did not show)
+    r["rect"] = {"x": a["VIEWN_Left"] / s, "y": a["VIEWN_Top"] / s,
+                 "w": (a["VIEWN_Right"] - a["VIEWN_Left"] + 1) / s, "h": (a["VIEWN_Bottom"] - a["VIEWN_Top"] + 1) / s}
+    return r
+
+
+# ---- dock watcher: follows the Keyframes view while Resolve's layout changes (splitter drags, window moves).
+# Runs on its own thread with its own scripting connection, so it never waits behind a Fusion read of the main loop.
+# ~1 ms per check: every 8 ms while something moves, every 50 ms when it has been still for a second.
+DW = {"on": False, "th": None}
+
+
+def dock_watch(gen):
+    import ctypes
+    u = ctypes.windll.user32
+    wm = ctypes.windll.winmm
+    r2 = c2 = v = None
+    v_comp = None
+    t_view = 0.0
+    t_ref = 0.0
+    last = None
+    last_down = False
+    t_change = 0.0
+    fine = False
+    s = 1.0
+    try:
+        while DW["on"] and DW.get("gen") == gen:   # switched off and on quickly: the older thread stops
+            t = time.perf_counter()
+            try:
+                if r2 is None:
+                    r2 = dvr.scriptapp("Resolve")
+                if v is None or t - t_ref > 0.5:
+                    # the comp / view objects and the scaling can change: check twice a second. The view list is
+                    # read again only for another comp or every 5 s (its table is never freed, see _kview)
+                    t_ref = t
+                    c2 = r2.Fusion().CurrentComp if r2 else None
+                    ck = attr(c2, "COMPS_FileName") or attr(c2, "COMPS_Name") if c2 else None
+                    if v is None or ck != v_comp or t - t_view > 5.0:
+                        v = (c2.CurrentFrame.GetViewList() or {}).get("Keyframes") if c2 else None
+                        v_comp = ck
+                        t_view = t
+                    h = _win.get("hwnd") or 0
+                    try:
+                        s = (u.GetDpiForWindow(h) if h else 96) / 96.0
+                    except Exception:
+                        s = 1.0
+                if v is not None:
+                    down = bool(u.GetAsyncKeyState(1) & 0x8000)
+                    a = view_attrs(v, down)
+                if v is not None and a:   # no numbers (view closed): skip the sample, the 5 s lookup finds it again
+                    rect = (a["VIEWN_Left"] / s, a["VIEWN_Top"] / s,
+                            (a["VIEWN_Right"] - a["VIEWN_Left"] + 1) / s, (a["VIEWN_Bottom"] - a["VIEWN_Top"] + 1) / s)
+                    # mouse button state: while a splitter / the window is dragged the panel follows the mouse itself
+                    # and uses these samples (sent on every poll while held) to correct it and to see the edge stop
+                    if rect != last or down != last_down or (down and t - t_change < 1.0):
+                        if rect != last:
+                            t_change = t
+                        last = rect
+                        last_down = down
+                        out({"id": None, "ev": "rect", "down": down,
+                             "rect": {"x": rect[0], "y": rect[1], "w": rect[2], "h": rect[3]}})
+            except Exception:
+                r2 = c2 = v = None
+                time.sleep(0.5)
+            moving = t - t_change < 1.0
+            if moving != fine:
+                # Windows sleeps in ~16 ms steps unless asked for 1 ms timing; ask only while following a drag
+                fine = moving
+                (wm.timeBeginPeriod if fine else wm.timeEndPeriod)(1)
+            time.sleep(0.008 if moving else 0.05)
+    finally:
+        if fine:
+            wm.timeEndPeriod(1)
+
+
+def set_dock_watch(on):
+    if on and not DW["on"]:
+        DW["on"] = True
+        DW["gen"] = DW.get("gen", 0) + 1
+        DW["th"] = threading.Thread(target=dock_watch, args=(DW["gen"],), daemon=True)
+        DW["th"].start()
+    elif not on:
+        DW["on"] = False
+
+
+def set_owner(our):
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    h = resolve_window()
+    if not h:
+        raise RuntimeError("Resolve window not found")
+    f = u.SetWindowLongPtrW
+    f.restype = ctypes.c_void_p
+    f.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+    f(wintypes.HWND(int(our)), -8, ctypes.c_void_p(int(h)))   # GWLP_HWNDPARENT = owner
+    g = u.GetWindow
+    g.restype = wintypes.HWND
+    g.argtypes = [wintypes.HWND, ctypes.c_uint]
+    owner = g(wintypes.HWND(int(our)), 4)                       # GW_OWNER
+    return {"owned": bool(owner) and int(owner) == int(h), "rh": int(h)}
+
+
+def plain_window(our):
+    import ctypes
+    from ctypes import wintypes
+    res = {}
+    try:
+        dwm = ctypes.windll.dwmapi
+        h = wintypes.HWND(int(our))
+        v = ctypes.c_int(1)                       # DWMWCP_DONOTROUND
+        res["corners"] = dwm.DwmSetWindowAttribute(h, 33, ctypes.byref(v), 4)
+        b = ctypes.c_uint(0xFFFFFFFE)             # DWMWA_COLOR_NONE: no 1px border
+        res["border"] = dwm.DwmSetWindowAttribute(h, 34, ctypes.byref(b), 4)
+        n = ctypes.c_int(1)                       # DWMNCRP_DISABLED: no non-client shadow
+        res["ncrender"] = dwm.DwmSetWindowAttribute(h, 2, ctypes.byref(n), 4)
+    except Exception as e:
+        res["err"] = str(e)
+    return res
+
+
+# ---------------- commands ----------------
+def marker_colors(ms):
+    # Fusion's comp markers have no colour: it lives on the Resolve markers they come from (timeline markers, or
+    # markers on the comp's clip). Those use another frame base, so the offset is found by matching name + duration.
+    need = [m for m in ms if not m["color"]]
+    if not need:
+        return
+    srcs = []
+    try:
+        tl = resolve.GetProjectManager().GetCurrentProject().GetCurrentTimeline()
+        if tl:
+            srcs.append(tl.GetMarkers() or {})
+            it = tl.GetCurrentVideoItem()
+            if it:
+                srcs.append(it.GetMarkers() or {})
+    except Exception:
+        pass
+    same_len = lambda a, b: a == b or (a <= 1 and b <= 1)   # a single marker is 0 frames in Fusion, 1 in Resolve
+    for src in srcs:
+        rm = {}
+        for k, v in src.items():
+            try:
+                rm[int(round(float(k)))] = v
+            except Exception:
+                pass
+        votes = {}
+        for m in need:
+            for f, v in rm.items():
+                if v.get("name", "") == m["name"] and same_len(float(v.get("duration", 1) or 0), float(m["d"] or 0)):
+                    o = f - int(round(float(m["t"])))
+                    votes[o] = votes.get(o, 0) + 1
+        if not votes:
+            continue
+        off = max(votes, key=votes.get)
+        for m in need:
+            v = rm.get(int(round(float(m["t"]))) + off)
+            if v and not m["color"] and v.get("color"):
+                m["color"] = v["color"]
+        need = [m for m in need if not m["color"]]
+        if not need:
+            break
+    for m in ms:
+        if not m["color"]:
+            m["color"] = "Blue"
+
+
+SEL_LUA = r"""
+for _, t in ipairs(sortedvals(comp:GetToolList(true))) do
+  local n = t:GetAttrs().TOOLS_Name
+  if n then out[#out + 1] = esc(n) end
+end
+"""
+
+
+def apply_sel(sel, res):
+    sel = sorted(sel)   # both ways of reading it give the same list, so switching between them is no change
+    if sel != S.sel:
+        S.sel = sel
+        res["sel"] = sel
+        S.count_sig = None   # selected-but-unanimated tools are listed: rescan
+        S.t_struct = 0.0     # ...right away, in this tick
+
+
+def meta_apply(c, lines, t, res):
+    cs, rng, ms = None, None, []
+    for ln in lines:
+        p = ln.split("\t")
+        if p[0] == "C" and len(p) >= 3:
+            cs = (int(p[1]), int(p[2]))
+        elif p[0] == "R" and len(p) >= 5:
+            rng = [num(x) for x in p[1:5]]
+        elif p[0] == "M" and len(p) >= 5:
+            ms.append({"t": num(p[1]), "d": num(p[2]), "name": p[3], "color": p[4] or None})
+    if cs is not None and S.scan_wait is None:
+        if S.count_adopt:
+            S.count_adopt = False
+            S.count_sig = cs
+        elif cs != S.count_sig:
+            S.count_sig = cs
+            try:
+                S.scan_wait = (lua_request(c, "scan", SCAN_LUA), t)
+            except Exception:
+                scan_slow(c)
+                res["struct"] = S.tools
+    if S.meta_send or t - S.t_marks > 1.0:
+        S.meta_send = False
+        S.t_marks = t
+        if rng is not None:
+            res["range"] = rng
+        ms.sort(key=lambda x: x["t"] if x["t"] is not None else 0)
+        try:
+            marker_colors(ms)
+        except Exception:
+            pass
+        res["markers"] = ms
+
+
+def tick(m, res):
+    t = now()
+    # while Fusion plays every call into it waits for its busy thread (5-50 ms): the comp and its name can't change
+    # without playback stopping, so check them once a second then, and keep the tick to the calls the playhead needs
+    if S.playing and S.comp is not None and t - S.t_comp < 1.0:
+        c = S.comp
+    else:
+        c = get_comp()
+        S.t_comp = t
+    if c is None:
+        S.playing = False
+        res["comp"] = None
+        return
+    res["comp"] = S.comp_name
+    res["time"] = c.CurrentTime
+    try:
+        S.playing = bool(c.IsPlaying())
+        res["playing"] = S.playing
+    except Exception:
+        pass
+    # Fusion's selection, by one Lua pass inside Fusion that a later tick picks up. Read from here it cost a round trip
+    # per selected tool (200 selected = 100-200 ms, longer while Fusion plays), which starved the playhead, and the
+    # tool table GetToolList hands to Python is never freed (see KEYS_LUA).
+    if S.sel_wait is not None:
+        lines = lua_collect("sel", S.sel_wait[0])
+        if lines is not None or t - S.sel_wait[1] > 1.0:   # a pass that never answers is asked again
+            S.sel_wait = None
+            if lines is not None:
+                apply_sel([n for n in lines if n], res)
+    if S.sel_wait is None and (S.force or t - S.t_sel > (0.25 if S.playing else 0.1)):
+        S.t_sel = t
+        try:
+            S.sel_wait = (lua_request(c, "sel", SEL_LUA), t)
+        except Exception:
+            pass
+    # structure: one Lua pass, requested now and picked up by a later tick (never blocks the tick)
+    if S.scan_wait is not None:
+        lines = lua_collect("scan", S.scan_wait[0])
+        if lines is not None or t - S.scan_wait[1] > 3.0:
+            S.scan_wait = None
+            if lines is not None:
+                scan_from(c, lines)
+            else:
+                scan_slow(c)
+            res["struct"] = S.tools
+            fresh = [n for n in S.splines if n not in S.sent]
+            if fresh:
+                refresh_keys(fresh, res)
+    # tool counts (a change starts a rescan), frame range and markers: one Lua pass every half second
+    if S.force:
+        S.meta_send = True
+        S.count_adopt = True     # the rescan below covers it: the next count is only remembered
+        if S.scan_wait is None:
+            try:
+                S.scan_wait = (lua_request(c, "scan", SCAN_LUA), t)
+            except Exception:
+                scan_slow(c)
+                res["struct"] = S.tools
+    if S.meta_wait is not None:
+        lines = lua_collect("meta", S.meta_wait[0])
+        if lines is not None or t - S.meta_wait[1] > 2.0:
+            S.meta_wait = None
+            if lines is not None:
+                meta_apply(c, lines, t, res)
+    if S.meta_wait is None and (S.force or t - S.t_struct > 0.5):
+        S.t_struct = t
+        try:
+            S.meta_wait = (lua_request(c, "meta", LUA_G + META_LUA), t)
+        except Exception:
+            pass
+    visible = [n for n in (m.get("visible") or []) if n in S.splines]
+    if S.force:
+        refresh_keys(list(S.splines), res, force=True)
+    elif S.playing:
+        # playing doesn't change keys, and each curve read waits for Fusion's busy thread: two curves per tick at most
+        # (all of them in one tick held the playhead up to ~170 ms), the visible ones first
+        if t - S.t_keys > 0.1:
+            S.t_keys = t
+            order = visible + [n for n in sorted(S.splines) if n not in visible]
+            if order:
+                k = S.rr_play % len(order)
+                refresh_keys(order[k:k + 2], res)
+                S.rr_play = k + 2
+    elif t - S.t_keys > 0.12:   # visible curves: ~8 reads a second (each curve read is a round trip to Fusion)
+        S.t_keys = t
+        refresh_keys(visible, res)
+        # the rest round-robin, a few per tick
+        others = [n for n in sorted(S.splines) if n not in visible]
+        if others and t - S.t_rr > 0.25:
+            S.t_rr = t
+            k = S.rr_index % len(others)
+            refresh_keys(others[k:k + 8], res)
+            S.rr_index = k + 8
+    if S.force or t - S.t_slow > 1.0:
+        S.t_slow = t
+        try:
+            fps = c.GetPrefs("Comp.FrameFormat.Rate")
+            if fps:
+                res["fps"] = float(fps)
+        except Exception:
+            pass
+    keys_tick(c, t, res)
+    # timeline bars: one Lua pass inside Fusion, requested now and picked up by a later tick (never blocks)
+    if S.tl_wait is not None:
+        lines = lua_collect("tl", S.tl_wait[0])
+        if lines is not None or t - S.tl_wait[1] > 3.0:
+            force_send = S.tl_wait[2]
+            S.tl_wait = None
+            if lines is not None:
+                tl = parse_timeline(lines)
+                sig = json.dumps(tl)
+                if sig != S.tl_sig or force_send:
+                    S.tl_sig = sig
+                    res["tl"] = tl
+    if (m.get("timeline") or m.get("search")) and S.tl_wait is None and (S.force or t - S.t_tl > (1.0 if m.get("timeline") else 2.0) or m.get("tlNow")):
+        S.t_tl = t
+        S.tl_wait = (lua_request(c, "tl", tl_script()), t, bool(m.get("tlNow") or S.force))
+    warm_tick(c, m, t, res)
+    collect_flags(res)
+    request_flags(c)
+    S.force = False
+
+
+def apply_trim(c, m):
+    t = c.FindTool(m["tool"])
+    if t is None:
+        raise RuntimeError("tool not found")
+    if m.get("gen"):
+        t.SetInput("GlobalIn", float(m["s"]))
+        t.SetInput("GlobalOut", float(m["e"]))
+    else:
+        s, e = float(m["s"]), float(m["e"])
+        # untrimmed is stored as +-1e9, an end frame E as E + 0.9999
+        t.SetAttrs({"TOOLNT_EnabledRegion_Start": {1: s}, "TOOLNT_EnabledRegion_End": {1: e if abs(e) >= 1e8 else e + 0.9999}})
+
+
+def set_trim(c, m):
+    # live preview while dragging: no undo entry (the commit on release records the step)
+    c.StartUndo("Keyframes panel trim preview")
+    try:
+        apply_trim(c, m)
+    finally:
+        c.EndUndo(False)
+    S.tl_sig = None
+
+
+# Live preview while dragging (setkeys) and the silent restore before a commit. ACCEPTED EXCEPTION to the
+# "no SetKeyFrames replace mode / DeleteKeyFrames" rule (2026-12-20): these writes run inside
+# EndUndo(False) and leave no undo entry; on release commit() records the net change as one undo-safe step.
+# Never use this path for a final edit.
+def write_keys(c, m):
+    sp = S.splines.get(m["s"])
+    if sp is None:
+        sp = c.FindTool(m["s"])
+        if sp is None:
+            raise RuntimeError("spline %s not found" % m["s"])
+        S.splines[m["s"]] = sp
+    d = {}
+    fl_cache = {}
+    for k in m["keys"]:
+        t, v = float(k[0]), float(k[1])
+        e = {1: v}
+        if k[2] is not None:
+            e["LH"] = {1: float(k[2]), 2: float(k[3])}
+        if k[4] is not None:
+            e["RH"] = {1: float(k[4]), 2: float(k[5])}
+        if len(k) > 6 and k[6]:
+            fl_cache[str(t)] = list(k[6])
+        d[t] = e
+    sp.SetKeyFrames(d, True)
+    after = sorted((sp.GetKeyFrames() or {}).keys())
+    sent = sorted(d.keys())
+    # Fusion's replace mode keeps the spline's earliest key: delete any key that was not sent
+    stray = [t for t in after if not any(abs(t - x) < 1e-6 for x in sent)]
+    for t in stray:
+        try:
+            sp.DeleteKeyFrames(t)
+        except Exception:
+            pass
+    fd = dict((float(k[0]), {1: float(k[1]), "Flags": dict((f, True) for f in k[6] if not str(f).startswith("__"))})
+              for k in m["keys"] if len(k) > 6 and k[6])
+    if fd:
+        sp.SetKeyFrames(fd, False)
+    S.flags[m["s"]] = fl_cache
+
+
+# ---------------- commit: one undoable Fusion step per panel action ----------------
+# Fusion's undo restores adds, value/handle/flag writes (merge) and AdjustKeyFrames moves cleanly, but not deletes
+# or replace writes. So: optionally restore the starting state silently, then express the net change as
+# delete-via-neighbour (moving a key onto another key removes it, undoably), collision-safe moves, then merge writes.
+EPS = 1e-3
+
+
+def key_entry(k):
+    # value + handles only: Fusion ignores Flags in a write that also carries handles
+    e = {1: float(k[2])}
+    if k[3] is not None:
+        e["LH"] = {1: float(k[3]), 2: float(k[4])}
+    if k[5] is not None:
+        e["RH"] = {1: float(k[5]), 2: float(k[6])}
+    return e
+
+
+def flag_entries(final):
+    d = {}
+    for k in final:
+        fl = [f for f in (k[7] or []) if not str(f).startswith("__")]
+        if fl:
+            d[float(k[1])] = {1: float(k[2]), "Flags": dict((f, True) for f in fl)}
+    return d
+
+
+def write_flags(sp, final, at=None):
+    # at: frame -> the time Fusion actually holds for that key (moves can leave it a hair off)
+    d = flag_entries(final)
+    if at:
+        d = dict((at.get(t, t), e) for t, e in d.items())
+    if d:
+        sp.SetKeyFrames(d, False)
+
+
+def cur_times(sp):
+    return sorted((sp.GetKeyFrames() or {}).keys())
+
+
+def move_key(sp, a, b):
+    if abs(a - b) > 1e-9:
+        sp.AdjustKeyFrames(a - EPS, a + EPS, b - a, 0.0, "offset", 0.0, 0.0)
+
+
+def rebuild_spline(c, sp, name, final):
+    # deletes / flag removals: Fusion's undo cannot restore those on a curve, but it restores a deleted and
+    # re-created curve. So replace the whole curve in this undo step: disconnect, delete, create, reconnect.
+    targets = []
+    ol = sp.GetOutputList() or {}
+    for k in sorted(ol):
+        for inp in (ol[k].GetConnectedInputs() or {}).values():
+            try:
+                targets.append((inp.GetTool(), inp.GetAttrs("INPS_ID")))
+            except Exception:
+                pass
+    if not targets:
+        raise RuntimeError("curve %s is not connected" % name)
+    for tool_, iid in targets:
+        tool_.ConnectInput(iid, None)
+    sp.Delete()
+    if not final:
+        S.splines.pop(name, None)      # no keys left: the control is static now
+        return None
+    # AddModifier keys the current frame: put the playhead on a frame that gets a key anyway
+    t_saved = c.CurrentTime
+    first_t = float(sorted(k[1] for k in final)[0])
+    if abs(t_saved - first_t) > 1e-9:
+        c.CurrentTime = first_t
+    try:
+        tool0, id0 = targets[0]
+        tool0.AddModifier(id0, "BezierSpline")
+        nsp = getattr(tool0, id0).GetConnectedOutput().GetTool()
+    finally:
+        if abs(t_saved - first_t) > 1e-9:
+            c.CurrentTime = t_saved
+    nsp.SetAttrs({"TOOLS_Name": name})
+    nsp.SetKeyFrames(dict((float(k[1]), key_entry(k)) for k in final), False)
+    write_flags(nsp, final)
+    for tool_, iid in targets[1:]:
+        tool_.ConnectInput(iid, nsp)
+    S.splines[attr(nsp, "TOOLS_Name") or name] = nsp
+    S.count_sig = None
+    return nsp
+
+
+def commit_spline(c, it):
+    # it: {s, orig: [[uid, t, v, lt, lv, rt, rv, flags]...], final: [[uid|None, t, ...]...]}
+    sp = S.splines.get(it["s"]) or c.FindTool(it["s"])
+    if sp is None:
+        raise RuntimeError("spline %s not found" % it["s"])
+    S.splines[it["s"]] = sp
+    orig = {k[0]: k for k in it["orig"] if k[0] is not None}
+    final = it["final"]
+    fmap = {k[0]: k for k in final if k[0] is not None}
+    gone = [uid for uid in orig if uid not in fmap]
+    lost_flags = [uid for uid, ok in orig.items() if uid in fmap and set(ok[7] or []) - set(fmap[uid][7] or [])]
+    # Fusion cannot change the handles of a key that keeps a flag (a handle write drops the flag, writing the flag
+    # again restores the old handles): such keys need a fresh curve too
+    def hdiff(a, b):
+        return any((x is None) != (y is None) or (x is not None and abs(float(x) - float(y)) > 1e-7) for x, y in zip(a[3:7], b[3:7]))
+    flag_handles = [uid for uid, fk in fmap.items() if uid in orig and [f for f in (fk[7] or []) if not str(f).startswith("__")] and hdiff(orig[uid], fk)]
+    if gone or lost_flags or flag_handles:
+        nsp = rebuild_spline(c, sp, it["s"], final)
+    else:
+        # only moves / adds / value changes: fine-grained and undoable.
+        # Moves go onto free frames only; swaps use a temporary frame.
+        pend = [[orig[uid][1], fk[1]] for uid, fk in fmap.items() if uid in orig and abs(orig[uid][1] - fk[1]) > 1e-9]
+        guard = 0
+        while pend and guard < 1000:
+            guard += 1
+            occ = cur_times(sp)
+            done = False
+            for p in pend:
+                if not any(abs(x - p[1]) < EPS for x in occ):
+                    move_key(sp, p[0], p[1]); pend.remove(p); done = True
+                    break
+            if not done:
+                p = pend[0]
+                tmp = max(occ + [x[1] for x in pend]) + 1000.0 + guard
+                move_key(sp, p[0], tmp); p[0] = tmp
+        # Fusion quirk: writing a key that already exists makes Fusion recalculate the facing handles of its
+        # neighbours from an internal direction, so handle writes on existing keys undo each other. Keys created
+        # fresh (new keys, or a rebuilt curve) are fine. So: if an existing key needs other handles than Fusion
+        # now has (after the moves, which keep the ease on their own), rebuild the curve; otherwise only write
+        # what is new or changed in value.
+        cur = sp.GetKeyFrames() or {}
+        def hclose(e, x, y):
+            if x is None:
+                return not e
+            return bool(e) and abs(e.get(1) - float(x)) <= 1e-4 + 1e-5 * abs(float(x)) and abs(e.get(2) - float(y)) <= 1e-6 + 1e-5 * abs(float(y))
+        # look keys up by nearest time: after AdjustKeyFrames a + (b - a) need not be exactly b, and a write at the
+        # exact frame would then add a near-duplicate key
+        ckeys = sorted(cur.keys())
+        at = {}
+        def held(t):
+            for x in ckeys:
+                if abs(x - t) < 1e-6:
+                    return x
+            return None
+        need_rebuild, d = False, {}
+        for k in final:
+            x = held(float(k[1]))
+            if x is not None:
+                at[float(k[1])] = x
+            e = cur.get(x) if x is not None else None
+            if e is None:
+                d[float(k[1])] = key_entry(k)       # new key: a fresh write is safe
+                continue
+            if not (hclose(e.get("LH"), k[3], k[4]) and hclose(e.get("RH"), k[5], k[6])):
+                need_rebuild = True
+                break
+            if abs((e.get(1) or 0.0) - float(k[2])) > 1e-9:
+                d[x] = {1: float(k[2])}  # value only, handles stay
+        if need_rebuild:
+            nsp = rebuild_spline(c, sp, it["s"], final)
+        else:
+            if d:
+                sp.SetKeyFrames(d, False)
+            # key types: only where they change (every write to an existing key disturbs its neighbours)
+            write_flags(sp, [k for k in final if k[0] is None or k[0] not in orig
+                             or set(k[7] or []) != set(orig[k[0]][7] or [])], at)
+            nsp = sp
+    S.flags[it["s"]] = dict((str(float(k[1])), list(k[7])) for k in final if k[7])
+    S.sent.pop(it["s"], None)
+    S.flags_pending.add(it["s"])
+
+
+def restore_silently(c, items, trims):
+    # bring Fusion back to the state the commit starts from, without an undo entry
+    c.StartUndo("Keyframes panel preview")
+    try:
+        for it in items:
+            write_keys(c, {"s": it["s"], "keys": [[k[1], k[2], k[3], k[4], k[5], k[6], k[7]] for k in it["orig"]]})
+        for tr in trims or []:
+            if tr.get("orig"):
+                o = dict(tr["orig"]); o["tool"] = tr["tool"]
+                apply_trim(c, o)
+    finally:
+        c.EndUndo(False)
+
+
+def fingerprint(c, items, trims):
+    # what a commit may change, read back from Fusion: the curves (keys, handles, where they are connected) and the
+    # trims. Compared before and after a failed commit, it tells whether Fusion really changed (then the step is undone)
+    fp = []
+    for it in items:
+        sp = c.FindTool(it["s"])
+        if sp is None:
+            fp.append((it["s"], None))
+            continue
+        try:
+            kf = sp.GetKeyFrames() or {}
+            keys = sorted((float(t), repr(v)) for t, v in kf.items())
+        except Exception:
+            keys = None
+        try:
+            ol = sp.GetOutputList() or {}
+            conn = sorted(str(i.GetAttrs("INPS_ID")) for k in ol for i in (ol[k].GetConnectedInputs() or {}).values())
+        except Exception:
+            conn = None
+        fp.append((it["s"], keys, conn))
+    for tr in trims:
+        t = c.FindTool(tr["tool"])
+        if t is None:
+            fp.append((tr["tool"], None))
+            continue
+        try:
+            fp.append((tr["tool"], repr(t.GetAttrs("TOOLNT_EnabledRegion_Start")), repr(t.GetAttrs("TOOLNT_EnabledRegion_End")),
+                       repr(t.GetInput("GlobalIn")), repr(t.GetInput("GlobalOut"))))
+        except Exception:
+            fp.append((tr["tool"], "?"))
+    return fp
+
+
+def commit(c, m):
+    items, trims = m.get("items") or [], m.get("trims") or []
+    if m.get("restore"):
+        restore_silently(c, items, trims)
+    try:
+        before = fingerprint(c, items, trims)
+    except Exception:
+        before = None
+    c.StartUndo(m.get("name") or "Keyframes")
+    try:
+        for tr in trims:
+            apply_trim(c, tr)
+        for it in items:
+            commit_spline(c, it)
+    except Exception as e:
+        # a half-done step (e.g. a curve deleted but not re-created) must not stay: close it and undo it
+        c.EndUndo(True)
+        rolled = False
+        # undo only what this step provably changed: if that can't be told, undoing could hit the user's previous step
+        try:
+            changed = before is not None and fingerprint(c, items, trims) != before
+        except Exception:
+            changed = False
+        if changed:
+            try:
+                c.Undo(1)
+                rolled = True
+            except Exception:
+                pass
+        S.sent = {}; S.flags_pending |= set(S.splines); S.count_sig = None; S.tl_sig = None
+        raise RuntimeError(str(e) + (" (undone)" if rolled else ""))
+    c.EndUndo(True)
+    S.tl_sig = None
+
+
+EDIT_CMDS = ("setkeys", "commit", "settrim", "animate", "setexpr", "rename")
+
+
+def handle(m):
+    cmd = m.get("cmd")
+    res = {}
+    if cmd == "tick":
+        tick(m, res)
+        return res
+    if cmd in EDIT_CMDS or cmd in ("undo", "redo", "resync"):
+        S.kgen += 1   # a keys pass already asked for may read the curves from before this
+    if cmd == "resync":
+        for n in m.get("names") or []:
+            S.sent.pop(n, None)
+            S.flags_pending.add(n)
+        return res
+    # window commands (pure Win32) work without a comp, e.g. on other pages
+    if cmd == "plain":
+        return plain_window(m["hwnd"])
+    if cmd == "passkey":
+        # a Resolve shortcut pressed while the panel has focus (Ctrl+S, Shift+1..9 page switches): give Resolve the
+        # focus and type the same key there. Modifiers the user still holds stay as they are; missing ones are added.
+        import ctypes
+        u = ctypes.windll.user32
+        vk = int(m["vk"])
+        if not (0x30 <= vk <= 0x5A):
+            raise RuntimeError("key not allowed")
+        m2 = dict(m); m2["cmd"] = "focusResolve"
+        r = handle(m2)
+        time.sleep(0.03)
+        pressed = []
+        for mod, want in ((0x11, m.get("ctrl")), (0x10, m.get("shift"))):
+            if want and not (u.GetAsyncKeyState(mod) & 0x8000):
+                u.keybd_event(mod, 0, 0, 0); pressed.append(mod)
+        u.keybd_event(vk, 0, 0, 0)
+        u.keybd_event(vk, 0, 2, 0)
+        for mod in reversed(pressed):
+            u.keybd_event(mod, 0, 2, 0)
+        return {"done": True, "focus": r}
+    if cmd == "focusResolve":
+        import ctypes
+        u = ctypes.windll.user32
+        k = ctypes.windll.kernel32
+        h = resolve_window()
+        if not h:
+            return {"done": False}
+        fg = u.GetForegroundWindow()
+        fg_thread = u.GetWindowThreadProcessId(fg, None)
+        me = k.GetCurrentThreadId()
+        target = u.GetWindowThreadProcessId(h, None)
+        u.AttachThreadInput(me, fg_thread, True)
+        u.AttachThreadInput(target, fg_thread, True)
+        ok = u.SetForegroundWindow(h)
+        u.SetFocus(h)
+        u.AttachThreadInput(target, fg_thread, False)
+        u.AttachThreadInput(me, fg_thread, False)
+        return {"done": bool(ok), "now": u.GetForegroundWindow() == h}
+    if cmd == "winrect":
+        # visible rectangle of our window as Windows draws it (without invisible borders), in DIPs
+        import ctypes
+        from ctypes import wintypes
+        h = wintypes.HWND(int(m["hwnd"]))
+        rc = wintypes.RECT()
+        ok = ctypes.windll.dwmapi.DwmGetWindowAttribute(h, 9, ctypes.byref(rc), ctypes.sizeof(rc)) == 0   # EXTENDED_FRAME_BOUNDS
+        if not ok:
+            ctypes.windll.user32.GetWindowRect(h, ctypes.byref(rc))
+        dpi = 96
+        try:
+            dpi = ctypes.windll.user32.GetDpiForWindow(h) or 96
+        except Exception:
+            pass
+        sc = dpi / 96.0
+        return {"x": rc.left / sc, "y": rc.top / sc, "w": (rc.right - rc.left) / sc, "h": (rc.bottom - rc.top) / sc}
+    if cmd == "own":
+        return set_owner(m["hwnd"])
+    if cmd == "redrawframe":
+        # Windows paints a classic caption into the frameless panel window when it is activated or deactivated
+        # (WM_NCACTIVATE). The docked window is transparent and covers the display, so that caption stayed visible
+        # over Resolve's title bar. A full redraw of the window paints it away.
+        import ctypes
+        from ctypes import wintypes
+        ctypes.windll.user32.RedrawWindow(wintypes.HWND(int(m["hwnd"])), None, None, 0x0001 | 0x0400 | 0x0080 | 0x0100)
+        return {"done": True}
+    if cmd == "zorder":
+        # keep the panel directly above Resolve's main window: below the Console and Resolve's other floating
+        # windows, like a real part of the main window
+        import ctypes
+        u = ctypes.windll.user32
+        rh = resolve_window()
+        me = int(m["hwnd"])
+        if not rh:
+            return {"done": False}
+        above = u.GetWindow(rh, 3)          # GW_HWNDPREV: the window right above the main window
+        if above and int(above) == me:
+            return {"done": True, "moved": False}
+        u.SetWindowPos(me, above or 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0200)   # NOSIZE|NOMOVE|NOACTIVATE|NOOWNERZORDER
+        return {"done": True, "moved": True}
+    if cmd in EDIT_CMDS:
+        _item["t"] = 0.0   # edits look at the current clip now, not at the 0.5 s cached one
+    c = get_comp()
+    if c is None:
+        raise RuntimeError("no current comp")
+    # edits carry the comp they were made in: curve names repeat across comps, so never write into another one
+    if cmd in EDIT_CMDS and (not m.get("comp") or m.get("comp") != S.comp_name):
+        raise RuntimeError("the comp changed, edit not applied")
+    if cmd == "showview":
+        # open / close one of Fusion's own views (Keyframes, Spline, ...)
+        c.Execute('comp:DoAction("Fusion_View_Show", {view = "%s", show = %s})' % (str(m["view"]).replace('"', ""), "true" if m.get("show") else "false"))
+        return {"done": True}
+    if cmd == "dock":
+        return dock_info(c, m.get("pids"))
+    if cmd == "setkeys":
+        # Fusion's undo does not restore scripted replace/delete cleanly, so the panel keeps its own
+        # undo history; EndUndo(False) keeps the change but leaves no broken entry in Fusion's stack
+        c.StartUndo("Keyframes panel")
+        try:
+            for w in m["writes"]:
+                write_keys(c, w)
+        finally:
+            c.EndUndo(False)
+        return res
+    if cmd == "inputs":
+        return {"tools": read_inputs(c, m.get("tools"), bool(m.get("all")))}
+    if cmd == "typeinputs":
+        return {"types": type_inputs(c, m.get("regids") or [])}
+    if cmd == "animate":
+        return animate(c, m["tool"], m["oid"], m["t"])
+    if cmd == "setexpr":
+        return set_expr(c, m["tool"], m["oid"], m.get("expr", ""))
+    if cmd == "commit":
+        commit(c, m)
+        return res
+    if cmd == "settrim":
+        for w in m["writes"]:
+            set_trim(c, w)
+        return res
+    if cmd == "values":
+        t = float(m["t"])
+        out_ = []
+        for it in m.get("items") or []:
+            try:
+                tool = c.FindTool(it["own"])
+                out_.append(tool.GetInput(it["oid"], t) if tool is not None else None)
+            except Exception:
+                out_.append(None)
+        return {"values": out_}
+    if cmd == "value":
+        tool = c.FindTool(m["own"])
+        if tool is None:
+            raise RuntimeError("tool not found")
+        return {"v": tool.GetInput(m["oid"], float(m["t"]))}
+    if cmd == "play":
+        playing = bool(c.IsPlaying())
+        if playing:
+            c.Stop()
+        else:
+            c.Play(bool(m.get("reverse")))
+            S.play_dir = -1 if m.get("reverse") else 1
+        return {"playing": not playing}
+    if cmd == "transport":   # J / K / L: dir -1 play reverse, 0 stop, 1 play forward
+        d = int(m.get("dir") or 0)
+        playing = bool(c.IsPlaying())
+        if d == 0:
+            if playing:
+                c.Stop()
+            return {"playing": False}
+        if playing and getattr(S, "play_dir", 0) == d:
+            return {"playing": True}
+        if playing:
+            c.Stop()
+        c.Play(d < 0)
+        S.play_dir = d
+        return {"playing": True}
+    if cmd == "settime":
+        c.CurrentTime = float(m["t"])
+        return res
+    if cmd == "undo" or cmd == "redo":
+        if cmd == "undo":
+            c.Undo(1)
+        else:
+            c.Redo(1)
+        S.sent = {}
+        S.flags_pending |= set(S.splines)
+        S.count_sig = None
+        S.tl_sig = None
+        return res
+    if cmd == "selectmany":
+        names = m.get("tools") or []
+        tools = [c.FindTool(n) for n in names]
+        tools = [t for t in tools if t is not None]
+        ok = False
+        try:
+            fv = c.CurrentFrame.FlowView
+            fv.Select()                      # clear
+            for t in tools:
+                fv.Select(t, True)
+            ok = True
+        except Exception:
+            ok = False
+        if tools:
+            c.SetActiveTool(tools[-1])
+        return {"flow": ok}
+    if cmd == "rename":
+        t = c.FindTool(m["old"])
+        if t is None:
+            raise RuntimeError("tool not found")
+        c.StartUndo("Rename")
+        try:
+            t.SetAttrs({"TOOLS_Name": m["new"]})
+        finally:
+            c.EndUndo(True)
+        new = attr(t, "TOOLS_Name")
+        # names are cached in several places: rescan everything
+        S.count_sig = None
+        S.tl_sig = None
+        S.conn.pop(m["old"], None)
+        S.gen.pop(m["old"], None)
+        return {"name": new}
+    if cmd == "dockwatch":
+        set_dock_watch(bool(m.get("on")))
+        return {}
+    if cmd == "select":
+        t = c.FindTool(m["tool"])
+        if t is not None:
+            c.SetActiveTool(t)
+        return res
+    raise RuntimeError("unknown cmd " + str(cmd))
+
+
+_logged = {}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        m = json.loads(line)
+    except Exception:
+        continue
+    t0 = now()
+    try:
+        r = handle(m)
+        if not isinstance(r, dict):
+            r = {"value": r}
+        r["ok"] = True
+    except Exception as e:
+        r = {"ok": False, "err": str(e)}
+        key = (m.get("cmd"), str(e))
+        nlog = _logged.get(key)
+        if nlog is None or now() - nlog[0] > 60.0:
+            # the same failure is written at most once a minute (with how often it happened), a traceback only the first time
+            cnt = nlog[1] if nlog else 0
+            if nlog is None and m.get("cmd") not in ("tick", "dock"):
+                log.exception("%s failed", m.get("cmd"))
+            else:
+                log.warning("%s failed: %s%s", m.get("cmd"), e, (" (%d more times)" % cnt) if cnt else "")
+            _logged[key] = [now(), 0]
+        else:
+            nlog[1] += 1
+    r["id"] = m.get("id")
+    r["pyms"] = (now() - t0) * 1000.0
+    out(r)

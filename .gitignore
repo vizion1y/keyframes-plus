@@ -1,0 +1,11 @@
+# build output
+packaging/out/
+*.zip
+*.exe
+# Python / logs / OS
+__pycache__/
+*.pyc
+*.log
+Thumbs.db
+desktop.ini
+.DS_Store

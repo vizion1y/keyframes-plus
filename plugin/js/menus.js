@@ -1,0 +1,247 @@
+// Keyframes panel (by vizion1y) - Right-click menus, settings window, focus handling
+// loaded in order by index.html; all files share one scope
+'use strict';
+
+// ---------------- right-click menu ----------------
+const cmenu = $('cmenu');
+function keyLabel(a) { return (BIND[a] || []).join(' / '); }
+// hover tips show the current (custom) shortcuts
+const TIPS = {
+  fit: ['Fit', 'fit'], bEase: ['Ease', 'ease'], bStretch: ['Time Stretch', 'stretch'],
+  modeBtn: ['Toggle Timeline Mode', 'mode'],
+};
+function syncTips() {
+  for (const el in TIPS) { const [t, a] = TIPS[el], k = keyLabel(a), n = $(el); if (n) n.title = k ? `${t}  (${k})` : t; }
+}
+function openCtx(items, x, y) {
+  cmenu.innerHTML = items.map((it, i) => it === '-' ? '<div class="msep"></div>'
+    : `<div class="mi${it.dis ? ' dis' : ''}${it.on ? ' on' : ''}" data-i="${i}">${it.label}<span class="sc">${it.key || ''}</span></div>`).join('');
+  cmenu._items = items;
+  cmenu.classList.add('open');
+  const r = cmenu.getBoundingClientRect();
+  cmenu.style.left = Math.max(2 - OX, Math.min(x - OX, SW() - r.width - 2)) + 'px';
+  cmenu.style.top = Math.max(2 - OY, Math.min(y - OY, SH() - r.height - 2)) + 'px';
+}
+function closeCtx() { cmenu.classList.remove('open'); }
+cmenu.addEventListener('mousedown', (e) => e.stopPropagation());
+cmenu.addEventListener('click', (e) => {
+  const el = e.target.closest('.mi'); if (!el || el.classList.contains('dis')) return;
+  const it = cmenu._items[Number(el.dataset.i)]; closeCtx(); if (it && it.fn) it.fn();
+});
+document.addEventListener('mousedown', (e) => { if (!cmenu.contains(e.target)) closeCtx(); });
+cv.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  const r = cv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  const ri = rowAtY(y), row = ri >= 0 ? rows[ri] : null;
+  if (x < V.LW) {
+    const items = [];
+    if (row && !rowSel.has(rowKey(row))) { rowSel = new Set([rowKey(row)]); rowAnchor = ri; if (row.type === 'ctrl') focusS = row.r.s; redraw(); }
+    if (row) {
+      items.push({ label: 'Select keys of selected rows', fn: () => { sel.clear(); for (const r2 of rows) if (rowSel.has(rowKey(r2))) for (const s2 of splinesOfRow(r2)) for (const k of M.keys[s2] || []) sel.add(id(s2, k.t)); redraw(); } });
+      items.push({ label: 'Paste at playhead into selected rows', key: keyLabel('paste'), fn: () => pasteKeys(), dis: !clip });
+      items.push({ label: 'Select tool in Fusion', fn: () => syncFusionSelection() });
+      if (row.type === 'ctrl' && !row.r.s && row.r.kind !== 'mod') items.push({ label: row.r.kind === 'expr' ? 'Edit expression…' : 'Add expression…', fn: () => setTimeout(() => editExpr(row), 0) });
+      if (row.type === 'ctrl' && row.r.kind === 'static') items.push({ label: 'Animate (key at playhead)', fn: () => animateRow(row) });
+      if (row.type === 'tool') items.push({ label: 'Rename', key: keyLabel('rename'), fn: () => setTimeout(() => startRename(row), 0) });
+      if (row.type === 'ctrl') {
+        const ctls = rows.filter((r2) => r2.type === 'ctrl' && rowSel.has(rowKey(r2)));
+        const list = ctls.length ? ctls : [row];
+        const on = !ctlHidden(row.tool, row.r);
+        items.push({ label: on ? 'Hide' : 'Unhide', fn: () => { for (const c2 of list) { const k = ctlKey(c2.tool, c2.r); if (on) hidCtl.add(k); else hidCtl.delete(k); } saveHid(); if (on) rowSel.clear(); buildRows(); redraw(); } });
+      }
+      if (row.type === 'tool') {
+        const names = rows.filter((r2) => r2.type === 'tool' && rowSel.has(rowKey(r2))).map((r2) => r2.tool.name);
+        const on = !shy.has(row.tool.name);
+        items.push({ label: on ? 'Hide' : 'Unhide', fn: () => { for (const n of names.length ? names : [row.tool.name]) { if (on) shy.add(n); else shy.delete(n); } saveShy(); if (on) rowSel.clear(); buildRows(); redraw(); } });
+      }
+      if (row.type === 'tool' || !isTL()) items.push({ label: isTL() ? 'Stagger selected tools…' : 'Stagger selected rows…', fn: () => stagger(e.clientX, e.clientY), dis: staggerCount() < 2 });
+      if (row.type === 'tool' && row.tl) {
+        // the selected tools when this row is one of them, otherwise just this tool
+        const tn = rowSel.has(rowKey(row)) ? shownSel().filter((k) => k.startsWith('tool:')).map((k) => k.slice(5)) : [row.tool.name];
+        items.push({ label: 'Reset trim', fn: () => resetTrim(tn) });
+      }
+      {
+        // multi-selection: act on all selected tools, otherwise on this one
+        const selTools = [...new Set(rows.filter((r2) => rowSel.has(rowKey(r2))).map((r2) => r2.tool.name))];
+        if (selTools.length > 1) {
+          const open = selTools.some((n) => !expanded[n]);
+          items.push({ label: open ? 'Expand selected' : 'Collapse selected', key: keyLabel('expand'), fn: () => toggleExpand() });
+        } else if (row.type === 'tool') items.push({ label: expanded[row.tool.name] ? 'Collapse' : 'Expand', key: keyLabel('expand'), fn: () => { expanded[row.tool.name] = !expanded[row.tool.name]; save('expanded', expanded); buildRows(); redraw(); } });
+      }
+      items.push('-');
+    }
+    items.push({ label: 'Animated controls only', key: keyLabel('reveal'), on: !!reveal, fn: () => ACTIONS.reveal() });
+    items.push('-');
+    items.push({ label: 'Expand all', fn: () => { for (const t of M.tools) if (t.rows.length) expanded[t.name] = true; save('expanded', expanded); buildRows(); redraw(); } });
+    items.push({ label: 'Collapse all', fn: () => { for (const t of M.tools) expanded[t.name] = false; save('expanded', expanded); buildRows(); redraw(); } });
+    openCtx(items, e.clientX, e.clientY); return;
+  }
+  // right-click on a key that is not selected selects it (like a normal click)
+  if (isTL() && row && row.type === 'tool' && row.tl && barHit(row, x)) {
+    if (!rowSel.has(rowKey(row))) { rowSel = new Set([rowKey(row)]); rowAnchor = ri; redraw(); }
+    const names = shownSel().filter((k) => k.startsWith('tool:')).map((k) => k.slice(5));
+    openCtx([{ label: 'Reset trim', fn: () => resetTrim(names) },
+      { label: 'Stagger selected tools…', fn: () => stagger(e.clientX, e.clientY), dis: names.length < 2 },
+      { label: 'Zoom to selection', key: keyLabel('zoomSel'), fn: () => zoomToSelection() }], e.clientX, e.clientY);
+    return;
+  }
+  const atT = Math.round(tOf(x));
+  const atTarget = !row ? null : row.type === 'ctrl' ? (row.r.s ? { s: row.r.s } : { staticRow: row }) : { tool: row.tool.name };
+  const hit = hitKey(x, y);
+  if (hit && !hit.ids.every((x2) => sel.has(x2))) { sel.clear(); hit.ids.forEach((x2) => sel.add(x2)); if (hit.row.type === 'ctrl') focusS = hit.row.r.s; redraw(); }
+  const none = !sel.size;
+  const kt = row ? keyTargets(row) : [];
+  const kl = kt.length > 1 ? ` (${kt.length} properties)` : '';
+  openCtx([
+    { label: 'Add keyframe' + kl, fn: () => addKeysAt(atT, kt), dis: !kt.length },
+    '-',
+    { label: 'Smooth', key: keyLabel('smooth'), fn: () => setInterp('smooth'), dis: none },
+    { label: 'Flatten', key: keyLabel('flat'), fn: () => setInterp('flat'), dis: none },
+    { label: 'Linear', key: keyLabel('linear'), fn: () => setInterp('linear'), dis: none },
+    { label: 'Step in', fn: () => setInterp('hold'), dis: none },
+    { label: 'Step out', fn: () => setInterp('holdOut'), dis: none },
+    '-',
+    { label: 'Copy', key: keyLabel('copy'), fn: () => copyKeys(), dis: none },
+    { label: 'Paste here (frame ' + atT + ')', fn: () => pasteKeys(atT, atTarget), dis: !clip },
+    { label: 'Paste at playhead', key: keyLabel('paste'), fn: () => pasteKeys(), dis: !clip },
+    { label: 'Delete', key: keyLabel('del'), fn: () => deleteSelected(), dis: none },
+    '-',
+    { label: 'Ease…', key: keyLabel('ease'), fn: () => { if (!UI.ease) toggleEase(); }, dis: none },
+    { label: 'Time stretch', key: keyLabel('stretch'), on: !!UI.stretch, fn: () => toggleStretch() },
+    { label: 'Reverse', key: keyLabel('reverse'), fn: () => reverseKeys(), dis: sel.size < 2 },
+    { label: 'Zoom to selection', key: keyLabel('zoomSel'), fn: () => zoomToSelection() },
+  ], e.clientX, e.clientY);
+});
+
+// ---------------- settings ----------------
+let recording = null;
+const setp = $('settings');
+const KEY_GROUPS = [
+  ['Keys', ['smooth', 'flat', 'linear', 'hold', 'ease', 'reverse', 'stretch', 'del', 'copy', 'paste']],
+  ['Edit', ['undo', 'redo', 'all', 'deselect', 'rename']],
+  ['Playback & navigation', ['play', 'playRev', 'shuttleRev', 'stop', 'shuttleFwd', 'prevFrame', 'nextFrame', 'goStart', 'goEnd', 'prevKey', 'nextKey', 'nudgeL', 'nudgeR', 'nudgeL10', 'nudgeR10']],
+  ['View', ['fit', 'zoomSel', 'mode', 'snap', 'search', 'reveal', 'expand']],
+  ['Rows', ['rowUp', 'rowDown', 'rowUpExt', 'rowDownExt', 'rowTop', 'rowBottom', 'rowTopExt', 'rowBottomExt']],
+];
+function renderSettings() {
+  const opt = (k, label, hint) => `<label class="srow" title="${hint || ''}"><span>${label}</span><input type="checkbox" data-o="${k}" ${UI[k] ? 'checked' : ''}></label>`;
+  let h = '<div class="shead">Settings<span class="sx" id="sclose">✕</span></div><div class="sbody">';
+  h += '<div class="ssec">Display</div>';
+  h += `<div class="srow"><span>Skin</span><select id="skin">${SKIN_ORDER.filter((k) => SKINS[k]).map((k) => `<option value="${k}" ${(UI.skin || 'resolve') === k ? 'selected' : ''}>${SKINS[k].name}</option>`).join('')}</select></div>`;
+  // accent for every skin: the slashed swatch keeps the skin's own colour, then presets, then your own colour (opens the picker)
+  const U = isHex(UI.accent) ? UI.accent.toLowerCase() : '', custom = U && !Object.values(ACCENTS).includes(U), pick = U || accentOf(UI.skin) || C.accent;
+  if ((UI.skin || 'resolve') === 'resolve' || (SKINS[UI.skin] || {}).followsResolve) h += `<div class="srow" title="Resolve > Preferences > UI: gray background"><span>Resolve UI</span><select id="resolveUi">${[['', 'Auto'], ['default', 'Default'], ['grey', 'Grey']].map(([v, l]) => `<option value="${v}" ${(UI.resolveUi || '') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>`;
+  h += `<div class="srow"><span>Accent</span><span class="swatches"><i class="sw none ${U ? '' : 'on'}" data-acc="none" title="Skin default"></i>` +
+    Object.entries(ACCENTS).map(([k, c]) => `<i class="sw ${U === c ? 'on' : ''}" data-acc="${c}" style="background:${c}" title="${k[0].toUpperCase() + k.slice(1)}"></i>`).join('') +
+    `<label class="sw custom ${custom ? 'on' : ''}" title="Custom" style="${custom ? 'background:' + U : ''}"><input type="color" id="accPick" value="${pick}"></label></span></div>`;
+  h += `<label class="srow"><span>Tint selected rows</span><input type="checkbox" id="selTint" ${UI.selTint ? 'checked' : ''}></label>`;
+  h += `<div class="srow"><span>Key size</span><select id="ksize">${['S', 'M', 'L', 'XL'].map((v) => `<option ${UI.keySize === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>`;
+  h += opt('miniCurves', 'Mini curves');
+  h += '<div class="ssec">Playback</div>';
+  h += opt('follow', 'Follow playhead');
+  h += '<div class="ssec">Window</div>';
+  h += opt('hoverFocus', 'Focus follows mouse');
+  h += `<label class="srow" title="Docks whenever Resolve opens"><span>Start with Windows (background)</span><input type="checkbox" id="bgmode" ${bgOn ? 'checked' : ''}></label>`;
+  h += '<div class="ssec">Shortcuts<span class="sreset" id="kreset">Reset</span></div>';
+  const listed = new Set(KEY_GROUPS.flatMap((g) => g[1]));
+  const groups = KEY_GROUPS.concat([['Other', Object.keys(ACTION_NAMES).filter((a) => !listed.has(a))]]);
+  for (const [gname, acts] of groups) {
+    const list = acts.filter((a) => ACTION_NAMES[a]);
+    if (!list.length) continue;
+    h += `<div class="ssub">${gname}</div>`;
+    for (const a of list) {
+      const chips = BIND[a].map((c, i) => `<span class="chip">${c}<b data-a="${a}" data-i="${i}">×</b></span>`).join('');
+      h += `<div class="srow"><span>${ACTION_NAMES[a]}</span><span class="chips">${chips || (recording === a ? '' : '<span class="chip none">–</span>')}` +
+        `<span class="chip add ${recording === a ? 'rec' : ''}" data-rec="${a}">${recording === a ? 'press keys…' : '+'}</span></span></div>`;
+    }
+  }
+  h += '</div>';
+  const sb = setp.querySelector('.sbody'), st = sb ? sb.scrollTop : 0;
+  setp.innerHTML = h;
+  setp.querySelector('.sbody').scrollTop = st;
+}
+let bgOn = false;
+function openSettings() {
+  closeMenu(); renderSettings(); setp.classList.add('open');
+  window.kf.bgGet().then((v) => { bgOn = !!v; const c = document.getElementById('bgmode'); if (c) c.checked = bgOn; });
+}
+function closeSettings() { recording = null; setp.classList.remove('open'); }
+$('gear').onclick = () => (setp.classList.contains('open') ? closeSettings() : openSettings());
+// a click anywhere else in the panel closes the settings too
+document.addEventListener('mousedown', (e) => { if (setp.classList.contains('open') && !setp.contains(e.target) && !$('gear').contains(e.target)) closeSettings(); });
+setp.addEventListener('click', (e) => {
+  const t = e.target;
+  if (t.id === 'sclose') { closeSettings(); return; }
+  if (t.id === 'kreset') { for (const k in DEFAULT_KEYS) BIND[k] = DEFAULT_KEYS[k].slice(); save('keys', BIND); renderSettings(); syncTips(); return; }
+  if (t.dataset.rec) { recording = recording === t.dataset.rec ? null : t.dataset.rec; renderSettings(); return; }
+  if (t.dataset.a) { BIND[t.dataset.a].splice(Number(t.dataset.i), 1); save('keys', BIND); renderSettings(); syncTips(); }
+  if (t.dataset.acc) setAccent(t.dataset.acc);
+});
+function setAccent(c) {   // 'none' = the skin's own accent
+  UI.accent = c === 'none' ? '' : c; save('ui', UI); applySkin(UI.skin); renderSettings();
+}
+// the colour picker previews live while it is open and is kept when it closes
+setp.addEventListener('input', (e) => {
+  if (e.target.id !== 'accPick') return;
+  UI.accent = e.target.value; applySkin(UI.skin);
+  const sw = e.target.parentElement; sw.style.background = e.target.value;
+});
+setp.addEventListener('change', (e) => {
+  const t = e.target;
+  if (t.id === 'bgmode') { window.kf.bgSet(t.checked).then((v) => { bgOn = !!v; t.checked = bgOn; }); return; }
+  if (t.id === 'skin') { UI.skin = t.value; save('ui', UI); applySkin(UI.skin); renderSettings(); return; }
+  if (t.id === 'accPick') { setAccent(t.value); return; }
+  if (t.id === 'resolveUi') { UI.resolveUi = t.value; save('ui', UI); applySkin(UI.skin); return; }
+  if (t.id === 'selTint') { UI.selTint = t.checked; save('ui', UI); applySkin(UI.skin); return; }
+  if (t.id === 'ksize') { UI.keySize = t.value; applyKeySize(); }
+  else if (t.dataset.o) {
+    UI[t.dataset.o] = t.checked;
+    if (t.dataset.o === 'hoverFocus') window.kf.hoverFocus(UI.hoverFocus);
+  }
+  save('ui', UI); buildRows(); redraw();
+});
+window.addEventListener('keydown', (e) => {
+  if (!recording) return;
+  e.preventDefault(); e.stopPropagation();
+  if (e.key === 'Escape') { recording = null; renderSettings(); return; }
+  if (resolveKey(e)) { showWarn('Ctrl+S saves the project in Resolve'); return; }
+  const c = comboOf(e); if (!c) return;
+  for (const a in BIND) if (a !== recording && BIND[a].includes(c)) {   // a combo belongs to one action: say which one lost it
+    BIND[a] = BIND[a].filter((x) => x !== c); showWarn(`${c} was moved from “${ACTION_NAMES[a] || a}”`);
+  }
+  BIND[recording].push(c); recording = null; save('keys', BIND); renderSettings(); syncTips();
+}, true);
+
+// ---------------- close popups on any click outside the panel ----------------
+// a click in Resolve or anywhere else on screen takes focus from the panel: close menus, settings and the key box.
+// The native colour dialog also takes focus, so the settings stay open while it is up.
+let pickerOpen = false;
+setp.addEventListener('click', (e) => { if (e.target.id === 'accPick') pickerOpen = true; });
+window.addEventListener('focus', () => { pickerOpen = false; });
+window.addEventListener('blur', () => {
+  if (pickerOpen) return;
+  closeCtx(); closeMenu();
+  if (setp.classList.contains('open')) closeSettings();
+  kedit.hidden = true;
+});
+
+// ---------------- focus follows the mouse ----------------
+// the main process releases focus to Resolve when the cursor leaves the panel, unless we are busy
+let lastBusy = null;
+setInterval(() => {
+  const typing = typingIn(document.activeElement);   // a text field keeps focus; a used slider or checkbox does not
+  const b = !!(mouseDown || act || easeAct || recording || typing || menu.classList.contains('open') || cmenu.classList.contains('open') || setp.classList.contains('open'));
+  if (b !== lastBusy) { lastBusy = b; window.kf.busy(b); }
+}, 80);
+let mouseDown = false;
+window.addEventListener('mousedown', () => { mouseDown = true; if (lastBusy !== true) { lastBusy = true; window.kf.busy(true); } }, true);
+window.addEventListener('mouseup', () => { mouseDown = false; }, true);
+window.addEventListener('mousemove', (e) => { if (!e.buttons) mouseDown = false; }, true);
+document.documentElement.addEventListener('mouseenter', () => { if (UI.hoverFocus) window.kf.focus(true); });
+window.kf.hoverFocus(!!UI.hoverFocus);
+
+syncTips();
+window.addEventListener('resize', resize);
+resize();
+applyDock(false);   // startup: do not open or close anything in Fusion
+loop();

@@ -1,0 +1,6 @@
+{
+    "name": "vizion1y-keyframes",
+    "version": "0.1.0",
+    "description": "Live keyframes editor for the Fusion page (by vizion1y)",
+    "main": "main.js"
+}

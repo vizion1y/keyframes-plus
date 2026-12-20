@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<BlackmagicDesign>
+    <Plugin>
+        <Id>com.vizion1y.keyframes</Id>
+        <Name>Keyframes+</Name>
+        <Version>0.1</Version>
+        <Description>Live keyframes editor for the Fusion page (by vizion1y)</Description>
+        <FilePath>main.js</FilePath>
+    </Plugin>
+</BlackmagicDesign>
