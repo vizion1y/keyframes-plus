@@ -8,6 +8,7 @@
 - Ctrl+Space, Shift+Space and Ctrl+Shift+Space go to Resolve (Fusion's Select Tool and Select Action)
 - Timeline bars of tools without an end (for example shapes) stop at the render range
 - Row hover highlight clears when the mouse leaves the panel
+- Close panel (in the ••• menu) keeps the panel closed until it is opened again from Workspace > Workflow Integrations or Resolve is restarted
 
 ## 1.0.0 (2026-12-20)
 

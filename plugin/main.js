@@ -245,7 +245,8 @@ ipcMain.handle('kf:resize', (_e, dir) => {
         win.setBounds(b);
     }, 16);
 });
-// standalone: closing only hides the panel until the native Keyframes view is closed and opened again
+// standalone: 'Close panel' keeps the panel closed until it is opened from Workspace > Workflow Integrations
+// (second-instance) or Resolve starts again; opening the Keyframes view does not bring it back
 let closedUntilHidden = false;
 ipcMain.handle('kf:close', () => { if (STANDALONE) { closedUntilHidden = true; if (win) win.hide(); } else app.quit(); });
 // focus follows the mouse: Resolve only shows its tooltips (and takes its shortcuts) while it is the active window
@@ -534,7 +535,7 @@ async function dockLoop() {
                 viewWasOn = on; viewPage = pg;
             }
             // closed with X: stays closed until the Keyframes view itself is closed (a page switch does not count)
-            if (closedUntilHidden) { if (r.ok && !r.visible) closedUntilHidden = false; if (win.isVisible()) win.hide(); win.webContents.send('kf:dockState', { docked, shown: false }); throw 0; }
+            if (closedUntilHidden) { if (win.isVisible()) win.hide(); win.webContents.send('kf:dockState', { docked, shown: false }); throw 0; }
             if (r.ok && r.page && r.page !== 'fusion') r.visible = false;   // the view only counts on the Fusion page
             if (r.ok && r.rh && r.rh !== ownedTo) await ensureOwned(r.rh);
             if (!win || !docked) throw 0;
@@ -581,7 +582,7 @@ async function dockLoop() {
                 if (r.rpid) resolvePid = r.rpid;
                 if (r.rh && r.rh !== ownedTo) await ensureOwned(r.rh);
                 if (!r.visible) sawViewHidden = true;
-                else if (sawViewHidden) {
+                else if (sawViewHidden && !closedUntilHidden) {
                     // the user opened Fusion's Keyframes view again: snap back
                     saveFloat(); docked = true; closedUntilHidden = false; applyMode(); lastB = ''; winB = null;
                     win.webContents.send('kf:docked', true);
