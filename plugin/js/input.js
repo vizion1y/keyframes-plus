@@ -56,7 +56,7 @@ cv.addEventListener('mousedown', (e) => {
     const row = rows[i];
     if (row.type === 'ctrl') focusS = row.r.s;
     if (x > V.LW - NAV_W - 2 && navClick(row, x)) { redraw(); return; }
-    if (row.type === 'tool' && x < 24) {
+    if (row.type === 'tool' && x < 24 && row.canOpen) {
       // click: this tool, or all selected tools when it is part of a multi-selection; Ctrl/Alt+click: all tools
       const selTools = new Set(rows.filter((r2) => rowSel.has(rowKey(r2))).map((r2) => r2.tool.name));
       const scope = (e.ctrlKey || e.altKey) ? rows.filter((r2) => r2.type === 'tool').map((r2) => r2.tool.name)
