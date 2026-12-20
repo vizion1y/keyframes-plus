@@ -3,7 +3,7 @@
 A live keyframes editor for the Fusion page of DaVinci Resolve Studio. It docks exactly over Fusion's own
 Keyframes view and looks and behaves like Resolve, with the things the built-in view is missing.
 
-<!-- screenshot of the panel goes here: docs/panel.png -->
+![Keyframes+ docked over the Keyframes view on the Fusion page](docs/panel.png)
 
 ## Features
 

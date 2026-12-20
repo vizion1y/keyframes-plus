@@ -85,6 +85,15 @@ function deleteSelected() {
 }
 
 // ---------------- view ----------------
+// the comp's render range (in / out), falling back to the global range
+function fitRender() {
+  const a = M.range[2] != null ? M.range[2] : M.range[0] != null ? M.range[0] : 0;
+  const b = M.range[3] != null ? M.range[3] : M.range[1] != null ? M.range[1] : 100;
+  const span = Math.max(10, b - a + 1);
+  V.ppf = Math.max(0.05, (TW() - 30) / span);
+  V.f0 = a - 15 / V.ppf;
+  redraw();
+}
 function fit() {
   const a = M.range[0] != null ? M.range[0] : 0, b = M.range[1] != null ? M.range[1] : 100;
   const span = Math.max(10, b - a + 1);

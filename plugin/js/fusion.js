@@ -61,7 +61,8 @@ function applyTick(r) {
     // drop selection entries whose keys no longer exist
     for (const x of [...sel]) { const [s, t] = splitId(x); if (!(M.keys[s] || []).some((k) => k.t === t)) sel.delete(x); }
   }
-  if (!fitted && M.range[0] != null && W > 0) { if (!restoreView()) fit(); fitted = true; dirty = true; }
+  // opening the panel or switching comps always shows the render range; only the vertical scroll is kept
+  if (!fitted && M.range[0] != null && W > 0) { const y0 = restoreView() ? V.y0 : 0; fitRender(); V.y0 = y0; fitted = true; dirty = true; }
   baseStatus('tick', '');
   if (dirty) redraw();
 }
