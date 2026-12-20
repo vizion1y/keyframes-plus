@@ -201,7 +201,7 @@ function draw() {
     if (dim) ctx.globalAlpha = C.dimAlpha || 0.45;
     ctx.font = FONT; ctx.textBaseline = 'middle';
     if (row.type === 'tool') {
-      if (true) {
+      if (row.canOpen) {
         ctx.fillStyle = C.nameDim; ctx.beginPath();
         if (expanded[row.tool.name]) { ctx.moveTo(10, cy - 2); ctx.lineTo(18, cy - 2); ctx.lineTo(14, cy + 3); }
         else { ctx.moveTo(12, cy - 4); ctx.lineTo(17, cy); ctx.lineTo(12, cy + 4); }

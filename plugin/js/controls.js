@@ -60,7 +60,8 @@ setInterval(async () => {
     for (let i = i0; i < i1; i++) {
       const row = rows[i]; if (row.type !== 'tool') continue;
       const n = row.tool.name;
-      if (!(expanded[n] || q)) continue;
+      // a collapsed tool without animated controls: read its inputs once, so its arrow shows only if it has something to open
+      if (!(expanded[n] || q)) { if (!row.canOpen && !INP[n]) need.push(n); continue; }
       const e = INP[n];
       if (!e || now - e.at > 4000) need.push(n);
     }

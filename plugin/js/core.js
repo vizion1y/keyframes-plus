@@ -205,6 +205,14 @@ function ctrlRowsFor(tool, q) {
   for (const r of anim) if (!used.has(r) && match(r.label)) out.push({ type: 'ctrl', tool, r });
   return UI.showShy ? out : out.filter((c2) => !ctlHidden(tool, c2.r));
 }
+// the expand arrow only where expanding shows something (Joshua): shown animated controls, every tool while
+// non-animated controls are listed, otherwise whatever the tool's read inputs give (expressions, modifiers)
+function canOpen(tool, ctrls) {
+  if (ctrls && ctrls.length) return true;
+  if ((tool.rows || []).some((r) => UI.showShy || !ctlHidden(tool, r))) return true;
+  if (UI.nonAnim) return true;
+  return !!(INP[tool.name] && ctrlRowsFor(tool, '').length);
+}
 // keys of tools that are no longer listed (other selection, filter) stop being selected
 // the selected rows that are listed right now (a search or filter only hides rows; their selection stays)
 function shownSel() { const ks = new Set(rows.map(rowKey)); return [...rowSel].filter((k) => ks.has(k)); }
@@ -266,12 +274,12 @@ function buildRowsInner() {
       const nameHit = tool.name.toLowerCase().includes(q);
       const ctrls = ctrlRowsFor(tool, nameHit ? '' : q);
       if (!nameHit && !ctrls.length) continue;
-      rows.push({ type: 'tool', tool, tl, open: ctrls.length > 0 });
+      rows.push({ type: 'tool', tool, tl, open: ctrls.length > 0, canOpen: canOpen(tool, ctrls) });
       for (const c2 of ctrls) rows.push(c2);
       continue;
     }
     const ctrls = expanded[tool.name] ? ctrlRowsFor(tool, '') : [];
-    rows.push({ type: 'tool', tool, tl, open: ctrls.length > 0 });   // open: its control rows follow (no arrows on the tool row then)
+    rows.push({ type: 'tool', tool, tl, open: ctrls.length > 0, canOpen: canOpen(tool, ctrls) });   // open: its control rows follow (no arrows on the tool row then)
     for (const c2 of ctrls) rows.push(c2);
   }
   pruneSel();
