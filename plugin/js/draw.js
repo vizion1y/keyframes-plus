@@ -482,6 +482,9 @@ function regionOf(e, seen) {
       r = [Math.max(r[0], sr[0]), Math.min(r[1], sr[1])];
     }
   } else r = [e.r0, Math.floor(e.r1)];
+  // an open-ended extent (+-1e9, e.g. sEllipse) is drawn only across the render range, like Fusion's own bars
+  if (M.range[2] != null && r[0] <= -1e8) r = [M.range[2], r[1]];
+  if (M.range[3] != null && r[1] >= 1e8) r = [r[0], M.range[3]];
   regCache[e.name] = r;
   return r;
 }

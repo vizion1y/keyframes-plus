@@ -34,7 +34,7 @@ function applyTick(r) {
   }
   if (r.sel) M.sel = r.sel;
   if (r.struct) M.tools = r.struct;
-  if (r.range && JSON.stringify(r.range) !== JSON.stringify(M.range)) { M.range = r.range; dirty = true; }
+  if (r.range && JSON.stringify(r.range) !== JSON.stringify(M.range)) { M.range = r.range; regCache = null; dirty = true; }
   if (r.markers && JSON.stringify(r.markers) !== JSON.stringify(M.markers)) { M.markers = r.markers; dirty = true; }
   let tlChanged = false;
   if (r.tl && !(act && act.type === 'trim') && performance.now() - lastTrimLocal > 500 && !pendTrim.size && !trimWriting) { M.tl = r.tl; tlChanged = true; regCache = null; }

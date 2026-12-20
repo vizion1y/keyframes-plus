@@ -337,6 +337,8 @@ function setIgnore(on) {
     if (!win || on === ignoring) return;
     ignoring = on;
     try { win.setIgnoreMouseEvents(on); } catch (e) {}
+    // the page gets no mouseleave once the mouse belongs to Resolve: tell it, so hover highlights go away
+    if (on) try { win.webContents.send('kf:mouseOut'); } catch (e) {}
 }
 // outside the panel the mouse belongs to Resolve; while a drag that started in the panel goes on, it stays ours
 setInterval(() => { if (win && win.isVisible()) setIgnore(docked ? !(cursorInPanel() || capDrag) : false); }, 15);

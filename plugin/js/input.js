@@ -125,6 +125,10 @@ cv.addEventListener('mousedown', (e) => {
   redraw();
 });
 
+// mouse gone from the panel (floating: mouseleave; docked: main says so, the overlay window gets no mouseleave)
+function mouseOut() { if (hoverRow !== -1) { hoverRow = -1; redraw(); } }
+document.documentElement.addEventListener('mouseleave', mouseOut);
+if (window.kf && window.kf.onMouseOut) window.kf.onMouseOut(mouseOut);
 window.addEventListener('mousemove', (e) => {
   const r = cv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
   if (!act) {
@@ -248,11 +252,16 @@ function comboOf(e) {
   const altGr = k.length === 1 && e.getModifierState && e.getModifierState('AltGraph');
   return (e.ctrlKey && !altGr ? 'Ctrl+' : '') + (e.altKey && !altGr ? 'Alt+' : '') + (e.shiftKey ? 'Shift+' : '') + name;
 }
-// Ctrl+S (save project) goes to Resolve even while the panel has focus, and can't be a panel shortcut (the recorder
-// refuses it). By physical key, so any layout works.
+// Keys that go to Resolve even while the panel has focus, and can't be panel shortcuts (the recorder refuses them):
+// Ctrl+S (save project), Ctrl+Space / Shift+Space (Fusion's Select Tool) and Ctrl+Shift+Space (Select Action).
+// By physical key, so any layout works.
 function resolveKey(e) {
-  if (e.altKey || e.metaKey || e.shiftKey) return null;
-  if (e.ctrlKey && e.code === 'KeyS') return { vk: 0x53, ctrl: true };
+  if (e.altKey || e.metaKey) return null;
+  if (e.ctrlKey && !e.shiftKey && e.code === 'KeyS') return { vk: 0x53, ctrl: true, label: 'Ctrl+S saves the project in Resolve' };
+  if (e.code === 'Space' && (e.ctrlKey || e.shiftKey)) {
+    return e.ctrlKey && e.shiftKey ? { vk: 0x20, ctrl: true, shift: true, label: 'Ctrl+Shift+Space opens Select Action in Fusion' }
+      : { vk: 0x20, ctrl: e.ctrlKey, shift: e.shiftKey, label: (e.ctrlKey ? 'Ctrl' : 'Shift') + '+Space opens Select Tool in Fusion' };
+  }
   return null;
 }
 const ACTIONS = {
@@ -297,7 +306,7 @@ window.addEventListener('keydown', (e) => {
   if (act) { if (e.key === 'Escape') { e.preventDefault(); cancelAct(); } return; }   // no shortcuts mid-drag
   if (easeAct) { e.preventDefault(); if (e.key === 'Escape') cancelEase(); return; }   // nor while an ease slider is held
   const rk = resolveKey(e);
-  if (rk) { e.preventDefault(); if (!e.repeat) ask('passkey', rk); return; }
+  if (rk) { e.preventDefault(); if (!e.repeat) ask('passkey', { vk: rk.vk, ctrl: !!rk.ctrl, shift: !!rk.shift }); return; }
   const c = comboOf(e); if (!c) return;
   // like Resolve: with the stop key held, the play reverse / forward keys step one frame
   if (stopHeld && !e.repeat) {

@@ -87,7 +87,7 @@ const DEFAULT_KEYS = {
   smooth: ['Shift+S'], flat: ['Shift+F'], linear: ['Shift+L'], hold: ['Shift+H'],
   del: ['Delete', 'Backspace'], all: ['Ctrl+A'], fit: ['F'], undo: ['Ctrl+Z'], redo: ['Ctrl+Y', 'Ctrl+Shift+Z'], deselect: ['Escape'],
   copy: ['Ctrl+C'], paste: ['Ctrl+V'], ease: ['Ctrl+T'], reverse: ['V'], stretch: ['T'], mode: ['Shift+T'], snap: ['N'],
-  play: ['Space'], playRev: ['Shift+Space'], prevFrame: ['ArrowLeft'], nextFrame: ['ArrowRight'], search: ['Ctrl+F'],
+  play: ['Space'], playRev: [], prevFrame: ['ArrowLeft'], nextFrame: ['ArrowRight'], search: ['Ctrl+F'],
   shuttleRev: ['J'], stop: ['K'], shuttleFwd: ['L'], goStart: ['Home'], goEnd: ['End'],   // Resolve's transport keys
   prevKey: ['['], nextKey: [']'], nudgeL: ['Alt+ArrowLeft'], nudgeR: ['Alt+ArrowRight'], nudgeL10: ['Alt+Shift+ArrowLeft'], nudgeR10: ['Alt+Shift+ArrowRight'],
   zoomSel: ['Z'], rename: ['F2'], reveal: ['U'], expand: ['E'],
@@ -124,6 +124,11 @@ if (!(+localStorage.getItem('kf.keysv') >= 2)) {
 if (!(+localStorage.getItem('kf.keysv') >= 3)) {
   for (const a of ['reverse', 'stretch', 'mode', 'snap']) if (Array.isArray(BIND[a]) && !BIND[a].length) delete BIND[a];
   localStorage.setItem('kf.keysv', '3');
+}
+// version 4: Ctrl/Shift+Space and Ctrl+Shift+Space open Fusion's Select Tool / Select Action, so no action keeps them
+if (!(+localStorage.getItem('kf.keysv') >= 4)) {
+  for (const k in BIND) BIND[k] = BIND[k].filter((c) => !/^(Ctrl\+|Shift\+|Ctrl\+Shift\+)Space$/.test(c));
+  localStorage.setItem('kf.keysv', '4');
 }
 // actions added in a newer version get their default keys only where the user has not used them already
 {

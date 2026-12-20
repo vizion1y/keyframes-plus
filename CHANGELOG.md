@@ -1,8 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.0.1 (2026-12-20)
 
-- Settings: version and a check for updates (opens the release page when a newer version exists); checks once a day and shows a small red dot on the gear when a newer version is out
+- Settings shows the version and can check for updates; a daily check puts a small red dot on the gear when a newer version is out
+- Keyframes mode lists every tool of the comp, like Fusion's own Keyframes view
+- Opening Resolve no longer brings up the panel over the Project Manager, and it no longer appears twice at startup
+- Ctrl+Space, Shift+Space and Ctrl+Shift+Space go to Resolve (Fusion's Select Tool and Select Action)
+- Timeline bars of tools without an end (for example shapes) stop at the render range
+- Row hover highlight clears when the mouse leaves the panel
 
 ## 1.0.0 (2026-12-20)
 

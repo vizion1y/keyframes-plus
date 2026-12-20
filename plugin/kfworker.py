@@ -348,7 +348,7 @@ def lua_wait(c, job, body, timeout=5.0):
 SCAN_LUA = r"""
 for _, t in ipairs(sortedvals(comp:GetToolList(false))) do
   local a = t:GetAttrs()
-  out[#out + 1] = "O\t" .. esc(a.TOOLS_Name) .. "\t" .. esc(a.TOOLS_RegID)
+  out[#out + 1] = "O\t" .. esc(a.TOOLS_Name) .. "\t" .. esc(a.TOOLS_RegID) .. "\t" .. (a.TOOLB_Visible == false and "0" or "1")
 end
 local function firstout(t) local ol = sortedvals(t:GetOutputList()) return ol[1] end
 for _, s in ipairs(sortedvals(comp:GetToolList(false, "BezierSpline"))) do
@@ -580,12 +580,14 @@ def cat_of(rid):
 
 
 def scan_from(c, lines):
-    order, regids, tools, splines = {}, {}, {}, []
+    order, regids, tools, splines, shown = {}, {}, {}, [], []
     sname = None
     for ln in lines:
         p = ln.split("\t")
         if p[0] == "O" and len(p) >= 3:
             order.setdefault(p[1], len(order)); regids[p[1]] = p[2]
+            if len(p) < 4 or p[3] != "0":   # modifiers (Visible false) show under the tool they drive
+                shown.append(p[1])
         elif p[0] == "S" and len(p) >= 2:
             sname = p[1]; splines.append(sname)
         elif p[0] == "D" and len(p) >= 5 and sname:
@@ -603,8 +605,9 @@ def scan_from(c, lines):
             sp = None
         if sp is not None:
             S.splines[n] = sp
-    for n in S.sel:
-        if n in regids and n not in tools:
+    # every tool of the comp is listed, animated or not, like Fusion's own Keyframes view
+    for n in shown:
+        if n not in tools:
             tools[n] = {"name": n, "regid": regids[n], "cat": cat_of(regids[n]), "rows": []}
     S.tools = sorted(tools.values(), key=lambda t: order.get(t["name"], 1e9))
     S.struct_ver += 1
@@ -663,9 +666,9 @@ def scan_slow(c):
                 tools.setdefault(oname, {"name": oname, "regid": attr(owner, "TOOLS_RegID"), "rows": []})
                 tools[oname]["rows"].append({"s": sname, "label": ia.get("INPS_Name") or ia.get("INPS_ID"),
                                              "via": None, "sub": None, "own": oname, "oid": ia.get("INPS_ID")})
-    # selected tools are listed too, even if not animated
-    for n in S.sel:
-        if n in objs and n not in tools:
+    # every tool of the comp is listed, animated or not, like Fusion's own Keyframes view
+    for n in objs:
+        if n not in tools and attr(objs[n], "TOOLB_Visible") is not False:
             tools[n] = {"name": n, "regid": attr(objs[n], "TOOLS_RegID"), "rows": []}
     S.tools = sorted(tools.values(), key=lambda t: order.get(t["name"], 1e9))
     S.struct_ver += 1
@@ -1354,8 +1357,10 @@ def apply_sel(sel, res):
     if sel != S.sel:
         S.sel = sel
         res["sel"] = sel
-        S.count_sig = None   # selected-but-unanimated tools are listed: rescan
-        S.t_struct = 0.0     # ...right away, in this tick
+        known = set(x["name"] for x in S.tools)
+        if any(n not in known for n in sel):   # a renamed or new tool the last scan missed: rescan
+            S.count_sig = None
+            S.t_struct = 0.0     # ...right away, in this tick
 
 
 def meta_apply(c, lines, t, res):
@@ -1847,12 +1852,13 @@ def handle(m):
     if cmd == "plain":
         return plain_window(m["hwnd"])
     if cmd == "passkey":
-        # a Resolve shortcut pressed while the panel has focus (Ctrl+S, Shift+1..9 page switches): give Resolve the
+        # a Resolve shortcut pressed while the panel has focus (Ctrl+S, Ctrl/Shift+Space Select Tool, Ctrl+Shift+Space
+        # Select Action, Shift+1..9 page switches): give Resolve the
         # focus and type the same key there. Modifiers the user still holds stay as they are; missing ones are added.
         import ctypes
         u = ctypes.windll.user32
         vk = int(m["vk"])
-        if not (0x30 <= vk <= 0x5A):
+        if not (0x30 <= vk <= 0x5A or vk == 0x20):
             raise RuntimeError("key not allowed")
         m2 = dict(m); m2["cmd"] = "focusResolve"
         r = handle(m2)

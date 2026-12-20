@@ -235,7 +235,7 @@ window.addEventListener('keydown', (e) => {
   if (!recording) return;
   e.preventDefault(); e.stopPropagation();
   if (e.key === 'Escape') { recording = null; renderSettings(); return; }
-  if (resolveKey(e)) { showWarn('Ctrl+S saves the project in Resolve'); return; }
+  { const rk = resolveKey(e); if (rk) { showWarn(rk.label); return; } }
   const c = comboOf(e); if (!c) return;
   for (const a in BIND) if (a !== recording && BIND[a].includes(c)) {   // a combo belongs to one action: say which one lost it
     BIND[a] = BIND[a].filter((x) => x !== c); showWarn(`${c} was moved from “${ACTION_NAMES[a] || a}”`);
