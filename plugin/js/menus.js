@@ -163,20 +163,33 @@ function renderSettings() {
   setp.querySelector('.sbody').scrollTop = st;
 }
 let bgOn = false;
-// update check: asked only from here; the result stays for the session and a click on it checks again
-// (a newer version opens its release page instead)
+// update check: runs by itself once a day and when its link in the settings is clicked (kf.upd keeps the last
+// answer). A newer version shows as a Download link to its release page and a small dot on the gear until that link
+// is clicked.
 let appVer = '', upd = { state: 'idle' };
+const UPD = load('upd', { t: 0, latest: '', url: '', seen: '' });
 const updLabel = () => ({ idle: 'Check for updates', busy: 'Checking…', ok: 'Up to date', fail: 'Couldn’t check', new: `Download ${upd.latest}` })[upd.state];
-function checkUpdate() {
+const verNewer = (a, b) => { const x = String(a || '').split('.').map(Number), y = String(b || '').split('.').map(Number);
+  for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
+const updDot = () => $('gear').classList.toggle('upd', upd.state === 'new' && UPD.seen !== upd.latest);
+function checkUpdate(quiet) {
   if (upd.state === 'busy') return;
-  upd = { state: 'busy' }; renderSettings();
+  const prev = upd; upd = { state: 'busy' }; if (!quiet) renderSettings();
   window.kf.checkUpdate().then((r) => {
-    upd = !r || !r.ok ? { state: 'fail' } : r.newer ? { state: 'new', latest: r.latest, url: r.url } : { state: 'ok' };
-  }, () => { upd = { state: 'fail' }; }).then(() => { if (setp.classList.contains('open')) renderSettings(); });
+    if (r && r.ok) { Object.assign(UPD, { t: Date.now(), latest: r.newer ? r.latest : '', url: r.newer ? r.url : '' }); save('upd', UPD); }
+    upd = !r || !r.ok ? (quiet ? prev : { state: 'fail' }) : r.newer ? { state: 'new', latest: r.latest, url: r.url } : { state: 'ok' };
+  }, () => { upd = quiet ? prev : { state: 'fail' }; }).then(() => { updDot(); if (setp.classList.contains('open')) renderSettings(); });
 }
+// a newer version found earlier counts until the panel itself is that version; then a check once a day
+window.kf.version().then((v) => {
+  appVer = v || '';
+  if (verNewer(UPD.latest, appVer)) upd = { state: 'new', latest: UPD.latest, url: UPD.url };
+  updDot();
+  const daily = () => { if (Date.now() - UPD.t > 864e5) checkUpdate(true); };
+  setTimeout(daily, 10000); setInterval(daily, 36e5);
+});
 function openSettings() {
   closeMenu(); renderSettings(); setp.classList.add('open');
-  if (!appVer) window.kf.version().then((v) => { appVer = v || ''; if (setp.classList.contains('open')) renderSettings(); });
   window.kf.bgGet().then((v) => { bgOn = !!v; const c = document.getElementById('bgmode'); if (c) c.checked = bgOn; });
 }
 function closeSettings() { recording = null; setp.classList.remove('open'); }
@@ -190,7 +203,10 @@ setp.addEventListener('click', (e) => {
   if (t.dataset.rec) { recording = recording === t.dataset.rec ? null : t.dataset.rec; renderSettings(); return; }
   if (t.dataset.a) { BIND[t.dataset.a].splice(Number(t.dataset.i), 1); save('keys', BIND); renderSettings(); syncTips(); }
   if (t.dataset.acc) setAccent(t.dataset.acc);
-  if (t.id === 'upd') { if (upd.state === 'new') window.kf.openRelease(upd.url); else checkUpdate(); }
+  if (t.id === 'upd') {
+    if (upd.state !== 'new') { checkUpdate(); return; }
+    window.kf.openRelease(upd.url); UPD.seen = upd.latest; save('upd', UPD); updDot();
+  }
 });
 function setAccent(c) {   // 'none' = the skin's own accent
   UI.accent = c === 'none' ? '' : c; save('ui', UI); applySkin(UI.skin); renderSettings();
