@@ -20,7 +20,7 @@ matches Resolve's look.
 
 ## Requirements
 
-DaVinci Resolve Studio 21.1 or later on Windows 10/11. macOS and Linux are not supported. The free version of
+DaVinci Resolve Studio 21.1 or later on Windows 10/11 (older versions are untested). macOS and Linux are not supported. The free version of
 Resolve does not include Python scripting or Workflow Integrations, which Keyframes+ needs.
 
 ## Install
