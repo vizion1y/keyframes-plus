@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Closing Resolve no longer pops up the panel with the External scripting hint (background mode)
+
 ## 1.0.1 (2026-12-20)
 
 - Settings shows the version and can check for updates; a daily check puts a small red dot on the gear when a newer version is out

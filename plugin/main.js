@@ -670,6 +670,8 @@ function resolveRunning() {
         (err, out) => res(err ? null : /"Resolve\.exe"/i.test(out || ''))));
 }
 let scriptHintShown = false;   // the floating 'External scripting' hint was shown in this Resolve session
+// the worker reached this Resolve session: a later 'returned nothing' means Resolve is closing, not scripting off
+let connectedOnce = false;
 // While Resolve starts (splash, Project Manager) its scripting answers nothing for a while (measured ~20 s), exactly
 // like with External scripting off. Only a Resolve that has run this long without answering counts as scripting off.
 const SCRIPT_OFF_MS = 60000;
@@ -686,14 +688,14 @@ async function watchResolve() {
             if (!resolveSince) resolveSince = Date.now();
             if (!workerReady) { greyUi = readGreyUi(); if (win && !win.isDestroyed()) win.webContents.send('kf:greyUi', greyUi); }
             if (workerReady || await startWorker()) {
-                setupFor = worker;
+                setupFor = worker; connectedOnce = true;
                 // a hint shown for a Resolve that was still starting: hidden again, the dock loop shows the panel
                 // where it belongs (on the Keyframes view)
                 if (scriptHintShown && docked && win && win.isVisible()) win.hide();
                 const h = myHwnd(); if (h) await askT('plain', { hwnd: h }, 5000);
                 ownedTo = null; await ensureOwned(); applyMode();
                 if (!dockLoopOn) { dockLoopOn = true; dockLoop(); }
-            } else if (!scriptHintShown && /returned nothing/.test(workerErr || '') && Date.now() - resolveSince > SCRIPT_OFF_MS && win && !win.isVisible()) {
+            } else if (!scriptHintShown && !connectedOnce && /returned nothing/.test(workerErr || '') && Date.now() - resolveSince > SCRIPT_OFF_MS && win && !win.isVisible()) {
                 // background mode with External scripting off: nothing could ever dock, so the user would never see
                 // why. Show the panel floating once per Resolve session; it explains the setting in the middle.
                 scriptHintShown = true; applyUndocked();
@@ -706,7 +708,7 @@ async function watchResolve() {
                 return;
             }
             // background mode: drop the connection and wait for the next Resolve start
-            resolveUp = false; ownedTo = null; closedUntilHidden = false; scriptHintShown = false; resolveSince = 0; setupFor = null;
+            resolveUp = false; ownedTo = null; closedUntilHidden = false; scriptHintShown = false; connectedOnce = false; resolveSince = 0; setupFor = null;
             endWorker();
             workerReady = false; worker = null;
             if (win && win.isVisible()) win.hide();
