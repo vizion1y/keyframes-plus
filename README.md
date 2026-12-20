@@ -5,6 +5,10 @@ Keyframes view and looks and behaves like Resolve, with the things the built-in 
 
 ![Keyframes+ docked over the Keyframes view on the Fusion page](docs/panel.png)
 
+Timeline mode shows each tool as a bar in its node colour, with its trim range and keys:
+
+![Keyframes+ in Timeline mode](docs/timeline.png)
+
 ## Features
 
 - **Keyframes and Timeline modes**: keys per control, or tool bars with trims and stagger.
