@@ -20,15 +20,18 @@ matches Resolve's look.
 
 ## Requirements
 
-DaVinci Resolve Studio 21.1 or later on Windows 10/11. The free version of Resolve does not support scripting.
+DaVinci Resolve Studio 21.1 or later on Windows 10/11. macOS and Linux are not supported. The free version of
+Resolve does not support scripting.
 
 ## Install
 
-1. Download `KeyframesPlus-Setup-x.y.z.exe` from [Releases](../../releases) and run it. The installer is not
-   code-signed, so Windows may show a warning. Choose **More info > Run anyway**.
+1. Download `KeyframesPlus-Setup-x.y.z.exe` from [Releases](../../releases) and run it.
 2. In Resolve, set Preferences > System > General > **External scripting using** to **Local**, then restart Resolve.
 3. Open the Keyframes view on the Fusion page. Keyframes+ opens over it. It is also in
    Workspace > Workflow Integrations > Keyframes+.
+
+The installer option "Open Keyframes+ automatically whenever Resolve starts" (on by default) keeps the panel
+ready in the background, so it opens with the Keyframes view without going through the Workflow Integrations menu.
 
 Without the installer: extract the release zip into
 `C:\ProgramData\Blackmagic Design\DaVinci Resolve\Support\Workflow Integration Plugins\` and restart Resolve.
@@ -36,6 +39,8 @@ Without the installer: extract the release zip into
 To update, run the new installer. To uninstall, use Windows Settings > Apps > **Keyframes+ for DaVinci Resolve**.
 
 Settings: `%APPDATA%\vizion1y-keyframes`. Log: `%LOCALAPPDATA%\vizion1y-keyframes\worker.log`.
+
+Report bugs in [Issues](../../issues) and attach the log.
 
 ## Building
 
