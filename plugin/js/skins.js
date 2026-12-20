@@ -30,6 +30,7 @@ const accentCss = (A) => `
   input[type=range]::-webkit-slider-thumb { background: ${A} !important; }
   .bbtn.on { color: ${A}; }
   .chip.rec { border-color: ${A}; color: ${A}; }
+  .slink.new { color: ${A}; }
   .mi.on::before, .srow input[type=checkbox]:checked::after { border-color: ${A}; }
   .searchbox:focus-within, .searchbox:has(input:not(:placeholder-shown)) { border-color: ${mixC(A, '#000000', 0.2)}; }`;
 

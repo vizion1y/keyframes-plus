@@ -142,6 +142,8 @@ function renderSettings() {
   h += '<div class="ssec">Window</div>';
   h += opt('hoverFocus', 'Focus follows mouse');
   h += `<label class="srow" title="Docks whenever Resolve opens"><span>Start with Windows (background)</span><input type="checkbox" id="bgmode" ${bgOn ? 'checked' : ''}></label>`;
+  h += '<div class="ssec">Updates</div>';
+  h += `<div class="srow"><span>Version ${appVer || '–'}</span><span class="slink ${upd.state === 'new' ? 'new' : ''}" id="upd">${updLabel()}</span></div>`;
   h += '<div class="ssec">Shortcuts<span class="sreset" id="kreset">Reset</span></div>';
   const listed = new Set(KEY_GROUPS.flatMap((g) => g[1]));
   const groups = KEY_GROUPS.concat([['Other', Object.keys(ACTION_NAMES).filter((a) => !listed.has(a))]]);
@@ -161,8 +163,20 @@ function renderSettings() {
   setp.querySelector('.sbody').scrollTop = st;
 }
 let bgOn = false;
+// update check: asked only from here; the result stays for the session and a click on it checks again
+// (a newer version opens its release page instead)
+let appVer = '', upd = { state: 'idle' };
+const updLabel = () => ({ idle: 'Check for updates', busy: 'Checking…', ok: 'Up to date', fail: 'Couldn’t check', new: `Download ${upd.latest}` })[upd.state];
+function checkUpdate() {
+  if (upd.state === 'busy') return;
+  upd = { state: 'busy' }; renderSettings();
+  window.kf.checkUpdate().then((r) => {
+    upd = !r || !r.ok ? { state: 'fail' } : r.newer ? { state: 'new', latest: r.latest, url: r.url } : { state: 'ok' };
+  }, () => { upd = { state: 'fail' }; }).then(() => { if (setp.classList.contains('open')) renderSettings(); });
+}
 function openSettings() {
   closeMenu(); renderSettings(); setp.classList.add('open');
+  if (!appVer) window.kf.version().then((v) => { appVer = v || ''; if (setp.classList.contains('open')) renderSettings(); });
   window.kf.bgGet().then((v) => { bgOn = !!v; const c = document.getElementById('bgmode'); if (c) c.checked = bgOn; });
 }
 function closeSettings() { recording = null; setp.classList.remove('open'); }
@@ -176,6 +190,7 @@ setp.addEventListener('click', (e) => {
   if (t.dataset.rec) { recording = recording === t.dataset.rec ? null : t.dataset.rec; renderSettings(); return; }
   if (t.dataset.a) { BIND[t.dataset.a].splice(Number(t.dataset.i), 1); save('keys', BIND); renderSettings(); syncTips(); }
   if (t.dataset.acc) setAccent(t.dataset.acc);
+  if (t.id === 'upd') { if (upd.state === 'new') window.kf.openRelease(upd.url); else checkUpdate(); }
 });
 function setAccent(c) {   // 'none' = the skin's own accent
   UI.accent = c === 'none' ? '' : c; save('ui', UI); applySkin(UI.skin); renderSettings();

@@ -1,6 +1,6 @@
 // Keyframes panel - Workflow Integration plugin (by vizion1y)
 // UI in Electron, all Fusion access through a Python worker (external scripting).
-const { app, BrowserWindow, ipcMain, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, screen, net, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { spawn, execFile } = require('child_process');
@@ -208,6 +208,28 @@ const resolvePrefs = () => path.join(process.env.APPDATA || '', 'Blackmagic Desi
 const readGreyUi = () => { try { const m = /<IsGrayUserInterfaceEnabled>(true|false)</.exec(fs.readFileSync(resolvePrefs(), 'utf8')); return m ? m[1] === 'true' : null; } catch (e) { return null; } };
 let greyUi = readGreyUi();
 ipcMain.handle('kf:greyUi', () => greyUi);
+// version and update check. The version comes from package.json (the build stamps it): app.getVersion() would give
+// Electron's own version when started as electron.exe main.js. Releases are read from GitHub's public API.
+const REPO = 'vizion1y/keyframes-plus';
+const appVersion = (() => { try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || ''; } catch (e) { return ''; } })();
+const verParts = (v) => (/(\d+)\.(\d+)\.(\d+)/.exec(String(v)) || [0, 0, 0, 0]).slice(1).map(Number);
+const isNewer = (a, b) => { const x = verParts(a), y = verParts(b); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i]; return false; };
+ipcMain.handle('kf:version', () => appVersion);
+ipcMain.handle('kf:checkUpdate', async () => {
+    const ac = new AbortController(), t = setTimeout(() => ac.abort(), 10000);
+    try {
+        const r = await net.fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
+            headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Keyframes-plus' }, signal: ac.signal, cache: 'no-store' });
+        if (!r.ok) return { ok: false };
+        const j = await r.json(), latest = String(j.tag_name || '').replace(/^v/i, '');
+        if (!/^\d+\.\d+\.\d+/.test(latest)) return { ok: false };
+        return { ok: true, current: appVersion, latest, newer: isNewer(latest, appVersion), url: j.html_url };
+    } catch (e) { return { ok: false }; } finally { clearTimeout(t); }
+});
+// opens a release page in the default browser; only pages of this repo
+ipcMain.handle('kf:openRelease', (_e, url) => {
+    if (typeof url === 'string' && url.startsWith(`https://github.com/${REPO}/releases/`)) shell.openExternal(url);
+});
 let resizeT = null;
 ipcMain.handle('kf:resize', (_e, dir) => {
     clearInterval(resizeT); resizeT = null;
