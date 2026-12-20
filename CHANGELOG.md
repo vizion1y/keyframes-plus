@@ -1,14 +1,14 @@
 # Changelog
 
-## 1.0.0 (unreleased)
+## 1.0.0 (2026-12-20)
 
-First public release.
+First release.
 
-- Live Keyframes panel for the Fusion page, docked over Fusion's Keyframes view or floating.
-- Keyframes and Timeline modes, filters, search, Animated controls only (U), Hide/Unhide.
-- Key editing: drag, copy/paste, reverse, time stretch, ease sliders, key types.
-- Expressions and Resolve-coloured markers in the track.
-- Resolve shortcuts (J/K/L, Home/End, [ and ]).
-- Skins (Resolve, Deck, Studio, Tiles, Graph, Spotlight, Neon) and a global accent colour.
-- Background mode: opens automatically whenever Resolve starts.
-- Installer with dark wizard, per-user install (no admin), clean uninstall.
+- Keyframes panel for the Fusion page, docked over Fusion's Keyframes view or floating
+- Keyframes and Timeline modes, filters, search, animated controls only (U), hide and unhide
+- Key editing: drag, copy and paste, reverse, time stretch, ease sliders, key types
+- Expressions and Resolve markers in the track
+- Resolve shortcuts: J/K/L, Home/End, [ and ]
+- Skins (Native, Deck, Studio, Tiles, Graph, Spotlight, Neon) and an accent colour
+- Background mode: opens automatically when Resolve starts
+- Installer without admin rights, with uninstall
