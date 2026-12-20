@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Keyframes</title>
+<style>
+/* Open Sans (Resolve's UI font) bundled, so names cut off the same on every PC. SIL OFL 1.1, see fonts/OFL-OpenSans.txt */
+@font-face { font-family: 'Open Sans'; font-style: normal; font-weight: 300 800; font-display: block; src: url(fonts/OpenSans-latin.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+@font-face { font-family: 'Open Sans'; font-style: normal; font-weight: 300 800; font-display: block; src: url(fonts/OpenSans-latin-ext.woff2) format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF; }
+:root {
+  --bg: #282828; --header: #212121; --ruler: #1d1d1d; --line: #1a1a1a;
+  --text: #c6c6c6; --text-dim: #8c8c8c; --accent: #e5483b;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); overflow: hidden;
+  font: 12px "Open Sans", "Segoe UI", sans-serif; user-select: none; }
+#app { display: flex; flex-direction: column; height: 100%; position: relative; border-right: 1px solid #000; border-bottom: 1px solid #000; background: var(--bg); }   /* left / top: Resolve's neighbours already draw that line */
+/* docked: the window covers the display and is transparent; the panel sits where Fusion's Keyframes view is.
+   body is the panel; transform makes it the frame for the position: fixed popups and menus */
+html.placed, html.placed body { background: transparent; }   /* #app paints the panel (body's colour would fill the whole window) */
+html.placed body { position: absolute; height: auto; transform: translateZ(0); overflow: visible; }   /* menus may reach past the panel */
+html.placed #app { overflow: hidden; }
+#header { height: 24px; flex: none; background: var(--header); display: flex; align-items: stretch;
+  padding: 0 0 0 8px; border-bottom: 1px solid #090909; }
+#header > #title, #header > #status { align-self: center; }
+/* narrow panel: nothing squeezes, the row keeps its layout and is cut off on the right (like Fusion's Spline view) */
+#header { overflow: hidden; }
+#header > * { flex-shrink: 0; }
+#header > #status { flex: 1 1 0; min-width: 0; }
+body.undocked #header { -webkit-app-region: drag; }
+#title { font-weight: 600; color: #bdbdbd; transition: color .12s; }
+/* keyboard focus: the title brightens and a faint line runs along the top, nothing more */
+body.focused #title { color: #f2f2f2; }
+body.focused #header { box-shadow: inset 0 1px 0 #3a3a3a; }
+#header > #filters { align-self: center; }
+#filters { margin-left: 10px; font-size: 11px; color: #808080; cursor: default; -webkit-app-region: no-drag; white-space: nowrap; }
+#filters:hover { color: #b0b0b0; }
+#filters[hidden] { display: none; }
+#status { margin-left: 14px; color: var(--text-dim); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+#cv { flex: 1; display: block; width: 100%; min-height: 0; }
+#bottom { height: 38px; flex: none; background: var(--bg); border-top: 1px solid #0a0a0a; display: flex;
+  align-items: center; padding: 0 10px; gap: 8px; }
+#bottom .spacer { flex: 1; }
+select, input[type=text] { background: #222222; color: #d0d0d0; border: 1px solid #1a1a1a; border-radius: 0;
+  font: 12px "Open Sans", "Segoe UI", sans-serif; height: 22px; outline: none; }
+select { padding: 0 4px; width: 80px; }
+input[type=text] { width: 64px; padding: 0 6px; }
+input[type=text]:focus, select:focus { border-color: #5a5a5a; }
+.bbtn { width: 26px; height: 22px; display: flex; align-items: center; justify-content: center; color: #9a9a9a; }
+.bbtn:hover { color: #e0e0e0; background: #303030; }
+.bbtn.on { color: #e6e6e6; background: #3a3a3a; }
+.grp { display: flex; align-items: center; gap: 6px; }
+.grp[hidden] { display: none; }
+.lbl { color: #a8a8a8; white-space: nowrap; }
+/* ease sliders: shrink with the window, small number boxes */
+#easeBox { flex: 0 1 auto; min-width: 0; }
+#easeBox input[type=range] { flex: 1 1 110px; width: auto; min-width: 36px; max-width: 110px; }
+#easeBox input[type=text] { width: 44px; flex: none; padding: 0 4px; text-align: right; }
+input[type=range] { -webkit-appearance: none; appearance: none; width: 110px; height: 14px; background: transparent; margin: 0; }
+input[type=range]::-webkit-slider-runnable-track { height: 3px; background: #171717; border-radius: 1.5px; }
+input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 8px; height: 8px; border-radius: 50%; background: #919191; margin-top: -2.5px; }
+input[type=range]:hover::-webkit-slider-thumb { background: #b4b4b4; }
+input[type=range]:disabled::-webkit-slider-thumb { background: #555; }
+.zoomgrp { -webkit-app-region: no-drag; display: flex; align-items: center; gap: 12px; padding: 0 16px 0 12px; }
+.zoomgrp input[type=range] { width: 92px; }
+.zoomgrp input[type=range]::-webkit-slider-runnable-track { height: 3px; background: #171717; border-radius: 1.5px; }
+.zoomgrp input[type=range]::-webkit-slider-thumb { width: 8px; height: 8px; background: #919191; margin-top: -2.5px; }
+.hcell { -webkit-app-region: no-drag; width: 37px; display: flex; align-items: center; justify-content: center; border-left: 1px solid #090909; }
+.hcell:hover svg { filter: brightness(1.6); }
+.hcell.on svg { stroke: #e6e6e6; filter: none; }
+.searchbox { position: absolute; left: 6px; -webkit-app-region: no-drag; display: flex; align-items: center; gap: 5px;
+  height: 20px; padding: 0 6px; background: transparent; border: 1px solid transparent; cursor: text; z-index: 5; }
+.searchbox svg { flex: none; opacity: 0.55; }
+.searchbox input { background: transparent; border: none; height: 18px; flex: 1; min-width: 0; padding: 0; font-size: 11px; }
+.searchbox input::placeholder { color: #747474; }
+/* quiet until used: a faint outline on hover, the full field while typing or while a search is active */
+.searchbox:hover { border-color: #2e2e2e; }
+.searchbox:focus-within, .searchbox:has(input:not(:placeholder-shown)) { background: #1f1f1f; border-color: #4a4a4a; }
+.searchbox:focus-within svg, .searchbox:has(input:not(:placeholder-shown)) svg { opacity: 1; }
+#exprEd { position: fixed; z-index: 25; font: 12px Consolas, "Cascadia Mono", monospace; background: #1c1c1c; border: 1px solid #5a5a5a; color: #e0e0e0; padding: 0 6px; }
+#renEd { position: fixed; z-index: 25; font: 12px "Open Sans", "Segoe UI", sans-serif; background: #1c1c1c; border: 1px solid #5a5a5a; color: #e6e6e6; padding: 0 5px; }
+#tip { position: fixed; z-index: 40; background: #1b1b1b; border: 1px solid #3a3a3a; color: #d6d6d6; font-size: 11px; padding: 3px 7px; pointer-events: none; white-space: nowrap; }
+#tip[hidden], #prompt[hidden] { display: none; }
+#prompt { position: fixed; z-index: 35; background: #2e2e2e; border: 1px solid #1a1a1a; padding: 6px 8px; display: flex; gap: 8px; align-items: center; color: #d0d0d0; }
+#prompt input { width: 54px; }
+#kedit { position: fixed; z-index: 36; background: #2e2e2e; border: 1px solid #1a1a1a; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+#kedit[hidden] { display: none; }
+.kerow { display: flex; align-items: center; gap: 10px; color: #cfcfcf; }
+.kerow span { width: 40px; }
+.kerow input { width: 80px; }
+.kenote { color: #8a8a8a; font-size: 11px; }
+/* Resolve-style scrollbars: thin grey pill, no arrows, no visible track */
+::-webkit-scrollbar { width: 10px; height: 10px; background: transparent; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #4a4a4a; border-radius: 4px; border: 2px solid transparent; background-clip: padding-box; min-height: 24px; }
+::-webkit-scrollbar-thumb:hover { background-color: #5a5a5a; }
+::-webkit-scrollbar-thumb:active { background-color: #6a6a6a; }
+::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+::-webkit-scrollbar-corner { background: transparent; }
+#menu { position: fixed; right: 4px; top: 28px; background: #2e2e2e; border: 1px solid #1a1a1a; 
+  padding: 4px 0; min-width: 240px; display: none; z-index: 10; -webkit-app-region: no-drag; }
+#menu.open { display: block; }
+#cmenu { position: fixed; background: #2e2e2e; border: 1px solid #1a1a1a; padding: 4px 0; min-width: 200px; display: none; z-index: 30;
+  max-height: calc(100vh - 4px); overflow-y: auto; }
+#cmenu.open { display: block; }
+.mi .sc { float: right; color: #8a8a8a; margin-left: 24px; font-size: 11px; }
+.mi { padding: 4px 12px 4px 26px; position: relative; color: #d0d0d0; }
+.mi:hover { background: #3d3d3d; }
+.mi.on::before { content: ""; position: absolute; left: 11px; top: 6px; width: 3px; height: 7px; border: solid #e6e6e6; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+.mi.dis { color: #6a6a6a; }
+.mi.dis:hover { background: none; }
+.msep { height: 1px; background: #1f1f1f; margin: 4px 0; }
+#settings { position: fixed; right: 4px; top: 29px; bottom: 40px; width: 360px; background: #282828; border: 1px solid #141414;
+   display: none; flex-direction: column; z-index: 20; -webkit-app-region: no-drag; }
+#settings.open { display: flex; }
+.shead { height: 28px; flex: none; display: flex; align-items: center; padding: 0 6px 0 12px; background: #1f1f1f; border-bottom: 1px solid #141414; color: #d4d4d4; }
+.sx { margin-left: auto; width: 20px; height: 20px; display: flex; align-items: center; justify-content: center; color: #8a8a8a; }
+.sx:hover { color: #fff; background: #333; }
+.sbody { overflow: auto; padding: 2px 0 12px; }
+.ssec { margin-top: 8px; padding: 6px 12px 4px; color: #8a8a8a; font-size: 11px; display: flex; align-items: center; border-top: 1px solid #1f1f1f; }
+.sbody > .ssec:first-child { border-top: none; margin-top: 0; }
+.sreset { margin-left: auto; color: #8a8a8a; cursor: default; }
+.sreset:hover { color: #e6e6e6; }
+.srow { display: flex; align-items: center; gap: 8px; padding: 0 12px; height: 24px; color: #cfcfcf; }
+.srow:hover { background: #2f2f2f; }
+.srow > span:first-of-type { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.srow select { margin-left: auto; width: 64px; }
+#skin, #resolveUi { width: 96px; }
+.srow input[type=checkbox] { margin: 0; appearance: none; width: 13px; height: 13px; border: 1px solid #555; background: #1c1c1c; position: relative; flex: none; }
+.srow input[type=checkbox]:checked::after { content: ""; position: absolute; left: 3.5px; top: 0.5px; width: 3px; height: 7px; border: solid #e6e6e6; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+.ssub { padding: 6px 12px 2px; color: #6f6f6f; font-size: 10.5px; }
+.chips { margin-left: auto; display: flex; gap: 3px; flex: none; }
+.chip { background: #1e1e1e; border: 1px solid #383838; padding: 0 3px 0 6px; font-size: 11px; color: #ddd; line-height: 17px; white-space: nowrap; }
+.chip b { font-weight: normal; color: #777; margin-left: 3px; padding: 0 2px; visibility: hidden; }
+.chip:hover b { visibility: visible; }
+.chip b:hover { color: #fff; }
+.chip.add { padding: 0 5px; color: #777; border-color: transparent; background: none; visibility: hidden; }
+.srow:hover .chip.add, .chip.add.rec { visibility: visible; }
+.chip.add:hover { border-color: #555; color: #fff; }
+.chip.rec { border-color: #e5483b; color: #e5483b; }
+.swatches { margin-left: auto; display: flex; gap: 5px; flex: none; }
+.sw { width: 14px; height: 14px; border: 1px solid #141414; box-sizing: border-box; cursor: default; position: relative; display: block; }
+.sw.on { outline: 1px solid #d8d8d8; outline-offset: 1px; }
+.sw.none { background: #1e1e1e linear-gradient(to top right, transparent calc(50% - 0.8px), #a8a8a8 calc(50% - 0.8px), #a8a8a8 calc(50% + 0.8px), transparent calc(50% + 0.8px)); }
+.sw.custom { background: conic-gradient(#e5483b, #e0c63c, #4ea64b, #3cc8d8, #3c7ee0, #9a5ee0, #e5483b); overflow: hidden; }
+.sw.custom input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; padding: 0; border: none; cursor: default; }
+.chip.none { color: #5a5a5a; border-color: transparent; background: none; padding: 0 6px; }
+#floatX { display: none; }
+body.undocked #floatX { display: flex; }
+#floatX:hover { background: #8a2a22; }
+#grips { display: none; }
+body.undocked #grips { display: block; }
+#grips i { position: fixed; z-index: 50; -webkit-app-region: no-drag; }
+#grips [data-g=n] { top: 0; left: 8px; right: 8px; height: 4px; cursor: ns-resize; }
+#grips [data-g=s] { bottom: 0; left: 8px; right: 8px; height: 4px; cursor: ns-resize; }
+#grips [data-g=w] { left: 0; top: 8px; bottom: 8px; width: 4px; cursor: ew-resize; }
+#grips [data-g=e] { right: 0; top: 8px; bottom: 8px; width: 4px; cursor: ew-resize; }
+#grips [data-g=nw] { left: 0; top: 0; width: 8px; height: 8px; cursor: nwse-resize; }
+#grips [data-g=se] { right: 0; bottom: 0; width: 8px; height: 8px; cursor: nwse-resize; }
+#grips [data-g=ne] { right: 0; top: 0; width: 8px; height: 8px; cursor: nesw-resize; }
+#grips [data-g=sw] { left: 0; bottom: 0; width: 8px; height: 8px; cursor: nesw-resize; }
+body.undocked #app { border: 1px solid #3a3a3a; }
+#warn { margin-left: 12px; font-size: 11px; color: #e0a23a; cursor: default; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 45%; }
+#warn[hidden] { display: none; }
+#msg { position: fixed; left: 0; right: 0; top: 50%; text-align: center; color: var(--text-dim); pointer-events: none; }
+</style></head>
+<body class="undocked">
+<div id="app">
+  <div id="header">
+    <span id="title">Keyframes</span>
+    <span id="filters" hidden></span>
+    <span id="status"></span>
+    <div class="zoomgrp" title="Zoom"><svg width="16" height="10" viewBox="0 0 16 10" fill="none" stroke="#7a7a7a" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 1.5L1.5 5l3 3.5M11.5 1.5l3 3.5-3 3.5"/><circle cx="8" cy="5" r="1" fill="#7a7a7a" stroke="none"/></svg><input type="range" id="zoom" min="0" max="1000" step="1"></div>
+    <div class="hcell" id="modeBtn" title="Toggle Timeline Mode"><svg width="15" height="13" viewBox="0 0 15 13" fill="none" stroke="#7a7a7a" stroke-width="1"><rect x="0.5" y="1.5" width="9" height="3"/><rect x="4.5" y="8.5" width="10" height="3"/></svg></div>
+    <div class="hcell" id="fit" title="Fit"><svg width="13" height="13" viewBox="0 0 13 13" fill="none" stroke="#7a7a7a" stroke-width="1"><rect x="0.5" y="0.5" width="12" height="12"/><path d="M3.5 9.5l6-6M6.2 3.5h3.3v3.3M3.5 6.2v3.3h3.3"/></svg></div>
+    <div class="hcell" id="dockBtn" title="Undock"><svg width="13" height="13" viewBox="0 0 13 13" fill="none" stroke="#7a7a7a" stroke-width="1"><path d="M0.5 4V0.5H4M0.5 0.5l3.5 3.5M9 0.5h3.5V4M12.5 0.5L9 4M12.5 9v3.5H9M12.5 12.5L9 9M4 12.5H0.5V9M0.5 12.5L4 9"/></svg></div>
+    <div class="hcell" id="gear" title="Settings"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="#7a7a7a" stroke-width="1.1" stroke-linejoin="round"><path d="M11.78 5.93 L13.25 6.18 L13.25 7.82 L11.78 8.07 L11.14 9.63 L11.99 10.84 L10.84 11.99 L9.63 11.14 L8.07 11.78 L7.82 13.25 L6.18 13.25 L5.93 11.78 L4.37 11.14 L3.16 11.99 L2.01 10.84 L2.86 9.63 L2.22 8.07 L0.75 7.82 L0.75 6.18 L2.22 5.93 L2.86 4.37 L2.01 3.16 L3.16 2.01 L4.37 2.86 L5.93 2.22 L6.18 0.75 L7.82 0.75 L8.07 2.22 L9.63 2.86 L10.84 2.01 L11.99 3.16 L11.14 4.37Z"/><circle cx="7" cy="7" r="2"/></svg></div>
+    <div class="hcell" id="more" title="Options"><svg width="17" height="5" viewBox="0 0 17 5" fill="#7a7a7a"><circle cx="2.5" cy="2.5" r="1.7"/><circle cx="8.5" cy="2.5" r="1.7"/><circle cx="14.5" cy="2.5" r="1.7"/></svg></div>
+    <div class="hcell" id="floatX" title="Close (docks again when the Keyframes view opens)"><svg width="11" height="11" viewBox="0 0 11 11" stroke="#7a7a7a" stroke-width="1.1"><path d="M1 1l9 9M10 1l-9 9"/></svg></div>
+  </div>
+  <canvas id="cv"></canvas>
+  <div class="searchbox" id="searchbox" title="Search"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="#7a7a7a" stroke-width="1.1"><circle cx="5" cy="5" r="3.6"/><path d="M7.7 7.7L11 11"/></svg><input type="text" id="search" placeholder="Search controls" spellcheck="false"></div>
+
+  <div id="bottom">
+    <div class="bbtn" id="bStretch" title="Time Stretch"><svg width="16" height="14" viewBox="0 0 16 14" fill="none" stroke="currentColor" stroke-width="1"><path d="M1.5 2v10M14.5 2v10M4 7h8M4 7l2-2M4 7l2 2M12 7l-2-2M12 7l-2 2"/></svg></div>
+    <div class="bbtn" id="bEase" title="Ease"><svg width="16" height="14" viewBox="0 0 16 14" fill="none" stroke="currentColor" stroke-width="1"><path d="M1.5 12C7 12 9 2 14.5 2"/><circle cx="1.5" cy="12" r="1" fill="currentColor"/><circle cx="14.5" cy="2" r="1" fill="currentColor"/></svg></div>
+    <span id="warn" hidden></span>
+    <span class="spacer"></span>
+    <span id="tvBox" class="grp">
+      <select id="modeT"><option value="time">Time</option><option value="toff">T Offset</option></select><input type="text" id="fieldT" disabled>
+      <select id="modeV" style="margin-left:6px"><option value="value">Value</option><option value="voff">V Offset</option></select><input type="text" id="fieldV" disabled>
+    </span>
+    <span id="easeBox" class="grp" hidden>
+      <span class="lbl">Ease In</span><input type="range" id="easeIn" min="0" max="100" step="0.5"><input type="text" id="easeInF">
+      <span class="lbl" style="margin-left:10px">Ease Out</span><input type="range" id="easeOut" min="0" max="100" step="0.5"><input type="text" id="easeOutF">
+    </span>
+  </div>
+</div>
+<div id="menu">
+  <div class="mi" data-opt="onlySel">Show only selected tools</div>
+  <div class="mi" data-opt="nonAnim">Show non-animated controls</div>
+  <div class="mi" data-act="reveal" data-key="reveal" data-label="Animated controls only">Animated controls only</div>
+  <div class="mi" data-opt="showShy">Show hidden</div>
+  <div class="mi" data-opt="markers">Show markers</div>
+  <div class="msep"></div>
+  <div class="mi" data-opt="snap" data-key="snap" data-label="Snapping">Snapping</div>
+  <div class="msep"></div>
+  <div class="mi" data-act="close">Close panel</div>
+</div>
+<div id="settings"></div>
+<div id="grips"><i data-g="n"></i><i data-g="s"></i><i data-g="w"></i><i data-g="e"></i><i data-g="nw"></i><i data-g="ne"></i><i data-g="sw"></i><i data-g="se"></i></div>
+<div id="cmenu"></div>
+<input type="text" id="exprEd" hidden spellcheck="false">
+<input type="text" id="renEd" hidden spellcheck="false">
+<div id="tip" hidden></div>
+<div id="kedit" hidden></div>
+<div id="prompt" hidden></div>
+<div id="msg"></div>
+<script src="js/core.js"></script>
+<script src="js/draw.js"></script>
+<script src="js/fusion.js"></script>
+<script src="js/keys.js"></script>
+<script src="js/input.js"></script>
+<script src="js/bars.js"></script>
+<script src="js/tools.js"></script>
+<script src="js/controls.js"></script>
+<script src="js/extras.js"></script>
+<script src="js/menus.js"></script>
+<script src="js/skins.js"></script>
+</body></html>

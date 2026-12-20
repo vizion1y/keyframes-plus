@@ -1,0 +1,11 @@
+{{NAME}} {{VERSION}} includes the following third-party software.
+
+- koffi 3.5.1 (node_modules/koffi and node_modules/@koromix/koffi-win32-x64), MIT License,
+  https://koffi.dev
+- Open Sans (fonts/), SIL Open Font License 1.1, https://github.com/googlefonts/opensans
+
+DaVinci Resolve, Electron and Python are not included; the panel uses the copies installed with DaVinci Resolve.
+
+======================================================================
+koffi
+======================================================================
