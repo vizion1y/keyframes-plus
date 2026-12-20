@@ -120,6 +120,11 @@ input[type=range]:disabled::-webkit-slider-thumb { background: #555; }
 .sbody > .ssec:first-child { border-top: none; margin-top: 0; }
 .sreset { margin-left: auto; color: #8a8a8a; cursor: default; }
 .sreset:hover { color: #e6e6e6; }
+.slink { margin-left: auto; color: #8a8a8a; cursor: default; white-space: nowrap; }
+.slink:hover, .slink.new { color: #e6e6e6; }
+.slink.new:hover { text-decoration: underline; }
+#gear { position: relative; }
+#gear.upd::after { content: ""; position: absolute; width: 4px; height: 4px; border-radius: 50%; background: #e5483b; top: calc(50% - 8px); left: calc(50% + 5px); pointer-events: none; }
 .srow { display: flex; align-items: center; gap: 8px; padding: 0 12px; height: 24px; color: #cfcfcf; }
 .srow:hover { background: #2f2f2f; }
 .srow > span:first-of-type { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

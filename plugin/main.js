@@ -1,6 +1,6 @@
 // Keyframes panel - Workflow Integration plugin (by vizion1y)
 // UI in Electron, all Fusion access through a Python worker (external scripting).
-const { app, BrowserWindow, ipcMain, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, screen, net, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { spawn, execFile } = require('child_process');
@@ -208,6 +208,28 @@ const resolvePrefs = () => path.join(process.env.APPDATA || '', 'Blackmagic Desi
 const readGreyUi = () => { try { const m = /<IsGrayUserInterfaceEnabled>(true|false)</.exec(fs.readFileSync(resolvePrefs(), 'utf8')); return m ? m[1] === 'true' : null; } catch (e) { return null; } };
 let greyUi = readGreyUi();
 ipcMain.handle('kf:greyUi', () => greyUi);
+// version and update check. The version comes from package.json (the build stamps it): app.getVersion() would give
+// Electron's own version when started as electron.exe main.js. Releases are read from GitHub's public API.
+const REPO = 'vizion1y/keyframes-plus';
+const appVersion = (() => { try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')).version || ''; } catch (e) { return ''; } })();
+const verParts = (v) => (/(\d+)\.(\d+)\.(\d+)/.exec(String(v)) || [0, 0, 0, 0]).slice(1).map(Number);
+const isNewer = (a, b) => { const x = verParts(a), y = verParts(b); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i]; return false; };
+ipcMain.handle('kf:version', () => appVersion);
+ipcMain.handle('kf:checkUpdate', async () => {
+    const ac = new AbortController(), t = setTimeout(() => ac.abort(), 10000);
+    try {
+        const r = await net.fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
+            headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Keyframes-plus' }, signal: ac.signal, cache: 'no-store' });
+        if (!r.ok) return { ok: false };
+        const j = await r.json(), latest = String(j.tag_name || '').replace(/^v/i, '');
+        if (!/^\d+\.\d+\.\d+/.test(latest)) return { ok: false };
+        return { ok: true, current: appVersion, latest, newer: isNewer(latest, appVersion), url: j.html_url };
+    } catch (e) { return { ok: false }; } finally { clearTimeout(t); }
+});
+// opens a release page in the default browser; only pages of this repo
+ipcMain.handle('kf:openRelease', (_e, url) => {
+    if (typeof url === 'string' && url.startsWith(`https://github.com/${REPO}/releases/`)) shell.openExternal(url);
+});
 let resizeT = null;
 ipcMain.handle('kf:resize', (_e, dir) => {
     clearInterval(resizeT); resizeT = null;
@@ -600,6 +622,7 @@ app.whenReady().then(() => {
         applyUndocked();
         dockLoopOn = true;   // claimed now, so the Resolve watcher cannot start a second loop while the worker starts
         startWorker().then(async () => {
+            setupFor = worker;
             const h = myHwnd(); if (h) await ask('plain', { hwnd: h });
             await ensureOwned(); applyMode(); dockLoop();
         });
@@ -644,18 +667,30 @@ function resolveRunning() {
         (err, out) => res(err ? null : /"Resolve\.exe"/i.test(out || ''))));
 }
 let scriptHintShown = false;   // the floating 'External scripting' hint was shown in this Resolve session
+// While Resolve starts (splash, Project Manager) its scripting answers nothing for a while (measured ~20 s), exactly
+// like with External scripting off. Only a Resolve that has run this long without answering counts as scripting off.
+const SCRIPT_OFF_MS = 60000;
+let resolveSince = 0;   // when this Resolve session was first seen
+// the worker the window setup (plain style, owner, dock loop) was done for. The renderer's requests can start the
+// worker too (ask() starts it on demand), so 'worker ready' alone does not mean the setup ran.
+let setupFor = null;
 async function watchResolve() {
     try {
         const up = await resolveRunning();
         if (up === null) { /* unknown this time: change nothing */ }
-        else if (up && !workerReady) {
+        else if (up && (!workerReady || setupFor !== worker)) {
             resolveUp = true;
-            greyUi = readGreyUi(); if (win && !win.isDestroyed()) win.webContents.send('kf:greyUi', greyUi);
-            if (await startWorker()) {
+            if (!resolveSince) resolveSince = Date.now();
+            if (!workerReady) { greyUi = readGreyUi(); if (win && !win.isDestroyed()) win.webContents.send('kf:greyUi', greyUi); }
+            if (workerReady || await startWorker()) {
+                setupFor = worker;
+                // a hint shown for a Resolve that was still starting: hidden again, the dock loop shows the panel
+                // where it belongs (on the Keyframes view)
+                if (scriptHintShown && docked && win && win.isVisible()) win.hide();
                 const h = myHwnd(); if (h) await askT('plain', { hwnd: h }, 5000);
                 ownedTo = null; await ensureOwned(); applyMode();
                 if (!dockLoopOn) { dockLoopOn = true; dockLoop(); }
-            } else if (!scriptHintShown && /returned nothing/.test(workerErr || '') && win && !win.isVisible()) {
+            } else if (!scriptHintShown && /returned nothing/.test(workerErr || '') && Date.now() - resolveSince > SCRIPT_OFF_MS && win && !win.isVisible()) {
                 // background mode with External scripting off: nothing could ever dock, so the user would never see
                 // why. Show the panel floating once per Resolve session; it explains the setting in the middle.
                 scriptHintShown = true; applyUndocked();
@@ -668,7 +703,7 @@ async function watchResolve() {
                 return;
             }
             // background mode: drop the connection and wait for the next Resolve start
-            resolveUp = false; ownedTo = null; closedUntilHidden = false; scriptHintShown = false;
+            resolveUp = false; ownedTo = null; closedUntilHidden = false; scriptHintShown = false; resolveSince = 0; setupFor = null;
             endWorker();
             workerReady = false; worker = null;
             if (win && win.isVisible()) win.hide();

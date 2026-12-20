@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Settings: version and a check for updates (opens the release page when a newer version exists); checks once a day and shows a small red dot on the gear when a newer version is out
+
 ## 1.0.0 (2026-12-20)
 
 First release.
