@@ -10,7 +10,22 @@ def diamond(d, cx, cy, r, fill, outline=None, w=0):
     pts = [(cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)]
     d.polygon(pts, fill=fill, outline=outline, width=w)
 
-def icon(size):
+EDGE=(64,64,68); KEY_=KEY
+def tile(big):
+    im=Image.new("RGBA",(big,big),(0,0,0,0)); d=ImageDraw.Draw(im); pad=big*0.04
+    d.rounded_rectangle([pad,pad,big-pad,big-pad],radius=big*0.2,fill=BG2+(255,),outline=EDGE+(255,),width=max(S,int(big*0.025)))
+    return im,d
+def dia(d,cx,cy,r,fill,ol=None,w=0): d.polygon([(cx,cy-r),(cx+r,cy),(cx,cy+r),(cx-r,cy)],fill=fill,outline=ol,width=w)
+
+# icon B (Joshua's pick 2026-12-20): a keyframe with a plus
+def icon(size):   # B: key + plus
+    big=size*S; im,d=tile(big); c=big/2
+    dia(d,big*0.45,big*0.55,big*(0.27 if size>=32 else 0.31),KEY+(255,))
+    px,py,a,t=big*0.72,big*0.28,big*(0.13 if size>=32 else 0.16),big*(0.05 if size>=32 else 0.07)
+    d.rectangle([px-a,py-t/2,px+a,py+t/2],fill=PLAY+(255,)); d.rectangle([px-t/2,py-a,px+t/2,py+a],fill=PLAY+(255,))
+    return im.resize((size,size),Image.LANCZOS)
+
+def icon_old(size):
     big = size * S
     im = Image.new("RGBA", (big, big), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
