@@ -78,7 +78,7 @@ function keyDragStart() {
 }
 function keyDragRestore(st) {
   for (const s2 of st.names) { M.keys[s2] = st.orig[s2].map((k) => Object.assign({}, k, { f: (k.f || []).slice() })); flagsFromKeys(s2); queueWrite(s2); }
-  sel = new Set(); for (const [s2, ts] of st.bys) for (const t of ts) sel.add(id(s2, t));
+  sel = new Set(); for (const [s2, ts] of st.selBys || st.bys) for (const t of ts) sel.add(id(s2, t));
   redraw();
 }
 // frame: 4 px per frame; show(st) puts the new frame / offset into the box, done() refreshes it afterwards
@@ -135,6 +135,11 @@ function valueDragSpec(show, done) {
     prepare: () => prefetchScales(selectedBySpline().keys()),   // in case the selection changed unnoticed
     begin: () => {
       const st = keyDragStart(); if (!st) return null;
+      // path position keys take their values from the path: only the other keys change
+      st.names = st.names.filter((s2) => !isPathXY(s2)); if (!st.names.length) return null;
+      st.selBys = new Map(st.bys);
+      for (const s2 of [...st.bys.keys()]) if (isPathXY(s2)) { st.bys.delete(s2); delete st.orig[s2]; }
+      if (isPathXY(st.f.s)) { const s2 = st.names[0], t = Math.min(...st.bys.get(s2)); st.f = { s: s2, k: st.orig[s2].find((k) => k.t === t) }; }
       // every curve moves at its own speed, so Size and Angle selected together both move sensibly
       st.steps = {};
       for (const s2 of st.names) st.steps[s2] = curveStep(s2, st.orig[s2], st.bys.get(s2));
@@ -175,10 +180,12 @@ function firstSelected() {
   for (const x of sel) { const [s2, t] = splitId(x); const k = (M.keys[s2] || []).find((kk) => kk.t === t); if (k && (!best || t < best.k.t)) best = { s: s2, k }; }
   return best;
 }
+// the selected keys whose value can change (not path position keys)
+function valueSel() { for (const x of sel) if (!isPathXY(splitId(x)[0])) return true; return false; }
 // all selected keys have the same value (otherwise the Value fields stay blank, so Enter can't flatten them by accident)
 function sameValue() {
   let v = null;
-  for (const x of sel) { const [s2, t] = splitId(x); const k = (M.keys[s2] || []).find((kk) => kk.t === t); if (!k) continue; if (v === null) v = k.v; else if (Math.abs(k.v - v) > 1e-9) return false; }
+  for (const x of sel) { const [s2, t] = splitId(x); if (isPathXY(s2) && valueSel()) continue; const k = (M.keys[s2] || []).find((kk) => kk.t === t); if (!k) continue; if (v === null) v = k.v; else if (Math.abs(k.v - v) > 1e-9) return false; }
   return true;
 }
 function fmt(v) { return Math.abs(v - Math.round(v)) < 1e-9 ? String(Math.round(v)) : String(+v.toFixed(4)); }
@@ -189,7 +196,7 @@ function updateBottom(force) {
   if (typeof updateEase === 'function') updateEase();
   if (typeof syncBottomIcons === 'function') syncBottomIcons();
   const f = firstSelected();
-  fT.disabled = fV.disabled = !f;
+  fT.disabled = !f; fV.disabled = !f || !valueSel();
   if ((document.activeElement !== fT || force) && !draggingIn(fT)) {
     const v = !f ? '' : (mT.value === 'time' ? fmt(f.k.t) : '0');
     if (v !== shownT || force) { fT.value = v; shownT = v; }
@@ -209,7 +216,7 @@ function applyFrameValue(frame, frameMode, value, valueMode) {
     if (dt) touched = moveFrom(snapshot(names), bys, dt);
     if (value != null) {
       const now = selectedBySpline();
-      for (const [s2, ts] of now) for (const k of M.keys[s2] || []) if (ts.has(k.t)) k.v = valueMode === 'value' ? value : k.v + value;
+      for (const [s2, ts] of now) if (!isPathXY(s2)) for (const k of M.keys[s2] || []) if (ts.has(k.t)) k.v = valueMode === 'value' ? value : k.v + value;
     }
     return touched;
   }, names);
@@ -240,6 +247,7 @@ function openKeyEdit(cx, cy) {
   kedit.style.left = Math.max(2, Math.min(cx - OX + 8, SW() - r.width - 4)) + 'px';
   kedit.style.top = Math.max(2, Math.min(cy - OY + 8, SH() - r.height - 4)) + 'px';
   const keF = $('keF'), keV = $('keV');
+  if (!valueSel()) keV.disabled = true;   // path position keys: the value comes from the path
   // after a drag the boxes show the keys as they are now (Value blank again when the keys differ)
   const refresh = () => { const c = firstSelected(); if (!c) return; keF.value = fmt(c.k.t); keV.value = sameValue() ? fmt(c.k.v) : ''; };
   numDrag(keF, frameDragSpec((st) => { keF.value = fmt(st.t0 + st.dt); }, refresh));

@@ -5,6 +5,8 @@
 - Number boxes (Time / Value, T and V Offset, Ease In / Out, the key box and the stagger box) can be dragged left / right to change the value live, one undo step per drag. Each control drags at its own speed, taken from its slider range in Fusion (Angle, Size, Center, Blend, Width ...); Shift drags faster, Ctrl finer, Escape puts it back
 - Add key at playhead (I): keys the selected controls, or the animated controls of a selected tool, at the playhead; also in the name column's right-click menu
 - Double-click a control's track where there is no key to add a key on that frame for that control only
+- Path modifiers show two rows: Position (the keys locked to the path's points; their values come from the path and can't be typed or dragged) and Displacement (free keys). They no longer share one row
+- Fixed: dragging a key on a path broke the path (its points collapsed) in a way Ctrl+Z could not undo. Path keys now move, ease and change value in one clean undo step. Deleting path keys, and making position keys Linear or Step, is refused with a note because Fusion can't undo those
 
 ## 1.0.1 (2026-12-20)
 

@@ -239,7 +239,7 @@ function draw() {
     // keys
     ctx.save(); ctx.beginPath(); ctx.rect(tx, y, tw, V.ROW); ctx.clip();
     if (row.type === 'ctrl') {
-      if ((UI.miniCurves || C.curveFill) && row.r.s) drawMiniCurve(row.r.s, y, rs);
+      if ((UI.miniCurves || C.curveFill) && row.r.s && !row.r.path) drawMiniCurve(row.r.s, y, rs);   // a path row holds half of its curve
       if (C.holdBars && row.r.s) {
         const ks = M.keys[row.r.s] || [];
         for (let j = 0; j < ks.length - 1; j++) if (Math.abs(ks[j].v - ks[j + 1].v) < 1e-9) {

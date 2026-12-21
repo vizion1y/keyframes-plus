@@ -6,6 +6,10 @@
 function setInterp(kind) {
   const bys = selectedBySpline();
   if (!bys.size) return;
+  if (kind === 'linear' || kind === 'hold' || kind === 'holdOut') {
+    for (const s of [...bys.keys()]) if (isPathXY(s)) bys.delete(s);
+    if (!bys.size) { showWarn("Path position keys can't be Linear or Step"); return; }
+  }
   edit({ smooth: 'Smooth keys', flat: 'Flatten keys', linear: 'Linear keys', hold: 'Step in keys', holdOut: 'Step out keys' }[kind], () => {
     const touched = [];
     for (const [s, ts] of bys) {
@@ -76,6 +80,7 @@ function cycleHold() {
 function deleteSelected() {
   const bys = selectedBySpline();
   if (!bys.size) return;
+  if ([...bys.keys()].some(isPathCurve)) { showWarn(PATH_DEL); return; }
   edit('Delete keys', () => {
     const touched = [];
     for (const [s, ts] of bys) { M.keys[s] = (M.keys[s] || []).filter((k) => !ts.has(k.t)); touched.push(s); }
