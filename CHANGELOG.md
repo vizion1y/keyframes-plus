@@ -2,14 +2,14 @@
 
 ## 1.0.2 (2026-12-21)
 
-- Number boxes (Time / Value, T and V Offset, Ease In / Out, the key box and the stagger box) can be dragged left / right to change the value live, one undo step per drag. Each control drags at its own speed, taken from its slider range in Fusion (Angle, Size, Center, Blend, Width ...); Shift drags faster, Ctrl finer, Escape puts it back
-- Add key at playhead (Shift+K): keys the selected controls, or the animated controls of a selected tool, at the playhead; also in the name column's right-click menu
-- Double-click a control's track where there is no key to add a key on that frame for that control only
-- A click selects a key only on its drawn shape (plus 1 px), so a box select can start right next to a key
-- Shortcuts are kept in their own file, `shortcuts.json` in the settings folder (`%APPDATA%\vizion1y-keyframes`). Edit it or replace it with someone else's; the panel picks up the change while it runs. Shortcuts set in Settings are written there
-- Path modifiers: keys locked to the path's points (where the position was keyed) show a small lock and can be moved, eased, given a key type and deleted; deleting one also removes its point from the path. They can't take a value, as in Fusion. Free Displacement keys work as usual
-- Fixed: dragging a key on a path could collapse the path's points in a way Ctrl+Z could not undo. Every path key edit is now one clean undo step
-- A key whose handles lie on the straight line to its neighbours shows as Linear, as Fusion draws it
+- Drag number boxes left / right to change them (Time, Value, offsets, ease, key box). Each control drags at a speed that fits its range; Shift faster, Ctrl finer
+- Add key at playhead on the selected controls: Shift+K
+- Double-click a control's track to add a key on that frame
+- Keys are only selected when you click on them, so box selects can start right next to them
+- Shortcuts live in `%APPDATA%\vizion1y-keyframes\shortcuts.json`, easy to edit or share
+- Path keys: points show a small lock and can be moved, eased, retyped and deleted
+- Fixed: dragging a key on a path could break the path beyond undo
+- Keys that Fusion draws as Linear now show as Linear
 
 ## 1.0.1 (2026-12-20)
 
