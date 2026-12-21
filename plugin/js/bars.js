@@ -26,7 +26,8 @@ function numNice(x) {
   const p = Math.pow(10, Math.floor(Math.log10(x))), m = x / p;
   return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * p;
 }
-// spec: begin() -> state or null, rate(e, st) -> units per pixel, apply(st, total), end(st) (async), cancel(st)
+// spec: begin() -> state or null, rate(e, st) -> units per pixel, apply(st, total), end(st) (async), cancel(st),
+// prepare() (optional, on mouse down)
 let numPend = null;
 function numDrag(inp, spec) {
   inp.classList.add('num');
@@ -36,6 +37,7 @@ function numDrag(inp, spec) {
     if (e.button !== 0 || inp.disabled || inp.classList.contains('typing') || act || easeAct) return;
     e.preventDefault();   // no focus and no text selection yet: a drag or a click decides
     numPend = { inp, spec, x0: e.clientX, last: e.clientX, focused: document.activeElement === inp, drag: false };
+    if (spec.prepare) spec.prepare();
   });
 }
 window.addEventListener('mousemove', (e) => {
@@ -94,31 +96,61 @@ function frameDragSpec(show, done) {
     cancel: (st) => { st.dt = 0; keyDragRestore(st); show(st); if (done) done(); },
   };
 }
-// value: one step per pixel, the step sized to the curve being changed (about 200 px for its whole value
-// range; a flat curve uses its value, 0 uses 1), rounded to 1, 2 or 5 so the numbers stay tidy
+// Each control drags at a speed that fits it: 500 px for the range of its own slider in Fusion's Inspector
+// (Size 0-5: 0.01 per px, Angle 0-360: 0.5, Center / Blend 0-1: 0.002, Width 1-4096: 10), rounded to 1, 2 or 5.
+// The ranges come from Fusion (worker "scales") as soon as keys are selected, once per curve and comp.
+const SCALES = {};
+function curveInput(s2) { for (const t of M.tools) for (const r of t.rows || []) if (r.s === s2) return r; return null; }
+const scaleKey = (s2) => M.comp + '|' + s2;
+function prefetchScales(names) {
+  const items = [];
+  for (const s2 of names) {
+    if (scaleKey(s2) in SCALES) continue;
+    const r = curveInput(s2); if (!r || !r.own || !r.oid) continue;   // not in the tool list yet: later
+    SCALES[scaleKey(s2)] = null; items.push([s2, r]);
+  }
+  if (!items.length) return;
+  ask('scales', { items: items.map(([, r]) => ({ own: r.own, oid: r.oid })) }).then((res) => {
+    items.forEach(([s2], i) => {
+      const a = res && res.ok && res.scales ? res.scales[i] : null;
+      if (a && isFinite(a[0]) && isFinite(a[1]) && a[1] > a[0]) SCALES[scaleKey(s2)] = a;
+      else if (!(res && res.ok)) delete SCALES[scaleKey(s2)];   // the call failed: try again next time (no range: keep null)
+    });
+  });
+}
+// step per pixel for one curve: from the control's slider range, else (not read yet, or no range) from the curve:
+// angles 0.5 degrees, others about 200 px for the curve's value range (a flat curve uses its value, 0 uses 1)
+function curveStep(s2, orig, ts) {
+  const r = curveInput(s2), a = SCALES[scaleKey(s2)];
+  if (a) return numNice((a[1] - a[0]) / 500);
+  if (r && /angle|rotat/i.test([r.oid, r.label, r.sub].join(' '))) return 0.5;
+  const vs = orig.map((k) => k.v), sp = Math.max(...vs) - Math.min(...vs);
+  const mag = Math.max(...[...ts].map((t) => Math.abs((orig.find((k) => k.t === t) || { v: 0 }).v)));
+  return numNice((sp > 1e-9 ? sp : mag > 1e-9 ? mag : 1) / 200);
+}
+// value: each selected curve moves by its own step per pixel (curveStep)
 function valueDragSpec(show, done) {
   return {
-    rate: (e, st) => st.step * numMul(e),
+    rate: (e) => numMul(e),   // in pixels: each curve turns them into its own value change
+    prepare: () => prefetchScales(selectedBySpline().keys()),   // in case the selection changed unnoticed
     begin: () => {
       const st = keyDragStart(); if (!st) return null;
-      // keys of several curves move by the same amount: the finest curve sets the step (Size next to Angle)
-      let span = Infinity;
-      for (const s2 of st.names) {
-        const vs = st.orig[s2].map((k) => k.v), sp = Math.max(...vs) - Math.min(...vs);
-        const mag = Math.max(...[...st.bys.get(s2)].map((t) => Math.abs((st.orig[s2].find((k) => k.t === t) || { v: 0 }).v)));
-        span = Math.min(span, sp > 1e-9 ? sp : mag > 1e-9 ? mag : 1);
-      }
-      const v0 = st.f.k.v;
-      st.step = numNice(span / 200);
-      st.v0 = v0; st.same = sameValue(); st.dv = 0;
+      // every curve moves at its own speed, so Size and Angle selected together both move sensibly
+      st.steps = {};
+      for (const s2 of st.names) st.steps[s2] = curveStep(s2, st.orig[s2], st.bys.get(s2));
+      st.step = st.steps[st.f.s];   // the box shows the first selected key's curve
+      st.v0 = st.f.k.v; st.same = sameValue() && new Set(Object.values(st.steps)).size === 1;
+      st.px = null; st.dv = 0;
       return st;
     },
     apply: (st, total) => {
-      const q = st.step / 10, dv = +(Math.round(total / q) * q).toPrecision(12);
-      if (dv === st.dv) return;
-      st.dv = dv;
+      const px = Math.round(total * 10) / 10;   // a tenth of a pixel: fine enough for Ctrl
+      if (px === st.px) return;
+      st.px = px;
+      const dvOf = (s2) => +(px * st.steps[s2]).toPrecision(12);
+      st.dv = dvOf(st.f.s);
       for (const s2 of st.names) {
-        const ts = st.bys.get(s2);
+        const ts = st.bys.get(s2), dv = dvOf(s2);
         M.keys[s2] = st.orig[s2].map((k) => Object.assign({}, k, { f: (k.f || []).slice(), v: ts.has(k.t) ? +(k.v + dv).toPrecision(12) : k.v }));
         queueWrite(s2);
       }
@@ -150,7 +182,10 @@ function sameValue() {
   return true;
 }
 function fmt(v) { return Math.abs(v - Math.round(v)) < 1e-9 ? String(Math.round(v)) : String(+v.toFixed(4)); }
+let scaleSel = null, scaleN = 0;
 function updateBottom(force) {
+  // drag ranges of the selected curves, read once per curve (checked when the selection changes, not on every redraw)
+  if (sel.size && (sel !== scaleSel || sel.size !== scaleN)) { scaleSel = sel; scaleN = sel.size; prefetchScales(selectedBySpline().keys()); }
   if (typeof updateEase === 'function') updateEase();
   if (typeof syncBottomIcons === 'function') syncBottomIcons();
   const f = firstSelected();

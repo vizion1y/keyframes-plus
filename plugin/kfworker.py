@@ -1979,6 +1979,19 @@ def handle(m):
             except Exception:
                 out_.append(None)
         return {"values": out_}
+    if cmd == "scales":
+        # each control's own slider range (what Fusion's Inspector slider spans): the panel sizes number box
+        # drags from it. One attribute per GetAttrs call: a full attribute table would not be freed (see view_attrs)
+        out_ = []
+        for it in m.get("items") or []:
+            try:
+                tool = c.FindTool(it["own"])
+                inp = getattr(tool, it["oid"]) if tool is not None else None
+                out_.append([inp.GetAttrs("INPN_MinScale"), inp.GetAttrs("INPN_MaxScale"), inp.GetAttrs("INPID_InputControl")]
+                            if inp is not None else None)
+            except Exception:
+                out_.append(None)
+        return {"scales": out_}
     if cmd == "value":
         tool = c.FindTool(m["own"])
         if tool is None:

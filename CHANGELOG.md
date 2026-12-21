@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Number boxes (Time / Value, T and V Offset, Ease In / Out, the key box and the stagger box) can be dragged left / right to change the value live, one undo step per drag; Shift drags faster, Ctrl finer, Escape puts it back
+- Number boxes (Time / Value, T and V Offset, Ease In / Out, the key box and the stagger box) can be dragged left / right to change the value live, one undo step per drag. Each control drags at its own speed, taken from its slider range in Fusion (Angle, Size, Center, Blend, Width ...); Shift drags faster, Ctrl finer, Escape puts it back
 - Add key at playhead (I): keys the selected controls, or the animated controls of a selected tool, at the playhead; also in the name column's right-click menu
 - Double-click a control's track where there is no key to add a key on that frame for that control only
 
