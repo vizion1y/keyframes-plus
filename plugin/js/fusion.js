@@ -181,6 +181,7 @@ function renameCurves(map) {
     if (resyncNames.delete(o)) resyncNames.add(n);
   }
   for (const t of M.tools) for (const r of t.rows || []) if (r.s && map[r.s]) r.s = map[r.s];
+  pathSetOf = null;
   sel = new Set([...sel].map((x) => { const [s2, t] = splitId(x); return map[s2] ? id(map[s2], t) : x; }));
   rowSel = new Set([...rowSel].map((k) => k.startsWith('ctrl:') && map[k.slice(5)] ? 'ctrl:' + map[k.slice(5)] : k));
   if (focusS && map[focusS]) focusS = map[focusS];

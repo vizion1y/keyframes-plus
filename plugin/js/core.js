@@ -55,7 +55,12 @@ let uidCounter = 0;    // identity of keys within an edit (orig -> final mapping
 // Fusion can't undo deleting their keys, nor making a locked key Linear or Step (the worker refuses those too).
 const isPathXY = (s) => typeof s === 'string' && s.endsWith('#xy');
 // a Path's Displacement curve shows as two rows ("<curve>#xy" Position, "<curve>" Displacement): the other one
-const pathTwin = (s) => isPathXY(s) ? s.slice(0, -3) : (M.tools.some((t) => (t.rows || []).some((r) => r.s === s && r.path)) ? s + '#xy' : null);
+let pathSetOf = null, pathSet = new Set();   // path curves of M.tools (rebuilt when the structure changes)
+const pathTwin = (s) => {
+  if (isPathXY(s)) return s.slice(0, -3);
+  if (pathSetOf !== M.tools) { pathSetOf = M.tools; pathSet = new Set(); for (const t of M.tools) for (const r of t.rows || []) if (r.path && r.s && !isPathXY(r.s)) pathSet.add(r.s); }
+  return pathSet.has(s) ? s + '#xy' : null;
+};
 let playing = false, fps = 24, tRecv = 0, playDir = 1;
 // while playing, glide between the frames Fusion reports (corrected by every real frame)
 function dispTime() {
@@ -338,10 +343,26 @@ document.getElementById('filters').addEventListener('dblclick', () => {
   buildRows(); redraw();
 });
 
-function splinesOfRow(row) { return row.type === 'ctrl' ? (row.r.s ? [row.r.s] : []) : row.tool.rows.filter((r) => !exprOverrides(row.tool, r)).map((r) => r.s); }
+// a path's Displacement row also carries the Position keys: each one is the same key as on the Position row
+// (Fusion keeps one curve key per path point), so they select, move and delete together. Free Displacement keys stay its own.
+const isPathDisp = (row) => row.type === 'ctrl' && !!row.r.path && !!row.r.s && !isPathXY(row.r.s);
+function splinesOfRow(row) {
+  if (row.type === 'ctrl') return row.r.s ? (isPathDisp(row) ? [row.r.s, row.r.s + '#xy'] : [row.r.s]) : [];
+  return row.tool.rows.filter((r) => !exprOverrides(row.tool, r)).map((r) => r.s);
+}
+// all keys of a path curve (both rows) in time order: the neighbours a key's type and easing are judged against
+function curveKeysOf(s) {
+  const tw = pathTwin(s);
+  return tw ? (M.keys[s] || []).concat(M.keys[tw] || []).sort((a, b) => a.t - b.t) : (M.keys[s] || []);
+}
+// the key of a control row at the playhead: { s, k } (on a Displacement row also a linked Position key)
+function rowKeyAt(row) {
+  for (const s of splinesOfRow(row)) { const k = (M.keys[s] || []).find((kk) => Math.abs(kk.t - M.time) < 1e-6); if (k) return { s, k }; }
+  return null;
+}
 
 function keyTimesOfRow(row) {
-  if (row.type === 'ctrl') return (M.keys[row.r.s] || []).map((k) => k.t);
+  if (row.type === 'ctrl' && !isPathDisp(row)) return (M.keys[row.r.s] || []).map((k) => k.t);
   const set = new Set();
   for (const s of splinesOfRow(row)) for (const k of M.keys[s] || []) set.add(k.t);
   return [...set].sort((a, b) => a - b);

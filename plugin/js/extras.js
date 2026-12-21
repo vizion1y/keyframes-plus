@@ -176,7 +176,7 @@ function restoreView() {
 
 // mini curve behind the keys of a control row
 function drawMiniCurve(s, y, on) {
-  const ks = M.keys[s]; if (!ks || ks.length < 2) return;
+  const ks = curveKeysOf(s); if (!ks || ks.length < 2) return;   // a path's Displacement row: the whole curve, Position keys included
   let lo = Infinity, hi = -Infinity;
   for (const k of ks) { lo = Math.min(lo, k.v); hi = Math.max(hi, k.v); }
   if (!(hi > lo)) return;
@@ -226,7 +226,8 @@ function keySelectedAtPlayhead() {
 async function addKeysAt(t, targets) {
   t = Math.round(t);
   // a path's Position row takes no new keys here (each one is a point of the path: key the control in Fusion)
-  const anim = targets.filter((r) => r.r.s && !isPathXY(r.r.s)), stat = targets.filter((r) => !r.r.s && r.r.kind === 'static');
+  // nor a Displacement row where a linked Position key already sits (that key's value comes from the path)
+  const anim = targets.filter((r) => r.r.s && !isPathXY(r.r.s) && !(isPathDisp(r) && (M.keys[r.r.s + '#xy'] || []).some((k) => Math.abs(k.t - t) < 1e-6))), stat = targets.filter((r) => !r.r.s && r.r.kind === 'static');
   if (anim.length) {
     if (!(await waitFlags(anim.map((r) => r.r.s)))) return;
     const res = await ask('values', { t, items: anim.map((r) => ({ own: r.r.own || r.tool.name, oid: r.r.oid })) });

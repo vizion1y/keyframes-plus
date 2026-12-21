@@ -68,11 +68,11 @@ function shapeOnly(x, y, kind, r, fill) {
 // keys of one curve. Dense baked / tracked curves: a run of 3+ keys closer than 2 px with the same look is one band
 // (it looks the same as the overlapping glyphs, which cost one fill + stroke each), with its first and last key drawn
 function drawKeyRun(s, cy, tx, base, dim) {
-  const ks = M.keys[s] || [], R = KEY_R(), vis = [];
+  const ks = M.keys[s] || [], all = curveKeysOf(s), R = KEY_R(), vis = [];
   for (const k of ks) { const x = xOf(k.t); if (x < tx - 8 || x > W + 8) continue; vis.push({ k, x, on: sel.has(id(s, k.t)) }); }
   const one = (v) => {
     if (v.on && dim) ctx.globalAlpha = 1;
-    shape(v.x, cy, kindOf(v.k, ks), R, v.on ? C.keySel : base);
+    shape(v.x, cy, kindOf(v.k, all), R, v.on ? C.keySel : base);
     if (v.on && dim) ctx.globalAlpha = C.dimAlpha || 0.45;
   };
   for (let i = 0; i < vis.length;) {
@@ -239,7 +239,7 @@ function draw() {
     // keys
     ctx.save(); ctx.beginPath(); ctx.rect(tx, y, tw, V.ROW); ctx.clip();
     if (row.type === 'ctrl') {
-      if ((UI.miniCurves || C.curveFill) && row.r.s && !row.r.path) drawMiniCurve(row.r.s, y, rs);   // a path row holds half of its curve
+      if ((UI.miniCurves || C.curveFill) && row.r.s && !isPathXY(row.r.s)) drawMiniCurve(row.r.s, y, rs);   // the Position row's values come from the path
       if (C.holdBars && row.r.s) {
         const ks = M.keys[row.r.s] || [];
         for (let j = 0; j < ks.length - 1; j++) if (Math.abs(ks[j].v - ks[j + 1].v) < 1e-9) {
@@ -248,7 +248,7 @@ function draw() {
           ctx.fillStyle = both ? C.keySelPart : C.holdBar; ctx.fillRect(a, cy - 2, b - a, 4);
         }
       }
-      drawKeyRun(row.r.s, cy, tx, keyColor(row), dim);
+      for (const s of splinesOfRow(row)) drawKeyRun(s, cy, tx, keyColor(row), dim);
     } else {
       if (row.tl) drawBar(row, y);
       if (!expanded[row.tool.name]) drawSummaryKeys(row, row.tl && C.barStyle === 'slim' ? cy - 3 : cy, tx, !!row.tl && C.barStyle !== 'slim');
@@ -374,7 +374,7 @@ function drawNav(row, cy, i) {
   if (C.navSel && i !== hoverRow && !rowSel.has(rowKey(row)) && !M.sel.includes(row.tool.name)) {
     // quiet: only a small key mark on control rows (accent when a key sits at the playhead)
     if (row.type === 'ctrl' && !isPathXY(row.r.s)) {
-      const on = row.r.s && !!keyAtTime(row.r.s);
+      const on = !!rowKeyAt(row);
       ctx.beginPath(); ctx.moveTo(n.key, cy - 3); ctx.lineTo(n.key + 3, cy); ctx.lineTo(n.key, cy + 3); ctx.lineTo(n.key - 3, cy); ctx.closePath();
       ctx.fillStyle = on ? C.keySel : '#5a5a5a'; ctx.fill();
     }
@@ -389,7 +389,7 @@ function drawNav(row, cy, i) {
   if (hasNext) { ctx.beginPath(); ctx.moveTo(n.next - 2, cy - 4); ctx.lineTo(n.next + 2, cy); ctx.lineTo(n.next - 2, cy + 4); ctx.stroke(); }
   ctx.lineCap = 'butt'; ctx.lineJoin = 'miter';
   if (row.type === 'ctrl' && !isPathXY(row.r.s)) {   // no key button on a path's Position row: its keys are the path's points
-    const on = !!keyAtTime(row.r.s);
+    const on = !!rowKeyAt(row);
     ctx.beginPath(); ctx.moveTo(n.key, cy - 4); ctx.lineTo(n.key + 4, cy); ctx.lineTo(n.key, cy + 4); ctx.lineTo(n.key - 4, cy); ctx.closePath();
     ctx.fillStyle = on ? C.keySel : C.navKey; ctx.fill();
   }
@@ -410,9 +410,10 @@ function navClick(row, x) {
     return true;
   }
   if (row.type === 'ctrl' && Math.abs(x - n.key) <= 6.5 && !isPathXY(row.r.s)) {
-    const s = row.r.s, k = keyAtTime(s);
-    if (k) edit('Remove keyframe', () => { M.keys[s] = (M.keys[s] || []).filter((kk) => kk !== k); sel.delete(id(s, k.t)); return [s]; }, [s]);
+    const hit = rowKeyAt(row);
+    if (hit) { const { s: ks, k } = hit; edit('Remove keyframe', () => { M.keys[ks] = (M.keys[ks] || []).filter((kk) => kk !== k); sel.delete(id(ks, k.t)); return [ks]; }, [ks]); }   // a linked Position key: removes the path point
     else {
+      const s = row.r.s;
       const t = M.time;
       ask('value', { own: row.r.own, oid: row.r.oid, t }).then((r) => {
         if (!r.ok || typeof r.v !== 'number') { showWarn('Add key failed: ' + (r.err || 'no numeric value')); return; }
@@ -432,7 +433,7 @@ function drawSummaryKeys(row, cy, tx, onBar) {
   for (const t of keyTimesOfRow(row)) {
     const x = xOf(t); if (x < tx - 8 || x > W + 8) continue;
     const ids = [], kinds = new Set();
-    for (const s of ss) { const k = (M.keys[s] || []).find((kk) => Math.abs(kk.t - t) < 1e-6); if (k) { ids.push(id(s, t)); kinds.add(kindOf(k, M.keys[s])); } }
+    for (const s of ss) { const k = (M.keys[s] || []).find((kk) => Math.abs(kk.t - t) < 1e-6); if (k) { ids.push(id(s, t)); kinds.add(kindOf(k, curveKeysOf(s))); } }
     const allSel = ids.length && ids.every((x2) => sel.has(x2)), anySel = ids.some((x2) => sel.has(x2));
     shape(x, cy, kinds.size === 1 ? [...kinds][0] : 'mixed', KEY_R() * (onBar ? 0.85 : 1), allSel ? C.keySel : anySel ? C.keySelPart : (onBar ? C.keyOnBar : sumKeyColor(row)));
   }
