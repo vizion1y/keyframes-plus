@@ -3,10 +3,13 @@
 'use strict';
 
 // ---------------- mouse ----------------
+// a key is hit only on its drawn icon (plus 1 px), not anywhere in its row, so a box select can start right next to keys
 function hitKey(x, y) {
   const i = rowAtY(y); if (i < 0 || x < TX()) return null;
   const row = rows[i];
-  let best = null, bd = KEY_R() + 3;
+  const cy = yOfRow(i) + V.ROW / 2 - (row.type === 'tool' && row.tl && C.barStyle === 'slim' ? 3 : 0);   // as drawn
+  if (Math.abs(y - cy) > KEY_R() + 1) return null;
+  let best = null, bd = KEY_R() + 1;
   for (const t of keyTimesOfRow(row)) { const d = Math.abs(xOf(t) - x); if (d < bd) { bd = d; best = t; } }
   return best == null ? null : { row, t: best, ids: idsAt(row, best) };
 }
