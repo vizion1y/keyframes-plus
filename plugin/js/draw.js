@@ -68,11 +68,12 @@ function shapeOnly(x, y, kind, r, fill) {
 // keys of one curve. Dense baked / tracked curves: a run of 3+ keys closer than 2 px with the same look is one band
 // (it looks the same as the overlapping glyphs, which cost one fill + stroke each), with its first and last key drawn
 function drawKeyRun(s, cy, tx, base, dim) {
-  const ks = M.keys[s] || [], R = KEY_R(), vis = [];
+  const ks = M.keys[s] || [], all = curveKeysOf(s), R = KEY_R(), vis = [], pt = isPathXY(s);
   for (const k of ks) { const x = xOf(k.t); if (x < tx - 8 || x > W + 8) continue; vis.push({ k, x, on: sel.has(id(s, k.t)) }); }
   const one = (v) => {
     if (v.on && dim) ctx.globalAlpha = 1;
-    shape(v.x, cy, kindOf(v.k, ks), R, v.on ? C.keySel : base);
+    shape(v.x, cy, pt ? pathKind(v.k, all) : kindOf(v.k, all), R, v.on ? C.keySel : base);
+    if (pt) pointMark(v.x, cy, R, v.on ? C.keySel : base);
     if (v.on && dim) ctx.globalAlpha = C.dimAlpha || 0.45;
   };
   for (let i = 0; i < vis.length;) {
@@ -100,6 +101,36 @@ function nodeColOf(tool) {
   return NODE_COLORS[((e && e.cat) || tool.cat || '').split('\\')[0]] || null;
 }
 
+// a key locked to a path point (it holds the point's position; its value comes from the path): a small solid lock
+// on the key's top right, half over it, in the key's colour with a dark edge. Drawn on whole device pixels from a
+// pixel map (an odd width keeps it symmetric), a bigger map from key size L up.
+const LOCK_PX = {
+  s: ['..XXX..', '.X...X.', '.X...X.', 'XXXXXXX', 'XXXXXXX', 'XXXXXXX', 'XXXXXXX'],
+  l: ['..XXXXX..', '.X.....X.', '.X.....X.', '.X.....X.', 'XXXXXXXXX', 'XXXXXXXXX', 'XXXX.XXXX', 'XXXX.XXXX', 'XXXXXXXXX'],
+};
+function pointMark(x, cy, R, fill) {
+  const map = R >= 8 ? LOCK_PX.l : LOCK_PX.s, w = map[0].length, h = map.length;
+  const u = Math.max(1, Math.round(dpr)) / dpr;   // one lock pixel = whole device pixels
+  const snap = (v) => Math.round(v * dpr) / dpr;
+  const x0 = snap(x + R * 0.8) - Math.floor(w / 2) * u, y0 = snap(cy - R * 0.75) - Math.floor(h / 2) * u;
+  const on = (i, j) => j >= 0 && j < h && i >= 0 && i < w && map[j][i] === 'X';
+  // dark edge: every pixel touching the lock, so the shackle's inside and the keyhole read dark over the key too
+  ctx.fillStyle = C.keyStroke || '#111';
+  for (let j = -1; j <= h; j++) for (let i = -1; i <= w; i++) {
+    if (on(i, j)) continue;
+    let n = false;
+    for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) if (on(i + di, j + dj)) n = true;
+    if (n) ctx.fillRect(x0 + i * u, y0 + j * u, u, u);
+  }
+  ctx.fillStyle = fill;
+  for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) if (map[j][i] === 'X') ctx.fillRect(x0 + i * u, y0 + j * u, u, u);
+}
+// a path point key without handles (a path's only point; Fusion adds no Linear flag to the first point) is drawn
+// as Linear: it gets a handle on the straight line to the next point once there is one
+function pathKind(k, ks) {
+  const kd = kindOf(k, ks);
+  return kd === 'smooth' && k.lt == null && k.rt == null ? 'linear' : kd;
+}
 // ks: the key's spline (optional). Fusion keeps the Linear flag when you drag a handle in its Spline view,
 // but then draws the curve from the handles: only call it linear while the handles still lie on the straight line.
 function onLine(k, ks) {
@@ -115,6 +146,9 @@ function kindOf(k, ks) {
   if (f.includes('Linear') && (!ks || onLine(k, ks))) return 'linear';
   const flatL = k.lt == null || Math.abs(k.lv || 0) < 1e-9, flatR = k.rt == null || Math.abs(k.rv || 0) < 1e-9;
   if ((k.lt != null || k.rt != null) && flatL && flatR) return 'ease';
+  // no Linear flag, but every handle lies on the straight line to its neighbour: Fusion draws it straight
+  // (the first point of a Path gets no Linear flag, only a handle a third of the way to the next point)
+  if (ks && (k.lt != null || k.rt != null) && ks.includes(k) && onLine(k, ks)) return 'linear';
   return 'smooth';
 }
 
@@ -222,7 +256,7 @@ function draw() {
         ctx.fillStyle = C.via; clipText(row.tool.name + ' ›', 10, cy, V.LW - 16 - navRoom(row));
         const w = ctx.measureText(row.tool.name + ' › ').width;
         ctx.fillStyle = rowSel.has(rowKey(row)) ? C.nameSel : C.name;
-        clipText(r.label + (r.via ? ' › ' + r.sub : ''), 10 + w, cy, V.LW - 16 - w - navRoom(row));
+        clipText(r.label + (r.via && !r.path ? ' › ' + r.sub : ''), 10 + w, cy, V.LW - 16 - w - navRoom(row));
         if (r.kind === 'expr') drawExtraTrack(row, y, cy);
       } else if (r.kind === 'static') { ctx.fillStyle = C.static; clipText(r.label, CTRL_X(), cy, V.LW - CTRL_X() - 6 - navRoom(row)); }
       else if (r.kind === 'expr' || r.kind === 'mod') {
@@ -231,7 +265,7 @@ function draw() {
       } else if (r.via) {
         clipText(r.label, CTRL_X(), cy, V.LW - CTRL_X() - 6 - navRoom(row));
         const w = ctx.measureText(r.label).width;
-        ctx.fillStyle = C.via; clipText(' › ' + r.sub + '  (' + r.via + ')', CTRL_X() + w, cy, V.LW - CTRL_X() - 6 - w - navRoom(row));
+        ctx.fillStyle = C.via; clipText((r.path ? '' : ' › ' + r.sub) + '  (' + r.via + ')', CTRL_X() + w, cy, V.LW - CTRL_X() - 6 - w - navRoom(row));
       } else clipText(r.label, CTRL_X(), cy, V.LW - CTRL_X() - 6 - navRoom(row));
       if (hid) { ctx.globalAlpha = dim ? C.dimAlpha || 0.45 : 1; ctx.font = FONT; }
     }
@@ -239,7 +273,7 @@ function draw() {
     // keys
     ctx.save(); ctx.beginPath(); ctx.rect(tx, y, tw, V.ROW); ctx.clip();
     if (row.type === 'ctrl') {
-      if ((UI.miniCurves || C.curveFill) && row.r.s) drawMiniCurve(row.r.s, y, rs);
+      if ((UI.miniCurves || C.curveFill) && row.r.s && !isPathXY(row.r.s)) drawMiniCurve(row.r.s, y, rs);   // the Position row's values come from the path
       if (C.holdBars && row.r.s) {
         const ks = M.keys[row.r.s] || [];
         for (let j = 0; j < ks.length - 1; j++) if (Math.abs(ks[j].v - ks[j + 1].v) < 1e-9) {
@@ -248,7 +282,7 @@ function draw() {
           ctx.fillStyle = both ? C.keySelPart : C.holdBar; ctx.fillRect(a, cy - 2, b - a, 4);
         }
       }
-      drawKeyRun(row.r.s, cy, tx, keyColor(row), dim);
+      for (const s of splinesOfRow(row)) drawKeyRun(s, cy, tx, keyColor(row), dim);
     } else {
       if (row.tl) drawBar(row, y);
       if (!expanded[row.tool.name]) drawSummaryKeys(row, row.tl && C.barStyle === 'slim' ? cy - 3 : cy, tx, !!row.tl && C.barStyle !== 'slim');
@@ -373,8 +407,8 @@ function drawNav(row, cy, i) {
   const n = navX();
   if (C.navSel && i !== hoverRow && !rowSel.has(rowKey(row)) && !M.sel.includes(row.tool.name)) {
     // quiet: only a small key mark on control rows (accent when a key sits at the playhead)
-    if (row.type === 'ctrl') {
-      const on = row.r.s && !!keyAtTime(row.r.s);
+    if (row.type === 'ctrl' && !isPathXY(row.r.s)) {
+      const on = !!rowKeyAt(row);
       ctx.beginPath(); ctx.moveTo(n.key, cy - 3); ctx.lineTo(n.key + 3, cy); ctx.lineTo(n.key, cy + 3); ctx.lineTo(n.key - 3, cy); ctx.closePath();
       ctx.fillStyle = on ? C.keySel : '#5a5a5a'; ctx.fill();
     }
@@ -388,8 +422,8 @@ function drawNav(row, cy, i) {
   if (hasPrev) { ctx.beginPath(); ctx.moveTo(n.prev + 2, cy - 4); ctx.lineTo(n.prev - 2, cy); ctx.lineTo(n.prev + 2, cy + 4); ctx.stroke(); }
   if (hasNext) { ctx.beginPath(); ctx.moveTo(n.next - 2, cy - 4); ctx.lineTo(n.next + 2, cy); ctx.lineTo(n.next - 2, cy + 4); ctx.stroke(); }
   ctx.lineCap = 'butt'; ctx.lineJoin = 'miter';
-  if (row.type === 'ctrl') {
-    const on = !!keyAtTime(row.r.s);
+  if (row.type === 'ctrl' && !isPathXY(row.r.s)) {   // no key button on a path's Position row: its keys are the path's points
+    const on = !!rowKeyAt(row);
     ctx.beginPath(); ctx.moveTo(n.key, cy - 4); ctx.lineTo(n.key + 4, cy); ctx.lineTo(n.key, cy + 4); ctx.lineTo(n.key - 4, cy); ctx.closePath();
     ctx.fillStyle = on ? C.keySel : C.navKey; ctx.fill();
   }
@@ -409,10 +443,11 @@ function navClick(row, x) {
     else flashStatus(row.r.kind === 'expr' ? 'Driven by an expression' : 'Driven by ' + row.r.mod, 1500);
     return true;
   }
-  if (row.type === 'ctrl' && Math.abs(x - n.key) <= 6.5) {
-    const s = row.r.s, k = keyAtTime(s);
-    if (k) edit('Remove keyframe', () => { M.keys[s] = (M.keys[s] || []).filter((kk) => kk !== k); sel.delete(id(s, k.t)); return [s]; }, [s]);
+  if (row.type === 'ctrl' && Math.abs(x - n.key) <= 6.5 && !isPathXY(row.r.s)) {
+    const hit = rowKeyAt(row);
+    if (hit) { const { s: ks, k } = hit; edit('Remove keyframe', () => { M.keys[ks] = (M.keys[ks] || []).filter((kk) => kk !== k); sel.delete(id(ks, k.t)); return [ks]; }, [ks]); }   // a linked Position key: removes the path point
     else {
+      const s = row.r.s;
       const t = M.time;
       ask('value', { own: row.r.own, oid: row.r.oid, t }).then((r) => {
         if (!r.ok || typeof r.v !== 'number') { showWarn('Add key failed: ' + (r.err || 'no numeric value')); return; }
@@ -432,7 +467,7 @@ function drawSummaryKeys(row, cy, tx, onBar) {
   for (const t of keyTimesOfRow(row)) {
     const x = xOf(t); if (x < tx - 8 || x > W + 8) continue;
     const ids = [], kinds = new Set();
-    for (const s of ss) { const k = (M.keys[s] || []).find((kk) => Math.abs(kk.t - t) < 1e-6); if (k) { ids.push(id(s, t)); kinds.add(kindOf(k, M.keys[s])); } }
+    for (const s of ss) { const k = (M.keys[s] || []).find((kk) => Math.abs(kk.t - t) < 1e-6); if (k) { ids.push(id(s, t)); kinds.add(kindOf(k, curveKeysOf(s))); } }
     const allSel = ids.length && ids.every((x2) => sel.has(x2)), anySel = ids.some((x2) => sel.has(x2));
     shape(x, cy, kinds.size === 1 ? [...kinds][0] : 'mixed', KEY_R() * (onBar ? 0.85 : 1), allSel ? C.keySel : anySel ? C.keySelPart : (onBar ? C.keyOnBar : sumKeyColor(row)));
   }

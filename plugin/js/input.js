@@ -3,11 +3,32 @@
 'use strict';
 
 // ---------------- mouse ----------------
+// a key is hit only on its drawn icon (its own shape plus 1 px), not anywhere in its row, so a box select can
+// start right next to keys. The hourglass counts as its full width top to bottom, so its thin waist is easy to hit.
+function inKeyShape(kind, dx, dy, r) {
+  const e = 1; dx = Math.abs(dx); dy = Math.abs(dy);
+  if (kind === 'smooth') return Math.hypot(dx, dy) <= r * 0.78 + e;
+  if (kind === 'ease') return dx <= r * 0.8 + e && dy <= r + e;
+  if (kind === 'stepIn' || kind === 'stepOut') return dx <= r * 0.75 + e && dy <= r * 0.75 + e;
+  if (kind === 'mixed') r *= 0.8;
+  return dx + dy <= r + e * 1.5;   // diamond (linear, mixed)
+}
 function hitKey(x, y) {
   const i = rowAtY(y); if (i < 0 || x < TX()) return null;
   const row = rows[i];
-  let best = null, bd = KEY_R() + 3;
-  for (const t of keyTimesOfRow(row)) { const d = Math.abs(xOf(t) - x); if (d < bd) { bd = d; best = t; } }
+  const summary = row.type !== 'ctrl', onBar = summary && !!row.tl && C.barStyle !== 'slim';
+  const cy = yOfRow(i) + V.ROW / 2 - (summary && row.tl && C.barStyle === 'slim' ? 3 : 0);   // as drawn
+  const r = KEY_R() * (onBar ? 0.85 : 1), dy = y - cy;
+  if (Math.abs(dy) > r + 1) return null;
+  const ss = summary ? splinesOfRow(row) : [row.r.s];
+  let best = null, bd = Infinity;
+  for (const t of keyTimesOfRow(row)) {
+    const dx = xOf(t) - x; if (Math.abs(dx) > r + 1 || Math.abs(dx) >= bd) continue;
+    const kinds = new Set();
+    for (const s2 of ss) { const ks = M.keys[s2] || [], k = ks.find((kk) => Math.abs(kk.t - t) < 1e-6); if (k) kinds.add(kindOf(k, ks)); }
+    if (!inKeyShape(kinds.size === 1 ? [...kinds][0] : 'mixed', dx, dy, r)) continue;
+    bd = Math.abs(dx); best = t;
+  }
   return best == null ? null : { row, t: best, ids: idsAt(row, best) };
 }
 
@@ -90,6 +111,11 @@ cv.addEventListener('mousedown', (e) => {
     const cx = e.clientX, cy = e.clientY; act = null; redraw();
     setTimeout(() => openKeyEdit(cx, cy), 0);
     return;
+  }
+  // double-click on a control's track where there is no key: a key on that frame, for that control only
+  if (!hit && e.detail === 2 && y >= V.RH) {
+    const ri = rowAtY(y), row = ri >= 0 ? rows[ri] : null;
+    if (row && row.type === 'ctrl' && (row.r.s || row.r.kind === 'static')) { act = null; addKeysAt(Math.round(tOf(x)), [row]); return; }
   }
   if (!hit && y >= V.RH && Math.abs(x - xOf(M.time)) <= 4) { act = { type: 'scrub' }; return; }
   if (isTL() && !hit) {
@@ -189,6 +215,7 @@ window.addEventListener('mousemove', (e) => {
 function cancelAct() {
   const a = act; act = null;
   if (!a) return;
+  if (a.type === 'num') { numCancel(a); return; }   // a dragged number box
   if ((a.type === 'drag' || a.type === 'stretch') && a.moved) {
     for (const s2 of a.splines) { M.keys[s2] = (a.orig[s2] || []).map((k) => Object.assign({}, k, { f: (k.f || []).slice() })); flagsFromKeys(s2); queueWrite(s2); }
     sel = new Set(); for (const [s2, ts] of a.selOrig) for (const t of ts) sel.add(id(s2, t));
@@ -212,6 +239,7 @@ async function finishAct() {
   if (!a) return;
   // row selection stays in the panel: Fusion's selection and Flow view only change via right-click > Select tool in Fusion
   if (a.type === 'rowdrag') { redraw(); return; }
+  if (a.type === 'num') { await numEnd(a); redraw(); return; }   // a dragged number box: one undo step
   // the live preview had no undo entry: now record the net change as one Fusion step
   if (a.type === 'trim' && a.moved && a.d) {
     const trims = a.members.filter((m) => m.cur).map((m) => trimW(m.name, m.cur, m.orig));
@@ -291,6 +319,7 @@ const ACTIONS = {
   rowUpExt: () => moveRowSel(-1, true), rowDownExt: () => moveRowSel(1, true),
   rowTop: () => moveRowSel(-Infinity, false), rowBottom: () => moveRowSel(Infinity, false),
   rowTopExt: () => moveRowSel(-Infinity, true), rowBottomExt: () => moveRowSel(Infinity, true),
+  addKey: () => keySelectedAtPlayhead(),
   zoomSel: () => zoomToSelection(), rename: () => { const r = rows.find((x) => x.type === 'tool' && rowSel.has(rowKey(x))); if (r) startRename(r); },
 };
 // sliders, checkboxes and dropdowns give the keyboard back once used, so shortcuts keep working

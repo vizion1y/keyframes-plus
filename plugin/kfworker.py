@@ -145,6 +145,8 @@ class S:
     splines = {}          # spline name -> spline object
     sent = {}             # spline name -> serialized keys last sent
     flags = {}            # spline name -> {frame(str): [flag, ...]}
+    paths = {}            # path curves (see add_mod_rows)
+    renamed = {}          # curves a commit replaced: old name -> new name
     flags_pending = set()
     flags_token = 0
     flags_wait = None     # (token, names, t0)
@@ -165,6 +167,8 @@ class S:
     conn = {}             # tool name -> (checked at, required image input connected, source tool names)
     warm = None           # Keyframes-mode prewarm of the timeline caches: None = not looked yet, {RegID: tool} = to read, True = done
     warm_wait = None      # pending prewarm pass: (token, asked at)
+    spare_wait = None     # pending clean-up of left-over path curves: (token, asked at)
+    spare_done = set()    # comps cleaned up this session (kept across comp switches)
     warm_from = 1         # prewarm listing: index in the tool list to go on from (None = listing done)
     warm_part = {}        # RegID -> (next input index, required image ids so far) of a list read only in part
     t_warm = 0.0
@@ -183,13 +187,22 @@ class S:
     meta_send = True      # send range + markers with the next meta pass
     count_adopt = False   # remember the next tool count without rescanning (a rescan is already on its way)
     t_marks = 0.0
+    paths = {}            # Path modifier Displacement curves (real name -> True): two rows, see add_mod_rows
+
+
+XY = "#xy"   # name suffix of the row that shows a path curve's locked (position) keys
+
+
+def real_of(n):
+    return n[:-len(XY)] if n.endswith(XY) else n
 
 
 def reset():
-    S.comp = None; S.comp_name = None; S.tools = []; S.splines = {}; S.sent = {}; S.flags = {}
+    S.comp = None; S.comp_name = None; S.tools = []; S.splines = {}; S.sent = {}; S.flags = {}; S.paths = {}; S.renamed = {}
     S.flags_pending = set(); S.flags_wait = None; S.count_sig = None; S.force = True; S.sel = []; S.tl_wait = None; S.gen = {}
     S.warm = None; S.warm_wait = None; S.scan_wait = None; S.sel_wait = None; S.warm_from = 1; S.warm_part = {}
     S.keys_want = {}; S.keys_force = set(); S.keys_wait = None; S.meta_wait = None; S.meta_send = True; S.count_adopt = False
+    S.spare_wait = None
 
 
 def attr(o, k):
@@ -366,7 +379,7 @@ for _, s in ipairs(sortedvals(comp:GetToolList(false, "BezierSpline"))) do
         local ra = real:GetAttrs()
         local ta = tinp:GetAttrs()
         out[#out + 1] = "V\t" .. esc(ra.TOOLS_Name) .. "\t" .. esc(ra.TOOLS_RegID) .. "\t" .. esc(ta.INPS_ID) .. "\t" .. esc(ta.INPS_Name) ..
-          "\t" .. esc(oa.TOOLS_Name) .. "\t" .. esc(ia.INPS_ID) .. "\t" .. esc(ia.INPS_Name)
+          "\t" .. esc(oa.TOOLS_Name) .. "\t" .. esc(ia.INPS_ID) .. "\t" .. esc(ia.INPS_Name) .. "\t" .. esc(oa.TOOLS_RegID)
       end
     else
       out[#out + 1] = "D\t" .. esc(oa.TOOLS_Name) .. "\t" .. esc(oa.TOOLS_RegID) .. "\t" .. esc(ia.INPS_ID) .. "\t" .. esc(ia.INPS_Name)
@@ -471,6 +484,52 @@ def warm_script():
     frm = "nil" if S.warm_from is None else str(int(S.warm_from))
     return ("local todo = {%s}\nlocal req = {%s}\nlocal gens = {%s}\nlocal part = {%s}\nlocal from = %s\n"
             % (todo, req, gens, part, frm)) + WARM_LUA
+
+
+# Undo / redo of a path point delete leave copies of the path's Displacement curve behind, connected to nothing
+# (see PSWAP_LUA). Once per comp and session, while idle, delete every BezierSpline that drives nothing and is named
+# like a path's Displacement curve ("...Displacement", "...Displacement1", "..._1"): a path's curve that drives
+# nothing does nothing. A mark (SetData) can't tell them apart: Fusion's undo brings a curve back without data set in
+# that step (measured). No undo entry. Measured: deleting them, even with undo history there, leaves undo / redo
+# intact (an undo past a point delete brings its copy back).
+SPARE_LUA = r"""
+local dead = {}
+for _, s in pairs(comp:GetToolList(false, "BezierSpline") or {}) do
+  local used = false
+  for _, o in pairs(s:GetOutputList() or {}) do
+    for _ in pairs(o:GetConnectedInputs() or {}) do used = true end
+  end
+  if not used then
+    if string.find(s:GetAttrs().TOOLS_Name or "", "Displacement[%d_]*$") then dead[#dead + 1] = s end
+  end
+end
+if #dead > 0 then
+  comp:StartUndo("Keyframes panel clean-up")
+  for _, s in ipairs(dead) do s:Delete() end
+  comp:EndUndo(false)
+end
+out[#out + 1] = "D\t" .. #dead
+"""
+
+
+def spare_tick(c, m, t):
+    if S.spare_wait is not None:
+        lines = lua_collect("spare", S.spare_wait[0])
+        if lines is None and t - S.spare_wait[1] < 5.0:
+            return
+        S.spare_wait = None
+        n = sum(int(ln.split("\t")[1]) for ln in (lines or []) if ln.startswith("D\t"))
+        if n:
+            log.info("removed %d left-over path curve(s) from %s", n, S.comp_name)
+            S.count_sig = None
+        return
+    if S.comp_name in S.spare_done or m.get("busy") or S.playing:
+        return
+    S.spare_done.add(S.comp_name)
+    try:
+        S.spare_wait = (lua_request(c, "spare", SPARE_LUA), t)
+    except Exception:
+        pass
 
 
 def warm_tick(c, m, t, res):
@@ -579,8 +638,20 @@ def cat_of(rid):
     return S.cats[rid]
 
 
+def add_mod_rows(rows, sname, label, via, iid, iname, mod_regid, paths):
+    # a Path modifier keeps two kinds of keys on its Displacement curve: keys locked to the path's points (where the
+    # position was keyed, LockedY) and free Displacement keys. They are shown as two rows of one curve: the locked
+    # keys as "<curve>#xy" (their values come from the path and can't be edited), the free keys under the curve's name.
+    if mod_regid == "PolyPath" and iid == "Displacement":
+        paths[sname] = True
+        rows.append({"s": sname + XY, "label": label, "via": via, "sub": "Position", "own": via, "oid": iid, "path": "xy"})
+        rows.append({"s": sname, "label": label, "via": via, "sub": iname, "own": via, "oid": iid, "path": "d"})
+    else:
+        rows.append({"s": sname, "label": label, "via": via, "sub": iname, "own": via, "oid": iid})
+
+
 def scan_from(c, lines):
-    order, regids, tools, splines, shown = {}, {}, {}, [], []
+    order, regids, tools, splines, shown, paths = {}, {}, {}, [], [], {}
     sname = None
     for ln in lines:
         p = ln.split("\t")
@@ -595,7 +666,7 @@ def scan_from(c, lines):
             tools[p[1]]["rows"].append({"s": sname, "label": p[4] or p[3], "via": None, "sub": None, "own": p[1], "oid": p[3]})
         elif p[0] == "V" and len(p) >= 8 and sname:
             tools.setdefault(p[1], {"name": p[1], "regid": p[2], "cat": cat_of(p[2]), "rows": []})
-            tools[p[1]]["rows"].append({"s": sname, "label": p[4] or p[3], "via": p[5], "sub": p[7] or p[6], "own": p[5], "oid": p[6]})
+            add_mod_rows(tools[p[1]]["rows"], sname, p[4] or p[3], p[5], p[6], p[7] or p[6], p[8] if len(p) > 8 else None, paths)
     # spline objects for reading keys / writing: a fresh lookup by name (a cached object can be stale)
     S.splines = {}
     for n in splines:
@@ -605,6 +676,9 @@ def scan_from(c, lines):
             sp = None
         if sp is not None:
             S.splines[n] = sp
+            if n in paths:
+                S.splines[n + XY] = sp
+    S.paths = paths
     # every tool of the comp is listed, animated or not, like Fusion's own Keyframes view
     for n in shown:
         if n not in tools:
@@ -634,6 +708,7 @@ def scan_slow(c):
     if not splines:
         splines = dict((i, objs[n]) for i, n in enumerate(objs) if attr(objs[n], "TOOLS_RegID") == "BezierSpline")
     tools = {}
+    paths = {}
     S.splines = {}
     for k in sorted(splines):
         sp = splines[k]
@@ -659,13 +734,15 @@ def scan_slow(c):
                     except Exception:
                         continue
                     tools.setdefault(rname, {"name": rname, "regid": attr(real, "TOOLS_RegID"), "rows": []})
-                    tools[rname]["rows"].append({"s": sname, "label": ta.get("INPS_Name") or ta.get("INPS_ID"),
-                                                 "via": oname, "sub": ia.get("INPS_Name") or ia.get("INPS_ID"),
-                                                 "own": oname, "oid": ia.get("INPS_ID")})
+                    add_mod_rows(tools[rname]["rows"], sname, ta.get("INPS_Name") or ta.get("INPS_ID"), oname, ia.get("INPS_ID"),
+                                 ia.get("INPS_Name") or ia.get("INPS_ID"), attr(owner, "TOOLS_RegID"), paths)
+                    if sname in paths:
+                        S.splines[sname + XY] = sp
             else:
                 tools.setdefault(oname, {"name": oname, "regid": attr(owner, "TOOLS_RegID"), "rows": []})
                 tools[oname]["rows"].append({"s": sname, "label": ia.get("INPS_Name") or ia.get("INPS_ID"),
                                              "via": None, "sub": None, "own": oname, "oid": ia.get("INPS_ID")})
+    S.paths = paths
     # every tool of the comp is listed, animated or not, like Fusion's own Keyframes view
     for n in objs:
         if n not in tools and attr(objs[n], "TOOLB_Visible") is not False:
@@ -685,6 +762,7 @@ def scan_slow(c):
 # edits and one-off reads.
 
 KEYS_LUA = r"""
+local paths = {%s}
 for _, n in ipairs({%s}) do
   local s = comp:FindTool(n)
   if s then
@@ -692,20 +770,46 @@ for _, n in ipairs({%s}) do
     local ts = {}
     for t in pairs(k) do if type(t) == "number" then ts[#ts + 1] = t end end
     table.sort(ts)
-    local row = {"K", n}
+    -- a path curve: its keys locked to the path's points go to the "#xy" row, the free ones to the curve's own row
+    local lk = paths[n] and lockedtimes(s, n)
+    local row, xrow = {"K", n}, {"K", n .. "#xy"}
     for _, t in ipairs(ts) do
       local e = k[t]
+      local r = (lk and islocked(lk, t)) and xrow or row
       if type(e) == "table" then
         local lh, rh = e.LH or {}, e.RH or {}
-        row[#row + 1] = g(t) .. "," .. g(e[1]) .. "," .. g(lh[1]) .. "," .. g(lh[2]) .. "," .. g(rh[1]) .. "," .. g(rh[2])
+        r[#r + 1] = g(t) .. "," .. g(e[1]) .. "," .. g(lh[1]) .. "," .. g(lh[2]) .. "," .. g(rh[1]) .. "," .. g(rh[2])
       else
-        row[#row + 1] = g(t) .. "," .. g(e)
+        r[#r + 1] = g(t) .. "," .. g(e)
       end
     end
     out[#out + 1] = table.concat(row, "\t")
+    if lk then out[#out + 1] = table.concat(xrow, "\t") end
   else
     out[#out + 1] = "X\t" .. n
   end
+end
+"""
+
+# the times of a path curve's keys that are locked to the path's points (Flags.LockedY, only in SaveSettings)
+LOCK_LUA = r"""
+local function keyflags(s, n)
+  local ok, st = pcall(function() return s:SaveSettings() end)
+  local kf = ok and st and st.Tools and st.Tools[n] and st.Tools[n].KeyFrames or {}
+  local r = {}
+  for t, e in pairs(kf) do
+    if type(t) == "number" and type(e) == "table" and type(e.Flags) == "table" then r[#r + 1] = {t, e.Flags} end
+  end
+  return r
+end
+local function lockedtimes(s, n)
+  local r = {}
+  for _, x in ipairs(keyflags(s, n)) do if x[2].LockedY then r[#r + 1] = x[1] end end
+  return r
+end
+local function islocked(lk, t)
+  for _, x in ipairs(lk) do if math.abs(x - t) < 1e-6 then return true end end
+  return false
 end
 """
 
@@ -765,6 +869,8 @@ def keys_tick(c, t, res):
                 changed = {}
                 for ln in lines:
                     p = ln.split("\t")
+                    if p[0] == "X" and len(p) >= 2 and p[1] in S.splines:
+                        S.count_sig = None     # gone (e.g. Fusion's undo of a path edit brings the old name back): rescan
                     if p[0] != "K" or len(p) < 2 or p[1] not in S.splines:
                         continue
                     n = p[1]
@@ -783,7 +889,9 @@ def keys_tick(c, t, res):
         for n in names:
             S.keys_want.pop(n)
         if names:
-            body = LUA_G + KEYS_LUA % ",".join(json.dumps(n) for n in names)
+            real = list(dict.fromkeys(real_of(n) for n in names))
+            body = LUA_G + LOCK_LUA + KEYS_LUA % (",".join("[%s]=true" % json.dumps(n) for n in real if n in S.paths),
+                                                   ",".join(json.dumps(n) for n in real))
             try:
                 S.keys_wait = (lua_request(c, "keys", body), names, t, S.kgen)
             except Exception:
@@ -798,9 +906,13 @@ def request_flags(c):
     S.flags_pending -= set(names)
     S.flags_token += 1
     tok = S.flags_token
-    lua_names = ",".join('"%s"' % n.replace('"', '') for n in names)
+    real = list(dict.fromkeys(real_of(n) for n in names))
+    lua_names = ",".join('"%s"' % n.replace('"', '') for n in real)
+    lua_paths = ",".join('["%s"]=true' % n.replace('"', '') for n in real if n in S.paths)
+    # a path curve's flags go to its two rows: keys locked to the path's points (LockedY, which is not sent) to "#xy"
     lua = (
         'local out = {} '
+        'local paths = {%s} '
         'for _, n in ipairs({%s}) do '
         '  local s = comp:FindTool(n) '
         '  if s then '
@@ -808,15 +920,17 @@ def request_flags(c):
         '    local kf = ok and st and st.Tools and st.Tools[n] and st.Tools[n].KeyFrames '
         '    if kf then for t, k in pairs(kf) do '
         '      if type(k) == "table" and type(k.Flags) == "table" then '
-        '        local fl = {} for fk, fv in pairs(k.Flags) do if fv and string.sub(fk, 1, 2) ~= "__" then fl[#fl + 1] = fk end end '
-        '        if #fl > 0 then out[#out + 1] = n .. "\\t" .. string.format("%%.17g", t) .. "\\t" .. table.concat(fl, ",") end '
+        '        local fl = {} for fk, fv in pairs(k.Flags) do if fv and string.sub(fk, 1, 2) ~= "__" and fk ~= "LockedY" then fl[#fl + 1] = fk end end '
+        '        local rn = (paths[n] and k.Flags.LockedY) and (n .. "#xy") or n '
+        '        if #fl > 0 then out[#out + 1] = rn .. "\\t" .. string.format("%%.17g", t) .. "\\t" .. table.concat(fl, ",") end '
         '      end end end '
         '    out[#out + 1] = n .. "\\t#" '
+        '    if paths[n] then out[#out + 1] = n .. "#xy\\t#" end '
         '  end '
         'end '
         'out[#out + 1] = "#token\\t%d" '
         'local f = io.open("%s.tmp", "w") if f then f:write(table.concat(out, "\\n")) f:close() os.remove("%s") os.rename("%s.tmp", "%s") end'
-    ) % (lua_names, tok, FLAGS_FILE, FLAGS_FILE, FLAGS_FILE, FLAGS_FILE)
+    ) % (lua_paths, lua_names, tok, FLAGS_FILE, FLAGS_FILE, FLAGS_FILE, FLAGS_FILE)
     try:
         c.Execute(lua)
         S.flags_wait = (tok, names, now())
@@ -1514,6 +1628,7 @@ def tick(m, res):
     if (m.get("timeline") or m.get("search")) and S.tl_wait is None and (S.force or t - S.t_tl > (1.0 if m.get("timeline") else 2.0) or m.get("tlNow")):
         S.t_tl = t
         S.tl_wait = (lua_request(c, "tl", tl_script()), t, bool(m.get("tlNow") or S.force))
+    spare_tick(c, m, t)
     warm_tick(c, m, t, res)
     collect_flags(res)
     request_flags(c)
@@ -1750,12 +1865,523 @@ def commit_spline(c, it):
     S.flags_pending.add(it["s"])
 
 
+# ---------------- Path modifier curves (see add_mod_rows) ----------------
+# Measured in Resolve 21.1.1 on a Path's Displacement curve: keys locked to the path's points (LockedY) are bound to
+# those points, not to their order. Undo-safe there: AdjustKeyFrames moves (both kinds, past each other too), value
+# writes of free keys, handle writes (they keep LockedY but drop Linear / Step), new free keys, and a new locked key
+# by keying the driven control (Center) at a frame. NOT safe: SetKeyFrames replace mode or DeleteKeyFrames (undo
+# collapses the path to one point), rebuilding the curve with AddModifier (disconnecting the Displacement unlocks every
+# point) and any Flags write on a locked key (it drops LockedY; Fusion then re-pairs keys and points).
+# Deleting keys and key types of locked keys go through path_swap instead: a copy of the curve (SaveSettings, edited)
+# is pasted and connected in place of the old one in the same undo step, without disconnecting the path first. The
+# copy keeps every flag (LockedY too), and Fusion's undo brings the old curve back exactly.
+
+PKEYS_LUA = r"""
+local n = %s
+local s = comp:FindTool(n)
+if s then
+  local k = s:GetKeyFrames() or {}
+  local fls = keyflags(s, n)
+  for t, e in pairs(k) do
+    if type(t) == "number" then
+      local fl = ""
+      for _, x in ipairs(fls) do
+        if math.abs(x[1] - t) < 1e-6 then
+          local a = {} for fk, fv in pairs(x[2]) do if fv and string.sub(fk, 1, 2) ~= "__" then a[#a + 1] = fk end end
+          fl = table.concat(a, ",")
+        end
+      end
+      local v, lh, rh = e, {}, {}
+      if type(e) == "table" then v = e[1] lh = e.LH or {} rh = e.RH or {} end
+      out[#out + 1] = table.concat({"K", g(t), g(v), g(lh[1]), g(lh[2]), g(rh[1]), g(rh[2]), fl}, "\t")
+    end
+  end
+else
+  out[#out + 1] = "X"
+end
+"""
+
+
+PATH_POS_LAST = "A path keeps at least one point: remove the Path modifier to delete them all"
+PATH_ONTO_POS = "A key can't replace a Position key: delete the Position key first"
+
+PSWAP_LUA = r"""
+local n = %s
+local drop = {%s}
+local types = {%s}
+local points = {%s}
+local function near(a, b) return math.abs(a - b) < 1e-6 end
+local d = comp:FindTool(n)
+local st = d and d:SaveSettings()
+local tl = st and st.Tools and st.Tools[n]
+if not (tl and type(tl.KeyFrames) == "table") then
+  out[#out + 1] = "X"
+else
+  -- a deleted Position key takes its point off the path: the locked keys in order of value are the path's points
+  local idx, lk = {}, {}
+  if #points > 0 then
+    for t, e in pairs(tl.KeyFrames) do
+      if type(t) == "number" and type(e) == "table" and type(e.Flags) == "table" and e.Flags.LockedY then lk[#lk + 1] = {t, e[1]} end
+    end
+    table.sort(lk, function(a, b) return a[2] < b[2] end)
+    for _, pt in ipairs(points) do
+      for i, x in ipairs(lk) do if near(x[1], pt) then idx[#idx + 1] = i end end
+    end
+    table.sort(idx, function(a, b) return a > b end)
+  end
+  local kf = {}
+  for t, e in pairs(tl.KeyFrames) do
+    local keep = true
+    for _, x in ipairs(drop) do if type(t) == "number" and near(x, t) then keep = false end end
+    if keep then
+      for _, x in ipairs(types) do
+        if type(t) == "number" and type(e) == "table" and near(x[1], t) then
+          local fl = {}
+          for a, b in pairs(type(e.Flags) == "table" and e.Flags or {}) do fl[a] = b end
+          fl.Linear = nil fl.StepIn = nil fl.StepOut = nil
+          for _, f in ipairs(x[2]) do fl[f] = true end
+          e.Flags = fl
+        end
+      end
+      kf[t] = e
+    end
+  end
+  tl.KeyFrames = kf
+  local targets, old, others = {}, {d}, {}
+  local function inputs_of(tool, list)
+    for _, o in pairs(tool:GetOutputList() or {}) do
+      for _, inp in pairs(o:GetConnectedInputs() or {}) do list[#list + 1] = {inp:GetTool(), inp:GetAttrs().INPS_ID} end
+    end
+  end
+  inputs_of(d, targets)
+  local kind = "BezierSpline"
+  if #points > 0 then
+    -- the path is replaced too, by a copy without those points (its PolyLine can't be written as an input).
+    -- Fusion's paste renames the copy's curve after the copy, and the copy's Displacement follows it.
+    -- the path is the one PolyPath the curve drives; other inputs the curve drives (a shared curve) follow the copy
+    local p = nil
+    for _, x in ipairs(targets) do
+      if x[1]:GetAttrs().TOOLS_RegID == "PolyPath" then
+        if p then p = false end
+        if p == nil then p = x[1] end
+      else
+        others[#others + 1] = x
+      end
+    end
+    local pa = p and p:GetAttrs()
+    local pn = pa and pa.TOOLS_Name
+    local ps = p and pa.TOOLS_RegID == "PolyPath" and p:SaveSettings()
+    local pl = ps and ps.Tools[pn] and ps.Tools[pn].Inputs and ps.Tools[pn].Inputs.PolyLine
+    local pts = pl and pl.Value and pl.Value.Points
+    if not pts or #idx ~= #points or #pts - #idx < 1 then
+      st = nil
+    else
+      for _, i in ipairs(idx) do table.remove(pts, i) end
+      -- Fusion keeps the remaining Position keys' values (where along the path each point is) as they were: measure
+      -- them again like Fusion does (length along the path's bezier segments, 0 at the first point, 1 at the end)
+      local function bez(a, b, c2, d2, u) local v = 1 - u return v * v * v * a + 3 * v * v * u * b + 3 * v * u * u * c2 + u * u * u * d2 end
+      local function seglen(p0, p1)
+        local ax, ay, dx, dy = p0.X or 0, p0.Y or 0, p1.X or 0, p1.Y or 0
+        local bx, by = ax + (p0.RX or 0), ay + (p0.RY or 0)
+        local cx, cy = dx + (p1.LX or 0), dy + (p1.LY or 0)
+        local len, px, py = 0, ax, ay
+        for k = 1, 64 do
+          local u = k / 64
+          local x, y = bez(ax, bx, cx, dx, u), bez(ay, by, cy, dy, u)
+          len = len + math.sqrt((x - px) ^ 2 + (y - py) ^ 2)
+          px, py = x, y
+        end
+        return len
+      end
+      local cum = {0}
+      for i = 2, #pts do cum[i] = cum[i - 1] + seglen(pts[i - 1], pts[i]) end
+      local total = cum[#pts]
+      if pl.Value.Closed and #pts > 1 then total = total + seglen(pts[#pts], pts[1]) end
+      local rest = {}
+      for _, x in ipairs(lk) do
+        local gone = false
+        for _, pt in ipairs(points) do if near(x[1], pt) then gone = true end end
+        if not gone then rest[#rest + 1] = x[1] end
+      end
+      if #rest == #pts and total > 0 then
+        for i, t in ipairs(rest) do
+          for kt, e in pairs(kf) do
+            if type(kt) == "number" and near(kt, t) and type(e) == "table" then
+              local dv = cum[i] / total - e[1]   -- the handles (absolute here) move with the key
+              e[1] = e[1] + dv
+              if type(e.LH) == "table" and e.LH[2] then e.LH[2] = e.LH[2] + dv end
+              if type(e.RH) == "table" and e.RH[2] then e.RH[2] = e.RH[2] + dv end
+            end
+          end
+        end
+      end
+      -- the curve first, then the path (so the path loads with its curve there)
+      local ptab = ps.Tools[pn]
+      ps.Tools[pn] = nil
+      ps.Tools[n] = tl
+      -- the path alternates between its name with and without "_<number>" (the old one must stay free for undo)
+      local base = string.gsub(pn, "_%%d+$", "")
+      if base ~= pn and base ~= "" and not comp:FindTool(base) then pn = base end
+      ps.Tools[pn] = ptab
+      st = ps
+      targets = {}
+      inputs_of(p, targets)
+      old[#old + 1] = p
+      kind = "PolyPath"
+    end
+  else
+    -- the copy can't take the old name: Fusion's undo brings the old curve back under its name only while that name
+    -- is free. So the curve alternates between its name with and without a number at the end.
+    local base = string.gsub(n, "%%d+$", "")
+    if base ~= n and base ~= "" and not comp:FindTool(base) then
+      st.Tools[base] = tl
+      st.Tools[n] = nil
+    end
+  end
+  if not st or #targets == 0 then
+    out[#out + 1] = "X"
+  else
+    local had = {}
+    for _, t in pairs(comp:GetToolList(false) or {}) do had[t:GetAttrs().TOOLS_Name] = true end
+    comp:Paste(st)
+    local nt, np
+    for _, t in pairs(comp:GetToolList(false) or {}) do
+      local a = t:GetAttrs()
+      if not had[a.TOOLS_Name] then
+        if a.TOOLS_RegID == "BezierSpline" then nt = t elseif a.TOOLS_RegID == "PolyPath" then np = t end
+      end
+    end
+    local into = kind == "PolyPath" and np or nt
+    if not nt or not into then
+      if nt then nt:Delete() end
+      if np then np:Delete() end
+      out[#out + 1] = "X"
+    else
+      for _, x in ipairs(targets) do x[1]:ConnectInput(x[2], into) end
+      for _, x in ipairs(others) do x[1]:ConnectInput(x[2], nt) end
+      -- what the copy replaced goes in this undo step too (left to Fusion, undo / redo leave unused curves behind)
+      for i = #old, 1, -1 do
+        local ok, nm = pcall(function() return old[i]:GetAttrs().TOOLS_Name end)
+        if ok and nm and comp:FindTool(nm) then old[i]:Delete() end
+      end
+      out[#out + 1] = "N\t" .. nt:GetAttrs().TOOLS_Name
+    end
+  end
+end
+"""
+
+
+def path_swap(c, real, drop, types, points=()):
+    # drop: key times to delete; types: [(time, ["Linear", ...])] key types to set; points: times of Position keys
+    # whose points leave the path (also in drop). See the note above PSWAP_LUA.
+    # Returns the new curve and its name (the panel follows the rename: commit answers "renamed").
+    lit = lambda x: "%.17g" % float(x)
+    body = PSWAP_LUA % (json.dumps(real), ", ".join(lit(t) for t in drop),
+                        ", ".join("{%s, {%s}}" % (lit(t), ", ".join(json.dumps(f) for f in fl)) for t, fl in types),
+                        ", ".join(lit(t) for t in points))
+    lines = lua_wait(c, "pswap", LUA_G + body, timeout=10.0)
+    if lines is None:
+        raise RuntimeError("Fusion did not answer (changing %s)" % real)
+    got = [ln.split("\t", 1)[1] for ln in lines if ln.startswith("N\t")]
+    if not got:
+        raise RuntimeError("could not change the path curve %s" % real)
+    new = got[0]
+    sp = c.FindTool(new)
+    if sp is None:
+        raise RuntimeError("the path curve %s went missing" % real)
+    for a, b in ((real, new), (real + XY, new + XY)):
+        S.splines.pop(a, None)
+        S.splines[b] = sp
+        S.sent.pop(a, None)
+        S.renamed[a] = b
+    S.paths[new] = S.paths.pop(real, True)
+    S.count_sig = None
+    S.force = True      # rescan: the panel's rows take the new name
+    return sp, new
+
+
+def path_read(c, real):
+    # the path curve as Fusion holds it now, with which keys are locked to the path (read inside Fusion: no leak)
+    lines = lua_wait(c, "pkeys", LUA_G + LOCK_LUA + PKEYS_LUA % json.dumps(real))
+    if lines is None:
+        raise RuntimeError("Fusion did not answer (reading %s)" % real)
+    if "X" in lines:
+        raise RuntimeError("curve %s not found" % real)
+    keys = []
+    for ln in lines:
+        p = ln.split("\t")
+        if p[0] != "K" or len(p) < 8:
+            continue
+        fl = [f for f in p[7].split(",") if f]
+        keys.append({"t": float(p[1]), "v": num(p[2]), "lt": num(p[3]), "lv": num(p[4]), "rt": num(p[5]), "rv": num(p[6]),
+                     "f": [f for f in fl if f != "LockedY"], "xy": "LockedY" in fl})
+    keys.sort(key=lambda k: k["t"])
+    return keys
+
+
+def _near(keys, t, eps=EPS):
+    best = None
+    for k in keys:
+        if abs(k["t"] - t) < eps and (best is None or abs(k["t"] - t) < abs(best["t"] - t)):
+            best = k
+    return best
+
+
+def _types(fl):
+    return set(f for f in (fl or []) if f in ("Linear", "StepIn", "StepOut"))
+
+
+def path_moves(sp, moves, occ):
+    # moves [[from, to]], occ: every key time on the curve now. Onto free frames only; keys that swap places go
+    # through a temporary frame. The caller makes sure no target stays taken by a key that does not move.
+    pend = [[float(a), float(b)] for a, b in moves if abs(a - b) > 1e-9]
+    occ = [float(x) for x in occ]
+    guard = 0
+    while pend:
+        guard += 1
+        if guard > 4 * len(moves) + 20:
+            raise RuntimeError("could not move the path keys")
+        for p in pend:
+            if not any(abs(x - p[1]) < EPS for x in occ):
+                move_key(sp, p[0], p[1])
+                occ = [p[1] if abs(x - p[0]) < EPS else x for x in occ]
+                pend.remove(p)
+                break
+        else:
+            p = pend[0]
+            tmp = max(occ + [x[1] for x in pend]) + 1000.0 + guard
+            move_key(sp, p[0], tmp)
+            occ = [tmp if abs(x - p[0]) < EPS else x for x in occ]
+            p[0] = tmp
+
+
+def path_match(cur, want):
+    # pairs Fusion's keys of one row with the keys the panel wants there, without ids: unchanged keys first, then
+    # moved ones by value (a time move keeps the value; equal values go in time order), then value edits in place
+    cu, wu, pairs = list(cur), sorted(want, key=lambda w: float(w[0])), []
+    same = lambda a, b: a is not None and b is not None and abs(a - b) <= 1e-7 * max(1.0, abs(a), abs(b))
+    for pred in (lambda c_, w: abs(c_["t"] - float(w[0])) < 1e-6 and same(c_["v"], w[1]),
+                 lambda c_, w: same(c_["v"], w[1]),
+                 lambda c_, w: abs(c_["t"] - float(w[0])) < 1e-6):
+        for w in list(wu):
+            for c_ in cu:
+                if pred(c_, w):
+                    pairs.append((c_, w)); cu.remove(c_); wu.remove(w)
+                    break
+    return pairs, cu, wu
+
+
+def path_apply(c, real, want):
+    # live preview / silent restore of a path curve. want: {"xy": keys or None, "d": keys or None} for the rows given,
+    # keys as [t, v, ...]. Only moves and value writes of free keys; keys added or removed by the panel are left as
+    # they are (the commit adds them or refuses), and so are moves onto a frame that stays taken.
+    sp = S.splines.get(real) or c.FindTool(real)
+    if sp is None:
+        raise RuntimeError("spline %s not found" % real)
+    cur = path_read(c, real)
+    moves, vals, stay = [], [], []
+    for part in ("xy", "d"):
+        ck = [k for k in cur if k["xy"] == (part == "xy")]
+        if want.get(part) is None:
+            stay += [k["t"] for k in ck]
+            continue
+        pairs, left, _new = path_match(ck, want[part])
+        stay += [k["t"] for k in left]
+        for k, w in pairs:
+            if abs(k["t"] - float(w[0])) > 1e-9:
+                moves.append([k["t"], float(w[0])])
+            else:
+                stay.append(k["t"])
+            if part == "d" and w[1] is not None and abs((k["v"] or 0.0) - float(w[1])) > 1e-12:
+                vals.append((float(w[0]), float(w[1])))
+    # a move onto a frame that stays taken (or that two keys want) is left out; the key it leaves then stays taken too
+    ok = list(moves)
+    while True:
+        fixed = stay + [m[0] for m in moves if m not in ok]
+        bad, seen = [], []
+        for m in ok:
+            if any(abs(x - m[1]) < EPS for x in fixed + seen):
+                bad.append(m)
+            else:
+                seen.append(m[1])
+        if not bad:
+            break
+        for m in bad:
+            ok.remove(m)
+    path_moves(sp, ok, [k["t"] for k in cur])
+    if vals:
+        now_ = path_read(c, real)
+        d = {}
+        for t, v in vals:
+            k = _near(now_, t)
+            if k is not None and not k["xy"]:
+                d[k["t"]] = {1: v}
+        if d:
+            sp.SetKeyFrames(d, False)
+
+
+def path_driven(c, real):
+    # the controls the Path drives (e.g. Transform1.Center): keying one of them adds a point and a locked key
+    sp = S.splines.get(real) or c.FindTool(real)
+    out_ = []
+    for inp in connected_inputs(sp):
+        try:
+            path = inp.GetTool()
+        except Exception:
+            continue
+        if attr(path, "TOOLS_RegID") != "PolyPath":
+            continue
+        for tinp in connected_inputs(path):
+            try:
+                out_.append((tinp.GetTool(), tinp.GetAttrs("INPS_ID")))
+            except Exception:
+                pass
+    return out_
+
+
+def path_commit(c, real, its):
+    # one path curve, both of its rows (items "<curve>#xy" and "<curve>"), from orig to final by key ids. Fusion
+    # holds orig now (restored). Everything is checked before the first change, so a refused edit changes nothing.
+    sp = S.splines.get(real) or c.FindTool(real)
+    if sp is None:
+        raise RuntimeError("spline %s not found" % real)
+    cur = path_read(c, real)
+    orig, final = {}, []
+    for it in its:
+        xy = it["s"].endswith(XY)
+        for k in it["orig"]:
+            if k[0] is not None:
+                orig[k[0]] = (k, xy)
+        final += [(k, xy) for k in it["final"]]
+    fm = dict((k[0], (k, xy)) for k, xy in final if k[0] is not None)
+    gone = [u for u in orig if u not in fm]
+    at = {}
+    for u, (k, xy) in orig.items():
+        h = _near(cur, float(k[1]))
+        if h is None or h["xy"] != xy:
+            raise RuntimeError("the path changed meanwhile, try again")
+        at[u] = h
+    used = set(id(h) for h in at.values())
+    rest = [k for k in cur if id(k) not in used]          # keys of a row this edit doesn't touch
+    # a key moved (or added) onto a Displacement key that stays put replaces it, like in Fusion's own views; that key
+    # can be on the other row (both rows are one curve). Position keys can't go: Fusion puts a key back for the point.
+    def _still(k):
+        return k[0] in orig and abs(float(orig[k[0]][0][1]) - float(k[1])) <= 1e-9
+    drop_rest = []
+    for k, xy in [x for x in final if not _still(x[0])]:
+        t = float(k[1])
+        for r in [r for r in rest if abs(r["t"] - t) < EPS]:
+            if r["xy"]:
+                raise RuntimeError(PATH_ONTO_POS)
+            rest.remove(r)
+            drop_rest.append(r["t"])
+        for i in [i for i, (k2, xy2) in enumerate(final) if k2 is not k and _still(k2) and abs(float(k2[1]) - t) < EPS]:
+            if final[i][1]:
+                raise RuntimeError(PATH_ONTO_POS)
+            gone.append(final[i][0][0])
+            final[i] = None
+        final = [x for x in final if x is not None]
+    # a deleted Position key takes its point off the path (path_swap). Replacing one with another key is refused.
+    pts = [u for u in gone if orig[u][1]]
+    if pts and any(not _still(k) for k, xy in final):
+        raise RuntimeError(PATH_ONTO_POS)
+    if pts and len(pts) >= len([k for k in cur if k["xy"]]):
+        raise RuntimeError(PATH_POS_LAST)
+    # key types of locked keys can't be written to the curve (a Flags write unlocks the key): the swap sets them
+    xyt = dict((k[0], sorted(_types(k[7]))) for k, xy in final
+               if xy and k[0] in orig and _types(k[7]) != _types(orig[k[0]][0][7]))
+    times = sorted([float(k[1]) for k, xy in final] + [k["t"] for k in rest])
+    if any(b - a < EPS for a, b in zip(times, times[1:])):
+        raise RuntimeError("Two keys of a path can't share a frame")
+    driven = path_driven(c, real) if any(xy and (k[0] is None or k[0] not in orig) for k, xy in final) else []
+    if any(xy and (k[0] is None or k[0] not in orig) for k, xy in final) and not driven:
+        raise RuntimeError("the control this path drives was not found")
+    # 0. deleted keys and key types of locked keys: a changed copy of the curve replaces it (one undo step with the rest)
+    if gone or xyt or drop_rest:
+        sp, real = path_swap(c, real, [at[u]["t"] for u in gone] + drop_rest, [(at[u]["t"], fl) for u, fl in xyt.items()],
+                             [at[u]["t"] for u in pts])
+        cur = path_read(c, real)
+        for u in list(at):
+            if u in gone:
+                del at[u]
+                continue
+            h = _near(cur, at[u]["t"])
+            if h is None:
+                raise RuntimeError("a path key went missing")
+            at[u] = h
+    # 1. moves (Fusion keeps each key's ease and lock)
+    path_moves(sp, [[at[k[0]]["t"], float(k[1])] for k, xy in final if k[0] in orig], [k["t"] for k in cur])
+    # 2. existing keys: handles (keep the lock, drop Linear / Step), values of free keys, key types of free keys
+    now_ = path_read(c, real)
+    def hdiff(a, b):
+        return any((x is None) != (y is None) or (x is not None and abs(float(x) - float(y)) > 1e-7) for x, y in zip(a[3:7], b[3:7]))
+    hw = []   # handle writes: (frame, key)
+    for k, xy in final:
+        if k[0] not in orig:
+            continue
+        o = orig[k[0]][0]
+        h = _near(now_, float(k[1]))
+        if h is None:
+            raise RuntimeError("a path key went missing")
+        moved = abs(float(o[1]) - float(k[1])) > 1e-9
+        lost, added = _types(o[7]) - _types(k[7]), _types(k[7]) - _types(o[7])
+        v = h["v"] if xy else float(k[2])
+        if xy and _types(k[7]):
+            continue   # a Linear / Step locked key: its type came from the swap, a handle write would drop it again
+        if (hdiff(o, k) and not moved) or (lost and not xy):
+            e = key_entry(k)
+            e[1] = v
+            sp.SetKeyFrames({h["t"]: e}, False)
+            hw.append((h["t"], k))
+        elif not xy and abs(float(o[2]) - float(k[2])) > 1e-12:
+            sp.SetKeyFrames({h["t"]: {1: v}}, False)
+        if not xy and (added or (lost and _types(k[7]))):
+            sp.SetKeyFrames({h["t"]: {1: v, "Flags": dict((f, True) for f in k[7] if not str(f).startswith("__"))}}, False)
+    # after a swap Fusion drops the first handle write on the pasted curve (measured, Resolve 21.1.1: flattening two
+    # path keys left the first one unchanged). Read the handles back and write the ones that did not take again.
+    if hw and (gone or xyt or drop_rest):
+        back = path_read(c, real)
+        for t, k in hw:
+            h = _near(back, t)
+            if h is None:
+                continue
+            want = [k[3], k[4], k[5], k[6]]
+            got = [h["lt"], h["lv"], h["rt"], h["rv"]]
+            if any((x is None) != (y is None) or (x is not None and abs(float(x) - float(y)) > 1e-6) for x, y in zip(want, got)):
+                e = key_entry(k)
+                e[1] = h["v"]
+                sp.SetKeyFrames({h["t"]: e}, False)
+    # 3. new keys: free ones written, locked ones by keying the driven control where it is at that frame
+    for k, xy in final:
+        if k[0] in orig:
+            continue
+        t = float(k[1])
+        if xy:
+            for tool_, iid in driven:
+                tool_.SetInput(iid, tool_.GetInput(iid, t), t)
+        else:
+            sp.SetKeyFrames({t: key_entry(k)}, False)
+            fl = [f for f in (k[7] or []) if not str(f).startswith("__")]
+            if fl:
+                sp.SetKeyFrames({t: {1: float(k[2]), "Flags": dict((f, True) for f in fl)}}, False)
+    for n in (real, real + XY):
+        S.sent.pop(n, None)
+        S.flags_pending.add(n)
+
+
 def restore_silently(c, items, trims):
     # bring Fusion back to the state the commit starts from, without an undo entry
     c.StartUndo("Keyframes panel preview")
     try:
+        pw = {}
         for it in items:
-            write_keys(c, {"s": it["s"], "keys": [[k[1], k[2], k[3], k[4], k[5], k[6], k[7]] for k in it["orig"]]})
+            keys = [[k[1], k[2], k[3], k[4], k[5], k[6], k[7]] for k in it["orig"]]
+            if real_of(it["s"]) in S.paths:
+                pw.setdefault(real_of(it["s"]), {})["xy" if it["s"].endswith(XY) else "d"] = keys
+            else:
+                write_keys(c, {"s": it["s"], "keys": keys})
+        for r, want in pw.items():
+            path_apply(c, r, want)
         for tr in trims or []:
             if tr.get("orig"):
                 o = dict(tr["orig"]); o["tool"] = tr["tool"]
@@ -1769,7 +2395,7 @@ def fingerprint(c, items, trims):
     # trims. Compared before and after a failed commit, it tells whether Fusion really changed (then the step is undone)
     fp = []
     for it in items:
-        sp = c.FindTool(it["s"])
+        sp = c.FindTool(real_of(it["s"]))
         if sp is None:
             fp.append((it["s"], None))
             continue
@@ -1809,8 +2435,16 @@ def commit(c, m):
     try:
         for tr in trims:
             apply_trim(c, tr)
+        done = set()
+        paths = set(real_of(it["s"]) for it in items if real_of(it["s"]) in S.paths)   # before a commit renames one
         for it in items:
-            commit_spline(c, it)
+            r = real_of(it["s"])
+            if r in paths:
+                if r not in done:
+                    done.add(r)
+                    path_commit(c, r, [x for x in items if real_of(x["s"]) == r])
+            else:
+                commit_spline(c, it)
     except Exception as e:
         # a half-done step (e.g. a curve deleted but not re-created) must not stay: close it and undo it
         c.EndUndo(True)
@@ -1949,8 +2583,14 @@ def handle(m):
         # undo history; EndUndo(False) keeps the change but leaves no broken entry in Fusion's stack
         c.StartUndo("Keyframes panel")
         try:
+            pw = {}
             for w in m["writes"]:
-                write_keys(c, w)
+                if real_of(w["s"]) in S.paths:
+                    pw.setdefault(real_of(w["s"]), {})["xy" if w["s"].endswith(XY) else "d"] = w["keys"]
+                else:
+                    write_keys(c, w)
+            for r, want in pw.items():
+                path_apply(c, r, want)     # never the replace preview: it breaks the path
         finally:
             c.EndUndo(False)
         return res
@@ -1963,7 +2603,10 @@ def handle(m):
     if cmd == "setexpr":
         return set_expr(c, m["tool"], m["oid"], m.get("expr", ""))
     if cmd == "commit":
+        S.renamed = {}
         commit(c, m)
+        if S.renamed:
+            res["renamed"] = dict(S.renamed)
         return res
     if cmd == "settrim":
         for w in m["writes"]:
@@ -1979,6 +2622,19 @@ def handle(m):
             except Exception:
                 out_.append(None)
         return {"values": out_}
+    if cmd == "scales":
+        # each control's own slider range (what Fusion's Inspector slider spans): the panel sizes number box
+        # drags from it. One attribute per GetAttrs call: a full attribute table would not be freed (see view_attrs)
+        out_ = []
+        for it in m.get("items") or []:
+            try:
+                tool = c.FindTool(it["own"])
+                inp = getattr(tool, it["oid"]) if tool is not None else None
+                out_.append([inp.GetAttrs("INPN_MinScale"), inp.GetAttrs("INPN_MaxScale"), inp.GetAttrs("INPID_InputControl")]
+                            if inp is not None else None)
+            except Exception:
+                out_.append(None)
+        return {"scales": out_}
     if cmd == "value":
         tool = c.FindTool(m["own"])
         if tool is None:

@@ -10,9 +10,11 @@ function setInterp(kind) {
     const touched = [];
     for (const [s, ts] of bys) {
       const ks = M.keys[s] || [];
-      ks.forEach((k, i) => {
+      // a path row's neighbours are on its twin row too (one curve in Fusion)
+      const tw = pathTwin(s), all = tw ? ks.concat(M.keys[tw] || []).sort((a, b) => a.t - b.t) : ks;
+      ks.forEach((k) => {
         if (!ts.has(k.t)) return;
-        const p = ks[i - 1], n = ks[i + 1];
+        const i = all.indexOf(k), p = all[i - 1], n = all[i + 1];
         let f = (k.f || []).filter((x) => x !== 'Linear' && x !== 'StepIn' && x !== 'StepOut');
         const dl = p ? (k.t - p.t) / 3 : null, dr = n ? (n.t - k.t) / 3 : null;
         if (kind === 'hold') { f.push('StepIn'); }

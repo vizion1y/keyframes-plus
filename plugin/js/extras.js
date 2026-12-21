@@ -68,6 +68,8 @@ function askNumber(label, def, x, y) {
     promptEl.innerHTML = `<span>${label}</span><input type="text" value="${def}">`;
     promptEl.style.left = (x - OX) + 'px'; promptEl.style.top = (y - OY) + 'px'; promptEl.hidden = false;
     const inp = promptEl.querySelector('input'); inp.focus(); inp.select();
+    numDrag(inp, { rate: (e) => 0.25 * numMul(e), begin: () => ({ v0: parseFloat(inp.value) || 0 }),
+      apply: (st, total) => { inp.value = String(Math.round(st.v0 + total)); }, end: () => inp.select(), cancel: (st) => { inp.value = String(st.v0); } });
     const done = (v) => { promptEl.hidden = true; resolve(v); };
     inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') done(parseFloat(inp.value)); if (e.key === 'Escape') done(null); });
     inp.addEventListener('blur', () => done(null));
@@ -174,7 +176,7 @@ function restoreView() {
 
 // mini curve behind the keys of a control row
 function drawMiniCurve(s, y, on) {
-  const ks = M.keys[s]; if (!ks || ks.length < 2) return;
+  const ks = curveKeysOf(s); if (!ks || ks.length < 2) return;   // a path's Displacement row: the whole curve, Position keys included
   let lo = Infinity, hi = -Infinity;
   for (const k of ks) { lo = Math.min(lo, k.v); hi = Math.max(hi, k.v); }
   if (!(hi > lo)) return;
@@ -215,9 +217,17 @@ function keyTargets(row) {
   }
   return out;
 }
+// shortcut: a key at the playhead on the selected control rows (a selected tool: its animated controls)
+function keySelectedAtPlayhead() {
+  const first = rows.find((r) => rowSel.has(rowKey(r)));
+  if (!first) { flashStatus('Select a control first', 1400); return; }
+  addKeysAt(M.time, keyTargets(first));
+}
 async function addKeysAt(t, targets) {
   t = Math.round(t);
-  const anim = targets.filter((r) => r.r.s), stat = targets.filter((r) => !r.r.s && r.r.kind === 'static');
+  // a path's Position row takes no new keys here (each one is a point of the path: key the control in Fusion)
+  // nor a Displacement row where a linked Position key already sits (that key's value comes from the path)
+  const anim = targets.filter((r) => r.r.s && !isPathXY(r.r.s) && !(isPathDisp(r) && (M.keys[r.r.s + '#xy'] || []).some((k) => Math.abs(k.t - t) < 1e-6))), stat = targets.filter((r) => !r.r.s && r.r.kind === 'static');
   if (anim.length) {
     if (!(await waitFlags(anim.map((r) => r.r.s)))) return;
     const res = await ask('values', { t, items: anim.map((r) => ({ own: r.r.own || r.tool.name, oid: r.r.oid })) });

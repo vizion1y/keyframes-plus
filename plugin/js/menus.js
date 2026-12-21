@@ -41,7 +41,7 @@ cv.addEventListener('contextmenu', (e) => {
       items.push({ label: 'Paste at playhead into selected rows', key: keyLabel('paste'), fn: () => pasteKeys(), dis: !clip });
       items.push({ label: 'Select tool in Fusion', fn: () => syncFusionSelection() });
       if (row.type === 'ctrl' && !row.r.s && row.r.kind !== 'mod') items.push({ label: row.r.kind === 'expr' ? 'Edit expression…' : 'Add expression…', fn: () => setTimeout(() => editExpr(row), 0) });
-      if (row.type === 'ctrl' && row.r.kind === 'static') items.push({ label: 'Animate (key at playhead)', fn: () => animateRow(row) });
+      { const kt = keyTargets(row); items.push({ label: 'Add key at playhead', key: keyLabel('addKey'), fn: () => addKeysAt(M.time, kt), dis: !kt.length }); }
       if (row.type === 'tool') items.push({ label: 'Rename', key: keyLabel('rename'), fn: () => setTimeout(() => startRename(row), 0) });
       if (row.type === 'ctrl') {
         const ctls = rows.filter((r2) => r2.type === 'ctrl' && rowSel.has(rowKey(r2)));
@@ -117,7 +117,7 @@ cv.addEventListener('contextmenu', (e) => {
 let recording = null;
 const setp = $('settings');
 const KEY_GROUPS = [
-  ['Keys', ['smooth', 'flat', 'linear', 'hold', 'ease', 'reverse', 'stretch', 'del', 'copy', 'paste']],
+  ['Keys', ['addKey', 'smooth', 'flat', 'linear', 'hold', 'ease', 'reverse', 'stretch', 'del', 'copy', 'paste']],
   ['Edit', ['undo', 'redo', 'all', 'deselect', 'rename']],
   ['Playback & navigation', ['play', 'playRev', 'shuttleRev', 'stop', 'shuttleFwd', 'prevFrame', 'nextFrame', 'goStart', 'goEnd', 'prevKey', 'nextKey', 'nudgeL', 'nudgeR', 'nudgeL10', 'nudgeR10']],
   ['View', ['fit', 'zoomSel', 'mode', 'snap', 'search', 'reveal', 'expand']],
@@ -199,9 +199,9 @@ document.addEventListener('mousedown', (e) => { if (setp.classList.contains('ope
 setp.addEventListener('click', (e) => {
   const t = e.target;
   if (t.id === 'sclose') { closeSettings(); return; }
-  if (t.id === 'kreset') { for (const k in DEFAULT_KEYS) BIND[k] = DEFAULT_KEYS[k].slice(); save('keys', BIND); renderSettings(); syncTips(); return; }
+  if (t.id === 'kreset') { for (const k in DEFAULT_KEYS) BIND[k] = DEFAULT_KEYS[k].slice(); saveKeys(true); renderSettings(); syncTips(); return; }
   if (t.dataset.rec) { recording = recording === t.dataset.rec ? null : t.dataset.rec; renderSettings(); return; }
-  if (t.dataset.a) { BIND[t.dataset.a].splice(Number(t.dataset.i), 1); save('keys', BIND); renderSettings(); syncTips(); }
+  if (t.dataset.a) { BIND[t.dataset.a].splice(Number(t.dataset.i), 1); saveKeys(true); renderSettings(); syncTips(); }
   if (t.dataset.acc) setAccent(t.dataset.acc);
   if (t.id === 'upd') {
     if (upd.state !== 'new') { checkUpdate(); return; }
@@ -240,7 +240,7 @@ window.addEventListener('keydown', (e) => {
   for (const a in BIND) if (a !== recording && BIND[a].includes(c)) {   // a combo belongs to one action: say which one lost it
     BIND[a] = BIND[a].filter((x) => x !== c); showWarn(`${c} was moved from “${ACTION_NAMES[a] || a}”`);
   }
-  BIND[recording].push(c); recording = null; save('keys', BIND); renderSettings(); syncTips();
+  BIND[recording].push(c); recording = null; saveKeys(true); renderSettings(); syncTips();
 }, true);
 
 // ---------------- close popups on any click outside the panel ----------------

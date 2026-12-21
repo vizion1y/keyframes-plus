@@ -11,6 +11,7 @@ matches Resolve's look.
 
 - Keyframes mode and Timeline mode (tool bars, trims, stagger)
 - Drag, box select, copy, paste, reverse and time stretch keys
+- Draggable number boxes, add a key at the playhead (Shift+K) or by double-clicking a control's track
 - Ease sliders and key types: smooth, flat, linear, hold
 - Search, filters, animated controls only (U), hide and unhide
 - Expressions and Resolve markers in the track
@@ -39,6 +40,9 @@ Without the installer: extract the release zip into
 To update, run the new installer. To uninstall, use Windows Settings > Apps > **Keyframes+ for DaVinci Resolve**.
 
 Settings: `%APPDATA%\vizion1y-keyframes`. Log: `%LOCALAPPDATA%\vizion1y-keyframes\worker.log`.
+
+Shortcuts can be changed in Settings. They are stored in `%APPDATA%\vizion1y-keyframes\shortcuts.json`: copy that
+file to share your shortcuts, or replace it with someone else's. The panel picks up the new file while it runs.
 
 Report bugs in [Issues](../../issues) and attach the log.
 

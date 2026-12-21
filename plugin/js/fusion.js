@@ -162,12 +162,29 @@ async function commit(name, before, touched, trims, restore) {
   await flushWrites(); await flushTrims();
   const r = await ask('commit', { name, items, trims: trims || [], restore: !!restore, comp });
   if (M.comp !== comp) return;   // switched comps meanwhile: nothing here belongs to the comp now shown
+  if (r.ok && r.renamed) { renameCurves(r.renamed); for (const it of items) if (r.renamed[it.s]) it.s = r.renamed[it.s]; }
   if (!r.ok) showWarn('Fusion refused "' + name + '": ' + r.err);
   else for (const it of items) expectFromFusion(it.s, name, it.final);
   const t = performance.now(); for (const it of items) lastLocal[it.s] = t;
   for (const it of items) { resyncNames.add(it.s); for (const k of M.keys[it.s] || []) if (k.uid == null) k.uid = ++uidCounter; }
   if (trims && trims.length) { lastTrimLocal = t; tlNow = true; }
   } finally { committing--; }
+}
+// a path curve the worker replaced by an edited copy (deleted keys, key types of Position keys) has a new name: Fusion's
+// undo brings the old curve back only under its own, free name. Keys, selections and rows follow it.
+function renameCurves(map) {
+  for (const o in map) {
+    const n = map[o];
+    if (M.keys[o]) { M.keys[n] = M.keys[o]; delete M.keys[o]; }
+    if (M.flags[o]) { M.flags[n] = M.flags[o]; delete M.flags[o]; }
+    if (lastLocal[o] != null) { lastLocal[n] = lastLocal[o]; delete lastLocal[o]; }
+    if (resyncNames.delete(o)) resyncNames.add(n);
+  }
+  for (const t of M.tools) for (const r of t.rows || []) if (r.s && map[r.s]) r.s = map[r.s];
+  pathSetOf = null;
+  sel = new Set([...sel].map((x) => { const [s2, t] = splitId(x); return map[s2] ? id(map[s2], t) : x; }));
+  rowSel = new Set([...rowSel].map((k) => k.startsWith('ctrl:') && map[k.slice(5)] ? 'ctrl:' + map[k.slice(5)] : k));
+  if (focusS && map[focusS]) focusS = map[focusS];
 }
 // ---- after every edit: check that Fusion really has what the panel wrote (its scripting has quirks that can
 // silently undo a write). Only real differences count: missing / extra keys, wrong frame, clearly different
@@ -297,7 +314,7 @@ function transformFrom(orig, selOrig, fn, keepEase) {
     const mt = new Set(moved.map((k) => k.t));
     const stay = orig[s].filter((k) => !st.has(k.t) && !mt.has(k.t)).map((k) => Object.assign({}, k, { _o: k.t }));
     M.keys[s] = stay.concat(moved).sort((a, b) => a.t - b.t);
-    if (keepEase) {
+    if (keepEase && !pathTwin(s)) {
       const shares = easeShares(orig[s]), ks = M.keys[s];
       ks.forEach((k, i) => {
         const e = shares.get(k._o); if (!e) return;
@@ -310,6 +327,22 @@ function transformFrom(orig, selOrig, fn, keepEase) {
     }
     for (const k of moved) newSel.add(id(s, k.t));
     touched.push(s);
+  }
+  // a path curve (two rows, one curve in Fusion): handles as Fusion keeps them when a key moves (measured): each
+  // handle keeps its share of the gap to the neighbour, across both rows, and its value offset. Linear keys follow the line.
+  if (keepEase) for (const s in orig) {
+    const tw = pathTwin(s); if (!tw) continue;
+    const old = orig[s].concat(orig[tw] || M.keys[tw] || []).sort((a, b) => a.t - b.t);
+    const now = (M.keys[s] || []).concat(M.keys[tw] || []).sort((a, b) => a.t - b.t);
+    const gap = new Map();
+    old.forEach((k, i) => gap.set(k.t, [old[i - 1] ? k.t - old[i - 1].t : null, old[i + 1] ? old[i + 1].t - k.t : null]));
+    for (const k of M.keys[s] || []) {
+      const g = gap.get(k._o); if (!g) continue;
+      const i = now.indexOf(k), p = now[i - 1], n = now[i + 1];
+      const lin = (k.f || []).includes('Linear');
+      if (k.lt != null && p && g[0]) { k.lt = k.lt * (k.t - p.t) / g[0]; if (lin) k.lv = k.lt * (k.v - p.v) / (k.t - p.t); }
+      if (k.rt != null && n && g[1]) { k.rt = k.rt * (n.t - k.t) / g[1]; if (lin) k.rv = k.rt * (n.v - k.v) / (n.t - k.t); }
+    }
   }
   for (const x of sel) { const [s] = splitId(x); if (!orig[s]) newSel.add(x); }
   sel = newSel;
