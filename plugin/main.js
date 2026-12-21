@@ -226,6 +226,32 @@ ipcMain.handle('kf:checkUpdate', async () => {
         return { ok: true, current: appVersion, latest, newer: isNewer(latest, appVersion), url: j.html_url };
     } catch (e) { return { ok: false }; } finally { clearTimeout(t); }
 });
+// Shortcuts have their own file, shortcuts.json in the settings folder (%APPDATA%\vizion1y-keyframes), so they can be
+// edited, backed up or swapped for someone else's. The page reads it once at start (sync, before its key handling
+// is built), writes it when a binding changes in Settings, and gets any outside change while it runs.
+const keysFile = () => path.join(app.getPath('userData'), 'shortcuts.json');
+let keysText = null;   // what the file holds as far as the panel knows (its own writes are not news)
+ipcMain.on('kf:keysRead', (e) => { try { keysText = fs.readFileSync(keysFile(), 'utf8'); } catch (err) { keysText = null; } e.returnValue = keysText; });
+ipcMain.handle('kf:keysWrite', (_e, text) => {
+    if (typeof text !== 'string' || text.length > 200000) return false;
+    try { fs.writeFileSync(keysFile(), text); keysText = text; return true; } catch (e) { return false; }
+});
+let keysWatchT = null;
+function watchKeys() {
+    try {
+        // the folder, not the file: a file copied over it, or deleted and put back, is still seen
+        fs.watch(app.getPath('userData'), (_ev, name) => {
+            if (name && String(name).toLowerCase() !== 'shortcuts.json') return;
+            clearTimeout(keysWatchT);
+            keysWatchT = setTimeout(() => {
+                let t = null; try { t = fs.readFileSync(keysFile(), 'utf8'); } catch (e) {}
+                if (t === null || t === keysText) return;   // gone (the panel keeps its keys) or the panel's own write
+                keysText = t;
+                if (win && !win.isDestroyed()) win.webContents.send('kf:keysChanged', t);
+            }, 300);
+        });
+    } catch (e) {}
+}
 // opens a release page in the default browser; only pages of this repo
 ipcMain.handle('kf:openRelease', (_e, url) => {
     if (typeof url === 'string' && url.startsWith(`https://github.com/${REPO}/releases/`)) shell.openExternal(url);
@@ -604,6 +630,7 @@ async function dockLoop() {
 }
 
 app.whenReady().then(() => {
+    watchKeys();
     win = new BrowserWindow({
         width: 900, height: 420, frame: false, show: false, transparent: true, backgroundColor: '#00000000', title: 'Keyframes',
         minWidth: 300, minHeight: 120, skipTaskbar: true, hasShadow: false, roundedCorners: false, thickFrame: false,

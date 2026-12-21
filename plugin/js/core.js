@@ -97,7 +97,7 @@ delete UI.smoothPlay; delete UI.hiSel;   // removed setting: the playhead always
 const DEFAULT_KEYS = {
   smooth: ['Shift+S'], flat: ['Shift+F'], linear: ['Shift+L'], hold: ['Shift+H'],
   del: ['Delete', 'Backspace'], all: ['Ctrl+A'], fit: ['F'], undo: ['Ctrl+Z'], redo: ['Ctrl+Y', 'Ctrl+Shift+Z'], deselect: ['Escape'],
-  addKey: ['I'], copy: ['Ctrl+C'], paste: ['Ctrl+V'], ease: ['Ctrl+T'], reverse: ['V'], stretch: ['T'], mode: ['Shift+T'], snap: ['N'],
+  addKey: ['Shift+K'], copy: ['Ctrl+C'], paste: ['Ctrl+V'], ease: ['Ctrl+T'], reverse: ['V'], stretch: ['T'], mode: ['Shift+T'], snap: ['N'],
   play: ['Space'], playRev: [], prevFrame: ['ArrowLeft'], nextFrame: ['ArrowRight'], search: ['Ctrl+F'],
   shuttleRev: ['J'], stop: ['K'], shuttleFwd: ['L'], goStart: ['Home'], goEnd: ['End'],   // Resolve's transport keys
   prevKey: ['['], nextKey: [']'], nudgeL: ['Alt+ArrowLeft'], nudgeR: ['Alt+ArrowRight'], nudgeL10: ['Alt+Shift+ArrowLeft'], nudgeR10: ['Alt+Shift+ArrowRight'],
@@ -118,11 +118,53 @@ const ACTION_NAMES = {
   rowTop: 'Select first row', rowBottom: 'Select last row', rowTopExt: 'Extend selection to the top', rowBottomExt: 'Extend selection to the bottom',
 };
 delete UI.overAll;   // old setting, removed
-// stored bindings: only known actions with a list of combinations count (an old or broken value must not stop the panel)
+// Key bindings live in their own file, shortcuts.json in the settings folder (%APPDATA%\vizion1y-keyframes), so
+// they can be edited, backed up or swapped for someone else's (main.js reads, writes and watches it). Format:
+// { "shortcuts": { "<action>": { "keys": ["Shift+K"], "name": "..." } } }; "name" is only for people, a plain list
+// of keys works too, unknown actions are ignored and missing ones get their default keys.
+// Before the file, bindings were kept in localStorage ('kf.keys'): read once from there when there is no file yet.
 const BIND = {};
-{
-  let raw = null; try { raw = JSON.parse(localStorage.getItem('kf.keys')); } catch (e) {}
+function keysFromFile(text) {
+  try {
+    const j = JSON.parse(text), sc = j && j.shortcuts; if (!sc || typeof sc !== 'object') return null;
+    const o = {};
+    for (const k in sc) { const v = sc[k], list = Array.isArray(v) ? v : v && Array.isArray(v.keys) ? v.keys : null; if (list) o[k] = list; }
+    return o;
+  } catch (e) { return null; }
+}
+function keysToFile() {
+  const ids = Object.keys(ACTION_NAMES).filter((k) => BIND[k]);
+  return '{\n  "app": "Keyframes+ shortcuts",\n  "shortcuts": {\n' +
+    ids.map((k) => `    ${JSON.stringify(k)}: { "keys": ${JSON.stringify(BIND[k])}, "name": ${JSON.stringify(ACTION_NAMES[k])} }`).join(',\n') + '\n  }\n}\n';
+}
+// only known actions with a list of combinations count (an old or broken value must not stop the panel)
+function setBindings(raw) {
+  for (const k in BIND) delete BIND[k];
   if (raw && typeof raw === 'object') for (const k in raw) if (DEFAULT_KEYS[k] && Array.isArray(raw[k])) BIND[k] = raw[k].filter((c) => typeof c === 'string');
+}
+// actions missing from the bindings get their default keys only where those are not used already
+function completeBindings() {
+  const used = new Set(); for (const k in BIND) for (const c of BIND[k] || []) used.add(c);
+  for (const k in DEFAULT_KEYS) if (!BIND[k]) { BIND[k] = DEFAULT_KEYS[k].filter((c) => !used.has(c)); BIND[k].forEach((c) => used.add(c)); }
+  // a combination belongs to one action only (first one wins)
+  const seen = new Set();
+  for (const k in BIND) BIND[k] = (BIND[k] || []).filter((c) => { if (seen.has(c)) return false; seen.add(c); return true; });
+}
+let keysFileBad = false;   // shortcuts.json could not be read: it is not overwritten until a binding is changed here
+function saveKeys(force) {
+  save('keys', BIND);
+  if (!(window.kf && window.kf.keysWrite) || (keysFileBad && !force)) return;
+  keysFileBad = false;
+  window.kf.keysWrite(keysToFile());
+  try { localStorage.setItem('kf.keysFile', '1'); } catch (e) {}
+}
+{
+  let text = null; try { text = window.kf && window.kf.keysRead ? window.kf.keysRead() : null; } catch (e) {}
+  let raw = null;
+  if (text != null) { raw = keysFromFile(text); if (!raw) { keysFileBad = true; setTimeout(() => showWarn('shortcuts.json has an error: using the default shortcuts, the file is left as it is'), 0); } }
+  else if (localStorage.getItem('kf.keysFile') !== '1') { try { raw = JSON.parse(localStorage.getItem('kf.keys')); } catch (e) {} }   // no file yet
+  // (the file was there before and is gone now: the default shortcuts)
+  setBindings(raw);
 }
 // version 2: J / K were previous / next key; they are Resolve's transport keys now, and the key jumps use Resolve's [ and ]
 if (!(+localStorage.getItem('kf.keysv') >= 2)) {
@@ -141,15 +183,23 @@ if (!(+localStorage.getItem('kf.keysv') >= 4)) {
   for (const k in BIND) BIND[k] = BIND[k].filter((c) => !/^(Ctrl\+|Shift\+|Ctrl\+Shift\+)Space$/.test(c));
   localStorage.setItem('kf.keysv', '4');
 }
-// actions added in a newer version get their default keys only where the user has not used them already
-{
-  const used = new Set(); for (const k in BIND) for (const c of BIND[k] || []) used.add(c);
-  for (const k in DEFAULT_KEYS) if (!BIND[k]) { BIND[k] = DEFAULT_KEYS[k].filter((c) => !used.has(c)); BIND[k].forEach((c) => used.add(c)); }
-  // a combination belongs to one action only (first one wins)
-  const seen = new Set();
-  for (const k in BIND) BIND[k] = (BIND[k] || []).filter((c) => { if (seen.has(c)) return false; seen.add(c); return true; });
-  save('keys', BIND);
+// version 5: Add key at playhead moved from I to Shift+K (like K for the transport); a binding still on I follows it
+if (!(+localStorage.getItem('kf.keysv') >= 5)) {
+  if (Array.isArray(BIND.addKey) && BIND.addKey.length === 1 && BIND.addKey[0] === 'I') delete BIND.addKey;
+  localStorage.setItem('kf.keysv', '5');
 }
+completeBindings();
+saveKeys();
+// shortcuts.json changed outside the panel (edited, or swapped for another one): take it over live
+if (window.kf && window.kf.onKeysChanged) window.kf.onKeysChanged((text) => {
+  const raw = keysFromFile(text);
+  if (!raw) { showWarn('shortcuts.json has an error: the shortcuts stay as they were'); return; }
+  keysFileBad = false;
+  setBindings(raw); completeBindings(); save('keys', BIND);
+  if (typeof renderSettings === 'function' && setp.classList.contains('open')) renderSettings();
+  if (typeof syncTips === 'function') syncTips();
+  if (typeof syncMenu === 'function') syncMenu();
+});
 const KEY_R = () => ({ S: 5, M: 6.5, L: 8, XL: 10 }[UI.keySize] || 6.5);   // unknown size = M, the default
 applyKeySize();
 const expanded = load('expanded', {});

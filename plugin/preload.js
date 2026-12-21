@@ -19,4 +19,7 @@ contextBridge.exposeInMainWorld('kf', {
     openRelease: (url) => ipcRenderer.invoke('kf:openRelease', url),
     greyUi: () => ipcRenderer.invoke('kf:greyUi'),
     onGreyUi: (fn) => ipcRenderer.on('kf:greyUi', (_e, v) => fn(v)),
+    keysRead: () => ipcRenderer.sendSync('kf:keysRead'),
+    keysWrite: (text) => ipcRenderer.invoke('kf:keysWrite', text),
+    onKeysChanged: (fn) => ipcRenderer.on('kf:keysChanged', (_e, t) => fn(t)),
 });
