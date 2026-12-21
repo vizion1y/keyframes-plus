@@ -6,7 +6,7 @@
 - Add key at playhead (I): keys the selected controls, or the animated controls of a selected tool, at the playhead; also in the name column's right-click menu
 - Double-click a control's track where there is no key to add a key on that frame for that control only
 - Path modifiers show two rows: Position (the keys locked to the path's points; their values come from the path and can't be typed or dragged) and Displacement (free keys). They no longer share one row
-- Fixed: dragging a key on a path broke the path (its points collapsed) in a way Ctrl+Z could not undo. Path keys now move, ease, change value, get deleted, replace a Displacement key they land on and take any key type (Linear and Step on Position keys too), each in one clean undo step. Only Position keys can't be deleted or replaced, because they belong to the path's points
+- Fixed: dragging a key on a path broke the path (its points collapsed) in a way Ctrl+Z could not undo. Path keys now move, ease, change value, get deleted, replace a Displacement key they land on and take any key type (Linear and Step on Position keys too), each in one clean undo step. Deleting a Position key also removes its point from the path. Position keys can't take a value, a pasted key or a new key from the panel (no key button on that row), and no key can replace one
 
 ## 1.0.1 (2026-12-20)
 

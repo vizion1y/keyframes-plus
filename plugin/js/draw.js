@@ -373,7 +373,7 @@ function drawNav(row, cy, i) {
   const n = navX();
   if (C.navSel && i !== hoverRow && !rowSel.has(rowKey(row)) && !M.sel.includes(row.tool.name)) {
     // quiet: only a small key mark on control rows (accent when a key sits at the playhead)
-    if (row.type === 'ctrl') {
+    if (row.type === 'ctrl' && !isPathXY(row.r.s)) {
       const on = row.r.s && !!keyAtTime(row.r.s);
       ctx.beginPath(); ctx.moveTo(n.key, cy - 3); ctx.lineTo(n.key + 3, cy); ctx.lineTo(n.key, cy + 3); ctx.lineTo(n.key - 3, cy); ctx.closePath();
       ctx.fillStyle = on ? C.keySel : '#5a5a5a'; ctx.fill();
@@ -388,7 +388,7 @@ function drawNav(row, cy, i) {
   if (hasPrev) { ctx.beginPath(); ctx.moveTo(n.prev + 2, cy - 4); ctx.lineTo(n.prev - 2, cy); ctx.lineTo(n.prev + 2, cy + 4); ctx.stroke(); }
   if (hasNext) { ctx.beginPath(); ctx.moveTo(n.next - 2, cy - 4); ctx.lineTo(n.next + 2, cy); ctx.lineTo(n.next - 2, cy + 4); ctx.stroke(); }
   ctx.lineCap = 'butt'; ctx.lineJoin = 'miter';
-  if (row.type === 'ctrl') {
+  if (row.type === 'ctrl' && !isPathXY(row.r.s)) {   // no key button on a path's Position row: its keys are the path's points
     const on = !!keyAtTime(row.r.s);
     ctx.beginPath(); ctx.moveTo(n.key, cy - 4); ctx.lineTo(n.key + 4, cy); ctx.lineTo(n.key, cy + 4); ctx.lineTo(n.key - 4, cy); ctx.closePath();
     ctx.fillStyle = on ? C.keySel : C.navKey; ctx.fill();
@@ -409,7 +409,7 @@ function navClick(row, x) {
     else flashStatus(row.r.kind === 'expr' ? 'Driven by an expression' : 'Driven by ' + row.r.mod, 1500);
     return true;
   }
-  if (row.type === 'ctrl' && Math.abs(x - n.key) <= 6.5) {
+  if (row.type === 'ctrl' && Math.abs(x - n.key) <= 6.5 && !isPathXY(row.r.s)) {
     const s = row.r.s, k = keyAtTime(s);
     if (k) edit('Remove keyframe', () => { M.keys[s] = (M.keys[s] || []).filter((kk) => kk !== k); sel.delete(id(s, k.t)); return [s]; }, [s]);
     else {

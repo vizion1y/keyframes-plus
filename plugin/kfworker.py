@@ -1852,13 +1852,14 @@ end
 """
 
 
-PATH_POS_DEL = "Position keys can't be deleted: they belong to the path's points"
-PATH_ONTO_POS = "A key can't replace a Position key: Fusion puts it back for the path's point"
+PATH_POS_LAST = "A path keeps at least one point: remove the Path modifier to delete them all"
+PATH_ONTO_POS = "A key can't replace a Position key: delete the Position key first"
 
 PSWAP_LUA = r"""
 local n = %s
 local drop = {%s}
 local types = {%s}
+local points = {%s}
 local function near(a, b) return math.abs(a - b) < 1e-6 end
 local d = comp:FindTool(n)
 local st = d and d:SaveSettings()
@@ -1866,6 +1867,18 @@ local tl = st and st.Tools and st.Tools[n]
 if not (tl and type(tl.KeyFrames) == "table") then
   out[#out + 1] = "X"
 else
+  -- a deleted Position key takes its point off the path: the locked keys in order of value are the path's points
+  local idx, lk = {}, {}
+  if #points > 0 then
+    for t, e in pairs(tl.KeyFrames) do
+      if type(t) == "number" and type(e) == "table" and type(e.Flags) == "table" and e.Flags.LockedY then lk[#lk + 1] = {t, e[1]} end
+    end
+    table.sort(lk, function(a, b) return a[2] < b[2] end)
+    for _, pt in ipairs(points) do
+      for i, x in ipairs(lk) do if near(x[1], pt) then idx[#idx + 1] = i end end
+    end
+    table.sort(idx, function(a, b) return a > b end)
+  end
   local kf = {}
   for t, e in pairs(tl.KeyFrames) do
     local keep = true
@@ -1884,41 +1897,128 @@ else
     end
   end
   tl.KeyFrames = kf
-  local targets = {}
-  for _, o in pairs(d:GetOutputList() or {}) do
-    for _, inp in pairs(o:GetConnectedInputs() or {}) do targets[#targets + 1] = {inp:GetTool(), inp:GetAttrs().INPS_ID} end
+  local targets, old = {}, {d}
+  local function inputs_of(tool, list)
+    for _, o in pairs(tool:GetOutputList() or {}) do
+      for _, inp in pairs(o:GetConnectedInputs() or {}) do list[#list + 1] = {inp:GetTool(), inp:GetAttrs().INPS_ID} end
+    end
   end
-  -- the copy can't take the old name: Fusion's undo brings the old curve back under its name only while that name is
-  -- free. So the curve alternates between its name with and without a number at the end.
-  local base = string.gsub(n, "%%d+$", "")
-  if base ~= n and base ~= "" and not comp:FindTool(base) then
-    st.Tools[base] = tl
-    st.Tools[n] = nil
+  inputs_of(d, targets)
+  local kind = "BezierSpline"
+  if #points > 0 then
+    -- the path is replaced too, by a copy without those points (its PolyLine can't be written as an input).
+    -- Fusion's paste renames the copy's curve after the copy, and the copy's Displacement follows it.
+    local p = #targets == 1 and targets[1][1]
+    local pa = p and p:GetAttrs()
+    local pn = pa and pa.TOOLS_Name
+    local ps = p and pa.TOOLS_RegID == "PolyPath" and p:SaveSettings()
+    local pl = ps and ps.Tools[pn] and ps.Tools[pn].Inputs and ps.Tools[pn].Inputs.PolyLine
+    local pts = pl and pl.Value and pl.Value.Points
+    if not pts or #idx ~= #points or #pts - #idx < 1 then
+      st = nil
+    else
+      for _, i in ipairs(idx) do table.remove(pts, i) end
+      -- Fusion keeps the remaining Position keys' values (where along the path each point is) as they were: measure
+      -- them again like Fusion does (length along the path's bezier segments, 0 at the first point, 1 at the end)
+      local function bez(a, b, c2, d2, u) local v = 1 - u return v * v * v * a + 3 * v * v * u * b + 3 * v * u * u * c2 + u * u * u * d2 end
+      local function seglen(p0, p1)
+        local ax, ay, dx, dy = p0.X or 0, p0.Y or 0, p1.X or 0, p1.Y or 0
+        local bx, by = ax + (p0.RX or 0), ay + (p0.RY or 0)
+        local cx, cy = dx + (p1.LX or 0), dy + (p1.LY or 0)
+        local len, px, py = 0, ax, ay
+        for k = 1, 64 do
+          local u = k / 64
+          local x, y = bez(ax, bx, cx, dx, u), bez(ay, by, cy, dy, u)
+          len = len + math.sqrt((x - px) ^ 2 + (y - py) ^ 2)
+          px, py = x, y
+        end
+        return len
+      end
+      local cum = {0}
+      for i = 2, #pts do cum[i] = cum[i - 1] + seglen(pts[i - 1], pts[i]) end
+      local total = cum[#pts]
+      if pl.Value.Closed and #pts > 1 then total = total + seglen(pts[#pts], pts[1]) end
+      local rest = {}
+      for _, x in ipairs(lk) do
+        local gone = false
+        for _, pt in ipairs(points) do if near(x[1], pt) then gone = true end end
+        if not gone then rest[#rest + 1] = x[1] end
+      end
+      if #rest == #pts and total > 0 then
+        for i, t in ipairs(rest) do
+          for kt, e in pairs(kf) do
+            if type(kt) == "number" and near(kt, t) and type(e) == "table" then
+              local dv = cum[i] / total - e[1]   -- the handles (absolute here) move with the key
+              e[1] = e[1] + dv
+              if type(e.LH) == "table" and e.LH[2] then e.LH[2] = e.LH[2] + dv end
+              if type(e.RH) == "table" and e.RH[2] then e.RH[2] = e.RH[2] + dv end
+            end
+          end
+        end
+      end
+      -- the curve first, then the path (so the path loads with its curve there)
+      local ptab = ps.Tools[pn]
+      ps.Tools[pn] = nil
+      ps.Tools[n] = tl
+      -- the path alternates between its name with and without "_<number>" (the old one must stay free for undo)
+      local base = string.gsub(pn, "_%%d+$", "")
+      if base ~= pn and base ~= "" and not comp:FindTool(base) then pn = base end
+      ps.Tools[pn] = ptab
+      st = ps
+      targets = {}
+      inputs_of(p, targets)
+      old[#old + 1] = p
+      kind = "PolyPath"
+    end
+  else
+    -- the copy can't take the old name: Fusion's undo brings the old curve back under its name only while that name
+    -- is free. So the curve alternates between its name with and without a number at the end.
+    local base = string.gsub(n, "%%d+$", "")
+    if base ~= n and base ~= "" and not comp:FindTool(base) then
+      st.Tools[base] = tl
+      st.Tools[n] = nil
+    end
   end
-  local had = {}
-  for _, t in pairs(comp:GetToolList(false) or {}) do had[t:GetAttrs().TOOLS_Name] = true end
-  comp:Paste(st)
-  local nt
-  for _, t in pairs(comp:GetToolList(false, "BezierSpline") or {}) do
-    if not had[t:GetAttrs().TOOLS_Name] then nt = t end
-  end
-  if not nt or #targets == 0 then
-    if nt then nt:Delete() end
+  if not st or #targets == 0 then
     out[#out + 1] = "X"
   else
-    for _, x in ipairs(targets) do x[1]:ConnectInput(x[2], nt) end
-    out[#out + 1] = "N\t" .. nt:GetAttrs().TOOLS_Name
+    local had = {}
+    for _, t in pairs(comp:GetToolList(false) or {}) do had[t:GetAttrs().TOOLS_Name] = true end
+    comp:Paste(st)
+    local nt, np
+    for _, t in pairs(comp:GetToolList(false) or {}) do
+      local a = t:GetAttrs()
+      if not had[a.TOOLS_Name] then
+        if a.TOOLS_RegID == "BezierSpline" then nt = t elseif a.TOOLS_RegID == "PolyPath" then np = t end
+      end
+    end
+    local into = kind == "PolyPath" and np or nt
+    if not nt or not into then
+      if nt then nt:Delete() end
+      if np then np:Delete() end
+      out[#out + 1] = "X"
+    else
+      for _, x in ipairs(targets) do x[1]:ConnectInput(x[2], into) end
+      -- what the copy replaced goes in this undo step too (left to Fusion, undo / redo leave unused curves behind)
+      for i = #old, 1, -1 do
+        local ok, nm = pcall(function() return old[i]:GetAttrs().TOOLS_Name end)
+        if ok and nm and comp:FindTool(nm) then old[i]:Delete() end
+      end
+      out[#out + 1] = "N\t" .. nt:GetAttrs().TOOLS_Name
+    end
   end
 end
 """
 
 
-def path_swap(c, real, drop, types):
-    # drop: key times to delete; types: [(time, ["Linear", ...])] key types to set. See the note above PSWAP_LUA.
+def path_swap(c, real, drop, types, points=()):
+    # drop: key times to delete; types: [(time, ["Linear", ...])] key types to set; points: times of Position keys
+    # whose points leave the path (also in drop). See the note above PSWAP_LUA.
     # Returns the new curve and its name (the panel follows the rename: commit answers "renamed").
     lit = lambda x: "%.17g" % float(x)
     body = PSWAP_LUA % (json.dumps(real), ", ".join(lit(t) for t in drop),
-                        ", ".join("{%s, {%s}}" % (lit(t), ", ".join(json.dumps(f) for f in fl)) for t, fl in types))
+                        ", ".join("{%s, {%s}}" % (lit(t), ", ".join(json.dumps(f) for f in fl)) for t, fl in types),
+                        ", ".join(lit(t) for t in points))
     lines = lua_wait(c, "pswap", LUA_G + body, timeout=10.0)
     if lines is None:
         raise RuntimeError("Fusion did not answer (changing %s)" % real)
@@ -2121,8 +2221,12 @@ def path_commit(c, real, its):
             gone.append(final[i][0][0])
             final[i] = None
         final = [x for x in final if x is not None]
-    if any(orig[u][1] for u in gone):
-        raise RuntimeError(PATH_POS_DEL if not any(not _still(k) for k, xy in final) else PATH_ONTO_POS)
+    # a deleted Position key takes its point off the path (path_swap). Replacing one with another key is refused.
+    pts = [u for u in gone if orig[u][1]]
+    if pts and any(not _still(k) for k, xy in final):
+        raise RuntimeError(PATH_ONTO_POS)
+    if pts and len(pts) >= len([k for k in cur if k["xy"]]):
+        raise RuntimeError(PATH_POS_LAST)
     # key types of locked keys can't be written to the curve (a Flags write unlocks the key): the swap sets them
     xyt = dict((k[0], sorted(_types(k[7]))) for k, xy in final
                if xy and k[0] in orig and _types(k[7]) != _types(orig[k[0]][0][7]))
@@ -2134,7 +2238,8 @@ def path_commit(c, real, its):
         raise RuntimeError("the control this path drives was not found")
     # 0. deleted keys and key types of locked keys: a changed copy of the curve replaces it (one undo step with the rest)
     if gone or xyt or drop_rest:
-        sp, real = path_swap(c, real, [at[u]["t"] for u in gone] + drop_rest, [(at[u]["t"], fl) for u, fl in xyt.items()])
+        sp, real = path_swap(c, real, [at[u]["t"] for u in gone] + drop_rest, [(at[u]["t"], fl) for u, fl in xyt.items()],
+                             [at[u]["t"] for u in pts])
         cur = path_read(c, real)
         for u in list(at):
             if u in gone:

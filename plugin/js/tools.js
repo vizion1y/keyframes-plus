@@ -133,6 +133,8 @@ async function pasteKeys(atT, target) {
     if (!hit && clip.comp !== M.comp) continue;   // copied in another comp: its curve names mean other tools here
     plan.push({ s, item: it });
   }
+  // a path's Position row takes no pasted keys (each key is a point of the path)
+  for (let i = plan.length - 1; i >= 0; i--) if (isPathXY(plan[i].s)) plan.splice(i, 1);
   if (!plan.length) { flashStatus('Nothing matching to paste onto', 1500); return; }
   const names = [...new Set(plan.map((p) => p.s))];
   edit('Paste keys', () => {

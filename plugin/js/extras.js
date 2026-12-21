@@ -225,9 +225,8 @@ function keySelectedAtPlayhead() {
 }
 async function addKeysAt(t, targets) {
   t = Math.round(t);
-  // a path: keying its position row is what keying the control does in Fusion; a Displacement key on top would clash
-  const xyOf = new Set(targets.filter((r) => isPathXY(r.r.s)).map((r) => r.r.s.slice(0, -3)));
-  const anim = targets.filter((r) => r.r.s && !xyOf.has(r.r.s)), stat = targets.filter((r) => !r.r.s && r.r.kind === 'static');
+  // a path's Position row takes no new keys here (each one is a point of the path: key the control in Fusion)
+  const anim = targets.filter((r) => r.r.s && !isPathXY(r.r.s)), stat = targets.filter((r) => !r.r.s && r.r.kind === 'static');
   if (anim.length) {
     if (!(await waitFlags(anim.map((r) => r.r.s)))) return;
     const res = await ask('values', { t, items: anim.map((r) => ({ own: r.r.own || r.tool.name, oid: r.r.oid })) });

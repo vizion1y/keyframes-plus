@@ -55,7 +55,6 @@ let uidCounter = 0;    // identity of keys within an edit (orig -> final mapping
 // Fusion can't undo deleting their keys, nor making a locked key Linear or Step (the worker refuses those too).
 const isPathXY = (s) => typeof s === 'string' && s.endsWith('#xy');
 // a Path's Displacement curve shows as two rows ("<curve>#xy" Position, "<curve>" Displacement): the other one
-const PATH_POS_DEL = "Position keys can't be deleted: they belong to the path's points";
 const pathTwin = (s) => isPathXY(s) ? s.slice(0, -3) : (M.tools.some((t) => (t.rows || []).some((r) => r.s === s && r.path)) ? s + '#xy' : null);
 let playing = false, fps = 24, tRecv = 0, playDir = 1;
 // while playing, glide between the frames Fusion reports (corrected by every real frame)

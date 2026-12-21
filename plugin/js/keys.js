@@ -78,11 +78,6 @@ function cycleHold() {
 function deleteSelected() {
   const bys = selectedBySpline();
   if (!bys.size) return;
-  if ([...bys.keys()].some(isPathXY)) {
-    showWarn(PATH_POS_DEL);
-    for (const s of [...bys.keys()]) if (isPathXY(s)) bys.delete(s);
-    if (!bys.size) return;
-  }
   edit('Delete keys', () => {
     const touched = [];
     for (const [s, ts] of bys) { M.keys[s] = (M.keys[s] || []).filter((k) => !ts.has(k.t)); touched.push(s); }
