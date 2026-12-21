@@ -101,12 +101,29 @@ function nodeColOf(tool) {
   return NODE_COLORS[((e && e.cat) || tool.cat || '').split('\\')[0]] || null;
 }
 
-// a key locked to a path point (it holds the point's position; its value comes from the path): the key's own shape
-// inside a thin ring
+// a key locked to a path point (it holds the point's position; its value comes from the path): a small solid lock
+// on the key's top right, half over it, in the key's colour with a dark edge. Drawn on whole device pixels from a
+// pixel map (an odd width keeps it symmetric), a bigger map from key size L up.
+const LOCK_PX = {
+  s: ['..XXX..', '.X...X.', '.X...X.', 'XXXXXXX', 'XXXXXXX', 'XXXXXXX', 'XXXXXXX'],
+  l: ['..XXXXX..', '.X.....X.', '.X.....X.', '.X.....X.', 'XXXXXXXXX', 'XXXXXXXXX', 'XXXX.XXXX', 'XXXX.XXXX', 'XXXXXXXXX'],
+};
 function pointMark(x, cy, R, fill) {
-  const a = ctx.globalAlpha;
-  ctx.beginPath(); ctx.arc(x, cy, Math.min(R + 2, V.ROW / 2 - 1.5), 0, Math.PI * 2);
-  ctx.lineWidth = 1; ctx.strokeStyle = fill; ctx.globalAlpha = a * 0.8; ctx.stroke(); ctx.globalAlpha = a;
+  const map = R >= 8 ? LOCK_PX.l : LOCK_PX.s, w = map[0].length, h = map.length;
+  const u = Math.max(1, Math.round(dpr)) / dpr;   // one lock pixel = whole device pixels
+  const snap = (v) => Math.round(v * dpr) / dpr;
+  const x0 = snap(x + R * 0.8) - Math.floor(w / 2) * u, y0 = snap(cy - R * 0.75) - Math.floor(h / 2) * u;
+  const on = (i, j) => j >= 0 && j < h && i >= 0 && i < w && map[j][i] === 'X';
+  // dark edge: every pixel touching the lock, so the shackle's inside and the keyhole read dark over the key too
+  ctx.fillStyle = C.keyStroke || '#111';
+  for (let j = -1; j <= h; j++) for (let i = -1; i <= w; i++) {
+    if (on(i, j)) continue;
+    let n = false;
+    for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) if (on(i + di, j + dj)) n = true;
+    if (n) ctx.fillRect(x0 + i * u, y0 + j * u, u, u);
+  }
+  ctx.fillStyle = fill;
+  for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) if (map[j][i] === 'X') ctx.fillRect(x0 + i * u, y0 + j * u, u, u);
 }
 // a path point key without handles (a path's only point; Fusion adds no Linear flag to the first point) is drawn
 // as Linear: it gets a handle on the straight line to the next point once there is one
