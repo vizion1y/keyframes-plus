@@ -2265,6 +2265,7 @@ def path_commit(c, real, its):
     now_ = path_read(c, real)
     def hdiff(a, b):
         return any((x is None) != (y is None) or (x is not None and abs(float(x) - float(y)) > 1e-7) for x, y in zip(a[3:7], b[3:7]))
+    hw = []   # handle writes: (frame, key)
     for k, xy in final:
         if k[0] not in orig:
             continue
@@ -2281,10 +2282,25 @@ def path_commit(c, real, its):
             e = key_entry(k)
             e[1] = v
             sp.SetKeyFrames({h["t"]: e}, False)
+            hw.append((h["t"], k))
         elif not xy and abs(float(o[2]) - float(k[2])) > 1e-12:
             sp.SetKeyFrames({h["t"]: {1: v}}, False)
         if not xy and (added or (lost and _types(k[7]))):
             sp.SetKeyFrames({h["t"]: {1: v, "Flags": dict((f, True) for f in k[7] if not str(f).startswith("__"))}}, False)
+    # after a swap Fusion drops the first handle write on the pasted curve (measured, Resolve 21.1.1: flattening two
+    # path keys left the first one unchanged). Read the handles back and write the ones that did not take again.
+    if hw and (gone or xyt or drop_rest):
+        back = path_read(c, real)
+        for t, k in hw:
+            h = _near(back, t)
+            if h is None:
+                continue
+            want = [k[3], k[4], k[5], k[6]]
+            got = [h["lt"], h["lv"], h["rt"], h["rv"]]
+            if any((x is None) != (y is None) or (x is not None and abs(float(x) - float(y)) > 1e-6) for x, y in zip(want, got)):
+                e = key_entry(k)
+                e[1] = h["v"]
+                sp.SetKeyFrames({h["t"]: e}, False)
     # 3. new keys: free ones written, locked ones by keying the driven control where it is at that frame
     for k, xy in final:
         if k[0] in orig:
