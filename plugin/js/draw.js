@@ -115,6 +115,9 @@ function kindOf(k, ks) {
   if (f.includes('Linear') && (!ks || onLine(k, ks))) return 'linear';
   const flatL = k.lt == null || Math.abs(k.lv || 0) < 1e-9, flatR = k.rt == null || Math.abs(k.rv || 0) < 1e-9;
   if ((k.lt != null || k.rt != null) && flatL && flatR) return 'ease';
+  // no Linear flag, but every handle lies on the straight line to its neighbour: Fusion draws it straight
+  // (the first point of a Path gets no Linear flag, only a handle a third of the way to the next point)
+  if (ks && (k.lt != null || k.rt != null) && ks.includes(k) && onLine(k, ks)) return 'linear';
   return 'smooth';
 }
 
