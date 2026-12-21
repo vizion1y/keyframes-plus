@@ -91,6 +91,11 @@ cv.addEventListener('mousedown', (e) => {
     setTimeout(() => openKeyEdit(cx, cy), 0);
     return;
   }
+  // double-click on a control's track where there is no key: a key on that frame, for that control only
+  if (!hit && e.detail === 2 && y >= V.RH) {
+    const ri = rowAtY(y), row = ri >= 0 ? rows[ri] : null;
+    if (row && row.type === 'ctrl' && (row.r.s || row.r.kind === 'static')) { act = null; addKeysAt(Math.round(tOf(x)), [row]); return; }
+  }
   if (!hit && y >= V.RH && Math.abs(x - xOf(M.time)) <= 4) { act = { type: 'scrub' }; return; }
   if (isTL() && !hit) {
     const ri = rowAtY(y), row = ri >= 0 ? rows[ri] : null, part = barHit(row, x);
@@ -189,6 +194,7 @@ window.addEventListener('mousemove', (e) => {
 function cancelAct() {
   const a = act; act = null;
   if (!a) return;
+  if (a.type === 'num') { numCancel(a); return; }   // a dragged number box
   if ((a.type === 'drag' || a.type === 'stretch') && a.moved) {
     for (const s2 of a.splines) { M.keys[s2] = (a.orig[s2] || []).map((k) => Object.assign({}, k, { f: (k.f || []).slice() })); flagsFromKeys(s2); queueWrite(s2); }
     sel = new Set(); for (const [s2, ts] of a.selOrig) for (const t of ts) sel.add(id(s2, t));
@@ -212,6 +218,7 @@ async function finishAct() {
   if (!a) return;
   // row selection stays in the panel: Fusion's selection and Flow view only change via right-click > Select tool in Fusion
   if (a.type === 'rowdrag') { redraw(); return; }
+  if (a.type === 'num') { await numEnd(a); redraw(); return; }   // a dragged number box: one undo step
   // the live preview had no undo entry: now record the net change as one Fusion step
   if (a.type === 'trim' && a.moved && a.d) {
     const trims = a.members.filter((m) => m.cur).map((m) => trimW(m.name, m.cur, m.orig));
@@ -291,6 +298,7 @@ const ACTIONS = {
   rowUpExt: () => moveRowSel(-1, true), rowDownExt: () => moveRowSel(1, true),
   rowTop: () => moveRowSel(-Infinity, false), rowBottom: () => moveRowSel(Infinity, false),
   rowTopExt: () => moveRowSel(-Infinity, true), rowBottomExt: () => moveRowSel(Infinity, true),
+  addKey: () => keySelectedAtPlayhead(),
   zoomSel: () => zoomToSelection(), rename: () => { const r = rows.find((x) => x.type === 'tool' && rowSel.has(rowKey(x))); if (r) startRename(r); },
 };
 // sliders, checkboxes and dropdowns give the keyboard back once used, so shortcuts keep working

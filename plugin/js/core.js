@@ -86,7 +86,7 @@ delete UI.smoothPlay; delete UI.hiSel;   // removed setting: the playhead always
 const DEFAULT_KEYS = {
   smooth: ['Shift+S'], flat: ['Shift+F'], linear: ['Shift+L'], hold: ['Shift+H'],
   del: ['Delete', 'Backspace'], all: ['Ctrl+A'], fit: ['F'], undo: ['Ctrl+Z'], redo: ['Ctrl+Y', 'Ctrl+Shift+Z'], deselect: ['Escape'],
-  copy: ['Ctrl+C'], paste: ['Ctrl+V'], ease: ['Ctrl+T'], reverse: ['V'], stretch: ['T'], mode: ['Shift+T'], snap: ['N'],
+  addKey: ['I'], copy: ['Ctrl+C'], paste: ['Ctrl+V'], ease: ['Ctrl+T'], reverse: ['V'], stretch: ['T'], mode: ['Shift+T'], snap: ['N'],
   play: ['Space'], playRev: [], prevFrame: ['ArrowLeft'], nextFrame: ['ArrowRight'], search: ['Ctrl+F'],
   shuttleRev: ['J'], stop: ['K'], shuttleFwd: ['L'], goStart: ['Home'], goEnd: ['End'],   // Resolve's transport keys
   prevKey: ['['], nextKey: [']'], nudgeL: ['Alt+ArrowLeft'], nudgeR: ['Alt+ArrowRight'], nudgeL10: ['Alt+Shift+ArrowLeft'], nudgeR10: ['Alt+Shift+ArrowRight'],
@@ -97,7 +97,7 @@ const DEFAULT_KEYS = {
 const ACTION_NAMES = {
   smooth: 'Smooth keys', flat: 'Flatten keys', linear: 'Linear keys', hold: 'Step in / out (cycle)',
   del: 'Delete keys', all: 'Select all keys', fit: 'Fit comp range', undo: 'Undo', redo: 'Redo', deselect: 'Deselect',
-  copy: 'Copy keys', paste: 'Paste keys at playhead', ease: 'Ease sliders', reverse: 'Reverse selected keys', stretch: 'Time stretch', mode: 'Toggle Timeline Mode', snap: 'Snapping',
+  addKey: 'Add key at playhead', copy: 'Copy keys', paste: 'Paste keys at playhead', ease: 'Ease sliders', reverse: 'Reverse selected keys', stretch: 'Time stretch', mode: 'Toggle Timeline Mode', snap: 'Snapping',
   play: 'Play / stop', playRev: 'Play backwards / stop', prevFrame: 'Previous frame', nextFrame: 'Next frame', search: 'Search controls',
   shuttleRev: 'Play reverse', stop: 'Stop', shuttleFwd: 'Play forward', goStart: 'Go to start', goEnd: 'Go to end',
   prevKey: 'Jump to previous key', nextKey: 'Jump to next key', nudgeL: 'Nudge keys -1 frame', nudgeR: 'Nudge keys +1 frame',

@@ -45,6 +45,10 @@ select, input[type=text] { background: #222222; color: #d0d0d0; border: 1px soli
 select { padding: 0 4px; width: 80px; }
 input[type=text] { width: 64px; padding: 0 6px; }
 input[type=text]:focus, select:focus { border-color: #5a5a5a; }
+/* number boxes: drag left / right to change the value; typed into, they are plain text fields */
+input.num:not(:disabled):not(.typing) { cursor: ew-resize; }
+body.numdrag, body.numdrag * { cursor: ew-resize !important; }
+body.numdrag input.num { user-select: none; }
 .bbtn { width: 26px; height: 22px; display: flex; align-items: center; justify-content: center; color: #9a9a9a; }
 .bbtn:hover { color: #e0e0e0; background: #303030; }
 .bbtn.on { color: #e6e6e6; background: #3a3a3a; }

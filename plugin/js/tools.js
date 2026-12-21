@@ -162,6 +162,7 @@ function updateEase() {
   for (const [s, t] of list) { const e = easeOf(s, t); if (!e) continue; if (ei == null && e.i != null) ei = e.i; if (eo == null && e.o != null) eo = e.o; }
   for (const [sl, fd, v] of [[$('easeIn'), $('easeInF'), ei], [$('easeOut'), $('easeOutF'), eo]]) {
     sl.disabled = fd.disabled = v == null;
+    if (draggingIn(fd)) continue;   // the box being dragged shows its own value
     if (document.activeElement !== fd && !(easeAct)) { fd.value = v == null ? '' : (+v.toFixed(1)) + ''; }
     if (!easeAct && v != null) sl.value = Math.min(100, Math.max(0, v));
   }
@@ -226,6 +227,29 @@ for (const [w, sl, fd] of [['i', 'easeIn', 'easeInF'], ['o', 'easeOut', 'easeOut
     const v = parseFloat(field2.value); field2.blur();
     const bys = selectedBySpline(); if (!isFinite(v) || !bys.size) { updateEase(); return; }
     edit('Ease', () => applyEase(snapshot([...bys.keys()]), bys, w, Math.max(0, Math.min(100, v))), [...bys.keys()]);
+  });
+  // drag the box: 0.5 % per pixel, live like the slider, one undo step on release
+  numDrag(field2, {
+    rate: (e) => 0.5 * numMul(e),
+    begin: () => {
+      const st = keyDragStart(); if (!st) return null;
+      const p0 = parseFloat(field2.value);
+      st.p0 = isFinite(p0) ? p0 : Number(slider.value); st.pct = null; st.touched = new Set();
+      return st;
+    },
+    apply: (st, total) => {
+      const pct = Math.round(Math.max(0, Math.min(100, st.p0 + total)) * 10) / 10;
+      if (pct === st.pct) return;
+      st.pct = pct;
+      for (const s of applyEase(st.orig, st.bys, w, pct)) { st.touched.add(s); queueWrite(s); }
+      field2.value = pct + ''; slider.value = pct;
+      redraw();
+    },
+    end: async (st) => {
+      if (st.touched.size) { for (const s of st.touched) flagsFromKeys(s); await commit('Ease', st.orig, [...st.touched], null, true); }
+      updateEase();
+    },
+    cancel: (st) => { st.names = [...st.touched]; keyDragRestore(st); updateEase(); },   // only the curves it changed
   });
 }
 

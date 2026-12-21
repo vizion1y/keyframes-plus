@@ -41,7 +41,7 @@ cv.addEventListener('contextmenu', (e) => {
       items.push({ label: 'Paste at playhead into selected rows', key: keyLabel('paste'), fn: () => pasteKeys(), dis: !clip });
       items.push({ label: 'Select tool in Fusion', fn: () => syncFusionSelection() });
       if (row.type === 'ctrl' && !row.r.s && row.r.kind !== 'mod') items.push({ label: row.r.kind === 'expr' ? 'Edit expression…' : 'Add expression…', fn: () => setTimeout(() => editExpr(row), 0) });
-      if (row.type === 'ctrl' && row.r.kind === 'static') items.push({ label: 'Animate (key at playhead)', fn: () => animateRow(row) });
+      { const kt = keyTargets(row); items.push({ label: 'Add key at playhead', key: keyLabel('addKey'), fn: () => addKeysAt(M.time, kt), dis: !kt.length }); }
       if (row.type === 'tool') items.push({ label: 'Rename', key: keyLabel('rename'), fn: () => setTimeout(() => startRename(row), 0) });
       if (row.type === 'ctrl') {
         const ctls = rows.filter((r2) => r2.type === 'ctrl' && rowSel.has(rowKey(r2)));
@@ -117,7 +117,7 @@ cv.addEventListener('contextmenu', (e) => {
 let recording = null;
 const setp = $('settings');
 const KEY_GROUPS = [
-  ['Keys', ['smooth', 'flat', 'linear', 'hold', 'ease', 'reverse', 'stretch', 'del', 'copy', 'paste']],
+  ['Keys', ['addKey', 'smooth', 'flat', 'linear', 'hold', 'ease', 'reverse', 'stretch', 'del', 'copy', 'paste']],
   ['Edit', ['undo', 'redo', 'all', 'deselect', 'rename']],
   ['Playback & navigation', ['play', 'playRev', 'shuttleRev', 'stop', 'shuttleFwd', 'prevFrame', 'nextFrame', 'goStart', 'goEnd', 'prevKey', 'nextKey', 'nudgeL', 'nudgeR', 'nudgeL10', 'nudgeR10']],
   ['View', ['fit', 'zoomSel', 'mode', 'snap', 'search', 'reveal', 'expand']],

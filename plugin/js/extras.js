@@ -68,6 +68,8 @@ function askNumber(label, def, x, y) {
     promptEl.innerHTML = `<span>${label}</span><input type="text" value="${def}">`;
     promptEl.style.left = (x - OX) + 'px'; promptEl.style.top = (y - OY) + 'px'; promptEl.hidden = false;
     const inp = promptEl.querySelector('input'); inp.focus(); inp.select();
+    numDrag(inp, { rate: (e) => 0.25 * numMul(e), begin: () => ({ v0: parseFloat(inp.value) || 0 }),
+      apply: (st, total) => { inp.value = String(Math.round(st.v0 + total)); }, end: () => inp.select(), cancel: (st) => { inp.value = String(st.v0); } });
     const done = (v) => { promptEl.hidden = true; resolve(v); };
     inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') done(parseFloat(inp.value)); if (e.key === 'Escape') done(null); });
     inp.addEventListener('blur', () => done(null));
@@ -214,6 +216,12 @@ function keyTargets(row) {
     for (const c2 of list) { const k = rowKey(c2); if (!seen.has(k) && c2.r.kind !== 'expr' && c2.r.kind !== 'mod') { seen.add(k); out.push(c2); } }
   }
   return out;
+}
+// shortcut: a key at the playhead on the selected control rows (a selected tool: its animated controls)
+function keySelectedAtPlayhead() {
+  const first = rows.find((r) => rowSel.has(rowKey(r)));
+  if (!first) { flashStatus('Select a control first', 1400); return; }
+  addKeysAt(M.time, keyTargets(first));
 }
 async function addKeysAt(t, targets) {
   t = Math.round(t);

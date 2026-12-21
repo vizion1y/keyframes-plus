@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Number boxes (Time / Value, T and V Offset, Ease In / Out, the key box and the stagger box) can be dragged left / right to change the value live, one undo step per drag; Shift drags faster, Ctrl finer, Escape puts it back
+- Add key at playhead (I): keys the selected controls, or the animated controls of a selected tool, at the playhead; also in the name column's right-click menu
+- Double-click a control's track where there is no key to add a key on that frame for that control only
+
 ## 1.0.1 (2026-12-20)
 
 - Settings shows the version and can check for updates; a daily check puts a small red dot on the gear when a newer version is out

@@ -2,6 +2,136 @@
 // loaded in order by index.html; all files share one scope
 'use strict';
 
+// ---------------- number boxes: drag left / right to change the value ----------------
+// Like Resolve's own number fields: press and drag sideways to change the value live (one undo step on release),
+// Escape while dragging puts it back. A click without a drag types into the box as before; once something is
+// typed the box is a plain text field (text cursor, mouse selects text) until it is left.
+// Speed: Shift = 10x faster, Ctrl = 10x finer. Distances are screen pixels, so the feel is the same at any scaling.
+const numMul = (e) => (e.shiftKey ? 10 : e.ctrlKey ? 0.1 : 1);
+const numMeasure = document.createElement('canvas').getContext('2d');
+// caret position under the mouse, for a click into a box that already has the focus
+function caretAt(inp, clientX) {
+  const cs = getComputedStyle(inp), r = inp.getBoundingClientRect(), v = inp.value;
+  numMeasure.font = cs.font;
+  const w = (n) => numMeasure.measureText(v.slice(0, n)).width;
+  const padL = parseFloat(cs.paddingLeft) + parseFloat(cs.borderLeftWidth), padR = parseFloat(cs.paddingRight) + parseFloat(cs.borderRightWidth);
+  const x0 = /right|end/.test(cs.textAlign) ? r.left + padL + Math.max(0, r.width - padL - padR - w(v.length)) : r.left + padL - inp.scrollLeft;
+  let best = 0, bd = Infinity;
+  for (let i = 0; i <= v.length; i++) { const d = Math.abs(x0 + w(i) - clientX); if (d < bd) { bd = d; best = i; } }
+  return best;
+}
+// a "nice" step (1, 2 or 5 times a power of ten) near x
+function numNice(x) {
+  if (!(x > 0) || !isFinite(x)) return 1;
+  const p = Math.pow(10, Math.floor(Math.log10(x))), m = x / p;
+  return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * p;
+}
+// spec: begin() -> state or null, rate(e, st) -> units per pixel, apply(st, total), end(st) (async), cancel(st)
+let numPend = null;
+function numDrag(inp, spec) {
+  inp.classList.add('num');
+  inp.addEventListener('input', () => inp.classList.add('typing'));
+  inp.addEventListener('blur', () => inp.classList.remove('typing'));
+  inp.addEventListener('mousedown', (e) => {
+    if (e.button !== 0 || inp.disabled || inp.classList.contains('typing') || act || easeAct) return;
+    e.preventDefault();   // no focus and no text selection yet: a drag or a click decides
+    numPend = { inp, spec, x0: e.clientX, last: e.clientX, focused: document.activeElement === inp, drag: false };
+  });
+}
+window.addEventListener('mousemove', (e) => {
+  const p = numPend; if (!p) return;
+  if (!e.buttons) { numPend = null; return; }
+  if (!p.drag) {
+    if (Math.abs(e.clientX - p.x0) < 3) return;
+    const st = p.spec.begin(); if (!st) { numPend = null; return; }
+    p.drag = true;
+    act = { type: 'num', inp: p.inp, spec: p.spec, st, acc: 0, moved: false };
+    document.body.classList.add('numdrag');
+  }
+  if (!act || act.type !== 'num') { numPend = null; return; }   // cancelled meanwhile (Escape, focus lost)
+  act.acc += (e.clientX - p.last) * act.spec.rate(e, act.st); p.last = e.clientX;
+  act.moved = true;
+  act.spec.apply(act.st, act.acc);
+});
+window.addEventListener('mouseup', (e) => {
+  const p = numPend; numPend = null;
+  if (!p || p.drag || e.button !== 0) return;
+  // a click: into the box to type (all selected), or, if it is already being edited, place the caret
+  if (!p.focused) { p.inp.focus(); p.inp.select(); } else { const c = caretAt(p.inp, e.clientX); p.inp.setSelectionRange(c, c); }
+});
+// while dragging, keys don't reach the box or the shortcuts; Escape puts the value back
+window.addEventListener('keydown', (e) => {
+  if (!act || act.type !== 'num') return;
+  e.preventDefault(); e.stopPropagation();
+  if (e.key === 'Escape') cancelAct();
+}, true);
+function numEnd(a) { document.body.classList.remove('numdrag'); numPend = null; return a.moved ? a.spec.end(a.st) : null; }
+function numCancel(a) { document.body.classList.remove('numdrag'); numPend = null; if (a.moved) a.spec.cancel(a.st); }
+// the selected keys as they were when a drag began, and how to put them back
+function keyDragStart() {
+  const f = firstSelected(), bys = selectedBySpline(); if (!f || !bys.size) return null;
+  const names = [...bys.keys()];
+  if (!flagsReady(names)) { flashStatus('Reading key types…', 1500); return null; }
+  return { f, bys, names, orig: snapshot(names) };
+}
+function keyDragRestore(st) {
+  for (const s2 of st.names) { M.keys[s2] = st.orig[s2].map((k) => Object.assign({}, k, { f: (k.f || []).slice() })); flagsFromKeys(s2); queueWrite(s2); }
+  sel = new Set(); for (const [s2, ts] of st.bys) for (const t of ts) sel.add(id(s2, t));
+  redraw();
+}
+// frame: 4 px per frame; show(st) puts the new frame / offset into the box, done() refreshes it afterwards
+function frameDragSpec(show, done) {
+  return {
+    rate: (e) => 0.25 * numMul(e),
+    begin: () => { const st = keyDragStart(); if (st) { st.t0 = st.f.k.t; st.dt = 0; } return st; },
+    apply: (st, total) => {
+      const dt = Math.round(total); if (dt === st.dt) return;
+      st.dt = dt;
+      for (const s2 of moveFrom(st.orig, st.bys, dt)) queueWrite(s2);
+      show(st); redraw();
+    },
+    end: async (st) => { for (const s2 of st.names) flagsFromKeys(s2); await commit('Move keyframes', st.orig, st.names, null, true); if (done) done(); },
+    cancel: (st) => { st.dt = 0; keyDragRestore(st); show(st); if (done) done(); },
+  };
+}
+// value: one step per pixel, the step sized to the curve being changed (about 200 px for its whole value
+// range; a flat curve uses its value, 0 uses 1), rounded to 1, 2 or 5 so the numbers stay tidy
+function valueDragSpec(show, done) {
+  return {
+    rate: (e, st) => st.step * numMul(e),
+    begin: () => {
+      const st = keyDragStart(); if (!st) return null;
+      // keys of several curves move by the same amount: the finest curve sets the step (Size next to Angle)
+      let span = Infinity;
+      for (const s2 of st.names) {
+        const vs = st.orig[s2].map((k) => k.v), sp = Math.max(...vs) - Math.min(...vs);
+        const mag = Math.max(...[...st.bys.get(s2)].map((t) => Math.abs((st.orig[s2].find((k) => k.t === t) || { v: 0 }).v)));
+        span = Math.min(span, sp > 1e-9 ? sp : mag > 1e-9 ? mag : 1);
+      }
+      const v0 = st.f.k.v;
+      st.step = numNice(span / 200);
+      st.v0 = v0; st.same = sameValue(); st.dv = 0;
+      return st;
+    },
+    apply: (st, total) => {
+      const q = st.step / 10, dv = +(Math.round(total / q) * q).toPrecision(12);
+      if (dv === st.dv) return;
+      st.dv = dv;
+      for (const s2 of st.names) {
+        const ts = st.bys.get(s2);
+        M.keys[s2] = st.orig[s2].map((k) => Object.assign({}, k, { f: (k.f || []).slice(), v: ts.has(k.t) ? +(k.v + dv).toPrecision(12) : k.v }));
+        queueWrite(s2);
+      }
+      show(st); redraw();
+    },
+    end: async (st) => { await commit('Set key value', st.orig, st.names, null, true); if (done) done(); },
+    cancel: (st) => { st.dv = 0; keyDragRestore(st); show(st); if (done) done(); },
+  };
+}
+// the value box text during a drag: the new value, or the change (+0.25) when the keys had different values
+const valueText = (st, abs) => (abs && st.same ? fmt(st.v0 + st.dv) : abs ? (st.dv > 0 ? '+' : '') + fmt(st.dv) : fmt(st.dv));
+const draggingIn = (el) => !!(act && act.type === 'num' && act.inp === el);
+
 // ---------------- bottom bar: Time and Value fields (like the Spline view) ----------------
 const fT = $('fieldT'), fV = $('fieldV'), mT = $('modeT'), mV = $('modeV');
 mT.value = UI.modeT || 'time'; mV.value = UI.modeV || 'value';
@@ -25,11 +155,11 @@ function updateBottom(force) {
   if (typeof syncBottomIcons === 'function') syncBottomIcons();
   const f = firstSelected();
   fT.disabled = fV.disabled = !f;
-  if (document.activeElement !== fT || force) {
+  if ((document.activeElement !== fT || force) && !draggingIn(fT)) {
     const v = !f ? '' : (mT.value === 'time' ? fmt(f.k.t) : '0');
     if (v !== shownT || force) { fT.value = v; shownT = v; }
   }
-  if (document.activeElement !== fV || force) {
+  if ((document.activeElement !== fV || force) && !draggingIn(fV)) {
     const v = !f ? '' : (mV.value === 'value' ? (sameValue() ? fmt(f.k.v) : '') : '0');
     if (v !== shownV || force) { fV.value = v; shownV = v; }
   }
@@ -59,6 +189,8 @@ for (const [fld, which] of [[fT, 't'], [fV, 'v']]) {
     setTimeout(() => updateBottom(true), 50);
   });
 }
+numDrag(fT, frameDragSpec((st) => { fT.value = shownT = mT.value === 'time' ? fmt(st.t0 + st.dt) : String(st.dt); }, () => updateBottom(true)));
+numDrag(fV, valueDragSpec((st) => { fV.value = shownV = valueText(st, mV.value === 'value'); }, () => updateBottom(true)));
 
 // ---------------- double-click a key: frame and value box ----------------
 const kedit = $('kedit');
@@ -73,12 +205,17 @@ function openKeyEdit(cx, cy) {
   kedit.style.left = Math.max(2, Math.min(cx - OX + 8, SW() - r.width - 4)) + 'px';
   kedit.style.top = Math.max(2, Math.min(cy - OY + 8, SH() - r.height - 4)) + 'px';
   const keF = $('keF'), keV = $('keV');
+  // after a drag the boxes show the keys as they are now (Value blank again when the keys differ)
+  const refresh = () => { const c = firstSelected(); if (!c) return; keF.value = fmt(c.k.t); keV.value = sameValue() ? fmt(c.k.v) : ''; };
+  numDrag(keF, frameDragSpec((st) => { keF.value = fmt(st.t0 + st.dt); }, refresh));
+  numDrag(keV, valueDragSpec((st) => { keV.value = valueText(st, true); }, refresh));
   keF.focus(); keF.select();
   const close = () => { kedit.hidden = true; };
   const apply = () => {
     const fr = parseFloat(keF.value), va = parseFloat(keV.value);
     close();
-    const frChanged = isFinite(fr) && Math.abs(fr - f.k.t) > 1e-9, vaChanged = isFinite(va) && Math.abs(va - f.k.v) > 1e-12;
+    const c = firstSelected(); if (!c) return;   // the keys as they are now (a drag in the box may have changed them)
+    const frChanged = isFinite(fr) && Math.abs(fr - c.k.t) > 1e-9, vaChanged = isFinite(va) && Math.abs(va - c.k.v) > 1e-12;
     if (frChanged || vaChanged) applyFrameValue(frChanged ? fr : null, 'time', vaChanged ? va : null, 'value');
   };
   for (const el of [keF, keV]) el.addEventListener('keydown', (e) => {
