@@ -9,6 +9,7 @@
 - A key without the Linear flag whose handles lie on the straight line to its neighbours now shows as Linear, as Fusion draws it (the first point of a Path is such a key)
 - Moving a key keeps its neighbours' handles where Fusion keeps them (each handle keeps its share of the gap); a path's first handle no longer stays behind. Flattening or smoothing several path keys at once, one of them Linear, no longer leaves one key unchanged
 - Deleting a path point works when its Displacement curve also drives another control: that control follows the new curve
+- Undo / redo of a path point delete can leave unused copies of the path's Displacement curve in the comp. The panel removes them once per comp when it opens (curves named like a path's Displacement curve that drive nothing), without an undo entry; undo and redo keep working
 - Fixed: dragging a key on a path broke the path (its points collapsed) in a way Ctrl+Z could not undo. Path keys now move, ease, change value, get deleted, replace a Displacement key they land on and take any key type (Linear and Step on Position keys too), each in one clean undo step. Deleting a Position key also removes its point from the path. Position keys can't take a value or a pasted key, and no key can replace one
 
 ## 1.0.1 (2026-12-20)

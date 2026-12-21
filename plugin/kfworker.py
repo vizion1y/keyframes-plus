@@ -167,6 +167,8 @@ class S:
     conn = {}             # tool name -> (checked at, required image input connected, source tool names)
     warm = None           # Keyframes-mode prewarm of the timeline caches: None = not looked yet, {RegID: tool} = to read, True = done
     warm_wait = None      # pending prewarm pass: (token, asked at)
+    spare_wait = None     # pending clean-up of left-over path curves: (token, asked at)
+    spare_done = set()    # comps cleaned up this session (kept across comp switches)
     warm_from = 1         # prewarm listing: index in the tool list to go on from (None = listing done)
     warm_part = {}        # RegID -> (next input index, required image ids so far) of a list read only in part
     t_warm = 0.0
@@ -200,6 +202,7 @@ def reset():
     S.flags_pending = set(); S.flags_wait = None; S.count_sig = None; S.force = True; S.sel = []; S.tl_wait = None; S.gen = {}
     S.warm = None; S.warm_wait = None; S.scan_wait = None; S.sel_wait = None; S.warm_from = 1; S.warm_part = {}
     S.keys_want = {}; S.keys_force = set(); S.keys_wait = None; S.meta_wait = None; S.meta_send = True; S.count_adopt = False
+    S.spare_wait = None
 
 
 def attr(o, k):
@@ -481,6 +484,52 @@ def warm_script():
     frm = "nil" if S.warm_from is None else str(int(S.warm_from))
     return ("local todo = {%s}\nlocal req = {%s}\nlocal gens = {%s}\nlocal part = {%s}\nlocal from = %s\n"
             % (todo, req, gens, part, frm)) + WARM_LUA
+
+
+# Undo / redo of a path point delete leave copies of the path's Displacement curve behind, connected to nothing
+# (see PSWAP_LUA). Once per comp and session, while idle, delete every BezierSpline that drives nothing and is named
+# like a path's Displacement curve ("...Displacement", "...Displacement1", "..._1"): a path's curve that drives
+# nothing does nothing. A mark (SetData) can't tell them apart: Fusion's undo brings a curve back without data set in
+# that step (measured). No undo entry. Measured: deleting them, even with undo history there, leaves undo / redo
+# intact (an undo past a point delete brings its copy back).
+SPARE_LUA = r"""
+local dead = {}
+for _, s in pairs(comp:GetToolList(false, "BezierSpline") or {}) do
+  local used = false
+  for _, o in pairs(s:GetOutputList() or {}) do
+    for _ in pairs(o:GetConnectedInputs() or {}) do used = true end
+  end
+  if not used then
+    if string.find(s:GetAttrs().TOOLS_Name or "", "Displacement[%d_]*$") then dead[#dead + 1] = s end
+  end
+end
+if #dead > 0 then
+  comp:StartUndo("Keyframes panel clean-up")
+  for _, s in ipairs(dead) do s:Delete() end
+  comp:EndUndo(false)
+end
+out[#out + 1] = "D\t" .. #dead
+"""
+
+
+def spare_tick(c, m, t):
+    if S.spare_wait is not None:
+        lines = lua_collect("spare", S.spare_wait[0])
+        if lines is None and t - S.spare_wait[1] < 5.0:
+            return
+        S.spare_wait = None
+        n = sum(int(ln.split("\t")[1]) for ln in (lines or []) if ln.startswith("D\t"))
+        if n:
+            log.info("removed %d left-over path curve(s) from %s", n, S.comp_name)
+            S.count_sig = None
+        return
+    if S.comp_name in S.spare_done or m.get("busy") or S.playing:
+        return
+    S.spare_done.add(S.comp_name)
+    try:
+        S.spare_wait = (lua_request(c, "spare", SPARE_LUA), t)
+    except Exception:
+        pass
 
 
 def warm_tick(c, m, t, res):
@@ -1579,6 +1628,7 @@ def tick(m, res):
     if (m.get("timeline") or m.get("search")) and S.tl_wait is None and (S.force or t - S.t_tl > (1.0 if m.get("timeline") else 2.0) or m.get("tlNow")):
         S.t_tl = t
         S.tl_wait = (lua_request(c, "tl", tl_script()), t, bool(m.get("tlNow") or S.force))
+    spare_tick(c, m, t)
     warm_tick(c, m, t, res)
     collect_flags(res)
     request_flags(c)
