@@ -3,14 +3,32 @@
 'use strict';
 
 // ---------------- mouse ----------------
-// a key is hit only on its drawn icon (plus 1 px), not anywhere in its row, so a box select can start right next to keys
+// a key is hit only on its drawn icon (its own shape plus 1 px), not anywhere in its row, so a box select can
+// start right next to keys. The hourglass counts as its full width top to bottom, so its thin waist is easy to hit.
+function inKeyShape(kind, dx, dy, r) {
+  const e = 1; dx = Math.abs(dx); dy = Math.abs(dy);
+  if (kind === 'smooth') return Math.hypot(dx, dy) <= r * 0.78 + e;
+  if (kind === 'ease') return dx <= r * 0.8 + e && dy <= r + e;
+  if (kind === 'stepIn' || kind === 'stepOut') return dx <= r * 0.75 + e && dy <= r * 0.75 + e;
+  if (kind === 'mixed') r *= 0.8;
+  return dx + dy <= r + e * 1.5;   // diamond (linear, mixed)
+}
 function hitKey(x, y) {
   const i = rowAtY(y); if (i < 0 || x < TX()) return null;
   const row = rows[i];
-  const cy = yOfRow(i) + V.ROW / 2 - (row.type === 'tool' && row.tl && C.barStyle === 'slim' ? 3 : 0);   // as drawn
-  if (Math.abs(y - cy) > KEY_R() + 1) return null;
-  let best = null, bd = KEY_R() + 1;
-  for (const t of keyTimesOfRow(row)) { const d = Math.abs(xOf(t) - x); if (d < bd) { bd = d; best = t; } }
+  const summary = row.type !== 'ctrl', onBar = summary && !!row.tl && C.barStyle !== 'slim';
+  const cy = yOfRow(i) + V.ROW / 2 - (summary && row.tl && C.barStyle === 'slim' ? 3 : 0);   // as drawn
+  const r = KEY_R() * (onBar ? 0.85 : 1), dy = y - cy;
+  if (Math.abs(dy) > r + 1) return null;
+  const ss = summary ? splinesOfRow(row) : [row.r.s];
+  let best = null, bd = Infinity;
+  for (const t of keyTimesOfRow(row)) {
+    const dx = xOf(t) - x; if (Math.abs(dx) > r + 1 || Math.abs(dx) >= bd) continue;
+    const kinds = new Set();
+    for (const s2 of ss) { const ks = M.keys[s2] || [], k = ks.find((kk) => Math.abs(kk.t - t) < 1e-6); if (k) kinds.add(kindOf(k, ks)); }
+    if (!inKeyShape(kinds.size === 1 ? [...kinds][0] : 'mixed', dx, dy, r)) continue;
+    bd = Math.abs(dx); best = t;
+  }
   return best == null ? null : { row, t: best, ids: idsAt(row, best) };
 }
 
