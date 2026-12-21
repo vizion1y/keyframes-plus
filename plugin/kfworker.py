@@ -1897,7 +1897,7 @@ else
     end
   end
   tl.KeyFrames = kf
-  local targets, old = {}, {d}
+  local targets, old, others = {}, {d}, {}
   local function inputs_of(tool, list)
     for _, o in pairs(tool:GetOutputList() or {}) do
       for _, inp in pairs(o:GetConnectedInputs() or {}) do list[#list + 1] = {inp:GetTool(), inp:GetAttrs().INPS_ID} end
@@ -1908,7 +1908,16 @@ else
   if #points > 0 then
     -- the path is replaced too, by a copy without those points (its PolyLine can't be written as an input).
     -- Fusion's paste renames the copy's curve after the copy, and the copy's Displacement follows it.
-    local p = #targets == 1 and targets[1][1]
+    -- the path is the one PolyPath the curve drives; other inputs the curve drives (a shared curve) follow the copy
+    local p = nil
+    for _, x in ipairs(targets) do
+      if x[1]:GetAttrs().TOOLS_RegID == "PolyPath" then
+        if p then p = false end
+        if p == nil then p = x[1] end
+      else
+        others[#others + 1] = x
+      end
+    end
     local pa = p and p:GetAttrs()
     local pn = pa and pa.TOOLS_Name
     local ps = p and pa.TOOLS_RegID == "PolyPath" and p:SaveSettings()
@@ -1999,6 +2008,7 @@ else
       out[#out + 1] = "X"
     else
       for _, x in ipairs(targets) do x[1]:ConnectInput(x[2], into) end
+      for _, x in ipairs(others) do x[1]:ConnectInput(x[2], nt) end
       -- what the copy replaced goes in this undo step too (left to Fusion, undo / redo leave unused curves behind)
       for i = #old, 1, -1 do
         local ok, nm = pcall(function() return old[i]:GetAttrs().TOOLS_Name end)

@@ -68,11 +68,12 @@ function shapeOnly(x, y, kind, r, fill) {
 // keys of one curve. Dense baked / tracked curves: a run of 3+ keys closer than 2 px with the same look is one band
 // (it looks the same as the overlapping glyphs, which cost one fill + stroke each), with its first and last key drawn
 function drawKeyRun(s, cy, tx, base, dim) {
-  const ks = M.keys[s] || [], all = curveKeysOf(s), R = KEY_R(), vis = [];
+  const ks = M.keys[s] || [], all = curveKeysOf(s), R = KEY_R(), vis = [], pt = isPathXY(s);
   for (const k of ks) { const x = xOf(k.t); if (x < tx - 8 || x > W + 8) continue; vis.push({ k, x, on: sel.has(id(s, k.t)) }); }
   const one = (v) => {
     if (v.on && dim) ctx.globalAlpha = 1;
-    shape(v.x, cy, kindOf(v.k, all), R, v.on ? C.keySel : base);
+    shape(v.x, cy, pt ? pathKind(v.k, all) : kindOf(v.k, all), R, v.on ? C.keySel : base);
+    if (pt) pointMark(v.x, cy, R, v.on ? C.keySel : base);
     if (v.on && dim) ctx.globalAlpha = C.dimAlpha || 0.45;
   };
   for (let i = 0; i < vis.length;) {
@@ -100,6 +101,19 @@ function nodeColOf(tool) {
   return NODE_COLORS[((e && e.cat) || tool.cat || '').split('\\')[0]] || null;
 }
 
+// a key locked to a path point (it holds the point's position; its value comes from the path): the key's own shape
+// inside a thin ring
+function pointMark(x, cy, R, fill) {
+  const a = ctx.globalAlpha;
+  ctx.beginPath(); ctx.arc(x, cy, Math.min(R + 2, V.ROW / 2 - 1.5), 0, Math.PI * 2);
+  ctx.lineWidth = 1; ctx.strokeStyle = fill; ctx.globalAlpha = a * 0.8; ctx.stroke(); ctx.globalAlpha = a;
+}
+// a path point key without handles (a path's only point; Fusion adds no Linear flag to the first point) is drawn
+// as Linear: it gets a handle on the straight line to the next point once there is one
+function pathKind(k, ks) {
+  const kd = kindOf(k, ks);
+  return kd === 'smooth' && k.lt == null && k.rt == null ? 'linear' : kd;
+}
 // ks: the key's spline (optional). Fusion keeps the Linear flag when you drag a handle in its Spline view,
 // but then draws the curve from the handles: only call it linear while the handles still lie on the straight line.
 function onLine(k, ks) {
@@ -225,7 +239,7 @@ function draw() {
         ctx.fillStyle = C.via; clipText(row.tool.name + ' ›', 10, cy, V.LW - 16 - navRoom(row));
         const w = ctx.measureText(row.tool.name + ' › ').width;
         ctx.fillStyle = rowSel.has(rowKey(row)) ? C.nameSel : C.name;
-        clipText(r.label + (r.via ? ' › ' + r.sub : ''), 10 + w, cy, V.LW - 16 - w - navRoom(row));
+        clipText(r.label + (r.via && !r.path ? ' › ' + r.sub : ''), 10 + w, cy, V.LW - 16 - w - navRoom(row));
         if (r.kind === 'expr') drawExtraTrack(row, y, cy);
       } else if (r.kind === 'static') { ctx.fillStyle = C.static; clipText(r.label, CTRL_X(), cy, V.LW - CTRL_X() - 6 - navRoom(row)); }
       else if (r.kind === 'expr' || r.kind === 'mod') {
@@ -234,7 +248,7 @@ function draw() {
       } else if (r.via) {
         clipText(r.label, CTRL_X(), cy, V.LW - CTRL_X() - 6 - navRoom(row));
         const w = ctx.measureText(r.label).width;
-        ctx.fillStyle = C.via; clipText(' › ' + r.sub + '  (' + r.via + ')', CTRL_X() + w, cy, V.LW - CTRL_X() - 6 - w - navRoom(row));
+        ctx.fillStyle = C.via; clipText((r.path ? '' : ' › ' + r.sub) + '  (' + r.via + ')', CTRL_X() + w, cy, V.LW - CTRL_X() - 6 - w - navRoom(row));
       } else clipText(r.label, CTRL_X(), cy, V.LW - CTRL_X() - 6 - navRoom(row));
       if (hid) { ctx.globalAlpha = dim ? C.dimAlpha || 0.45 : 1; ctx.font = FONT; }
     }

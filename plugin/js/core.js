@@ -204,7 +204,7 @@ function exprOverrides(tool, r) {
 }
 // control rows of a tool: animated ones plus (if known) expressions, modifiers and, on request, non-animated controls
 function ctrlRowsFor(tool, q) {
-  const anim = tool.rows || [];
+  const anim = (tool.rows || []).filter((r) => !isPathXY(r.s));   // a path's Position keys show on its Displacement row
   const inp = INP[tool.name] && INP[tool.name].inputs;
   const match = (label) => !q || (label || '').toLowerCase().includes(q);
   const out = [], used = new Set();
