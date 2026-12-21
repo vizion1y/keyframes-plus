@@ -7,12 +7,9 @@
 - Double-click a control's track where there is no key to add a key on that frame for that control only
 - A click selects a key only on its drawn shape (plus 1 px), so a box select can start right next to a key
 - Shortcuts are kept in their own file, `shortcuts.json` in the settings folder (`%APPDATA%\vizion1y-keyframes`). Edit it or replace it with someone else's; the panel picks up the change while it runs. Shortcuts set in Settings are written there
-- Path modifiers show one row. Keys locked to the path's points (where the position was keyed; Fusion keeps one curve key per point and takes its value from the path) are drawn in their key shape with a small solid lock on the top right and can be moved, eased, given a key type and deleted, but not given a value. Free Displacement keys are drawn as usual. A path's only point shows as Linear
-- A key without the Linear flag whose handles lie on the straight line to its neighbours now shows as Linear, as Fusion draws it (the first point of a Path is such a key)
-- Moving a key keeps its neighbours' handles where Fusion keeps them (each handle keeps its share of the gap); a path's first handle no longer stays behind. Flattening or smoothing several path keys at once, one of them Linear, no longer leaves one key unchanged
-- Deleting a path point works when its Displacement curve also drives another control: that control follows the new curve
-- Undo / redo of a path point delete can leave unused copies of the path's Displacement curve in the comp. The panel removes them once per comp when it opens (curves named like a path's Displacement curve that drive nothing), without an undo entry; undo and redo keep working
-- Fixed: dragging a key on a path broke the path (its points collapsed) in a way Ctrl+Z could not undo. Path keys now move, ease, change value, get deleted, replace a Displacement key they land on and take any key type (Linear and Step on Position keys too), each in one clean undo step. Deleting a Position key also removes its point from the path. Position keys can't take a value or a pasted key, and no key can replace one
+- Path modifiers: keys locked to the path's points (where the position was keyed) show a small lock and can be moved, eased, given a key type and deleted; deleting one also removes its point from the path. They can't take a value, as in Fusion. Free Displacement keys work as usual
+- Fixed: dragging a key on a path could collapse the path's points in a way Ctrl+Z could not undo. Every path key edit is now one clean undo step
+- A key whose handles lie on the straight line to its neighbours shows as Linear, as Fusion draws it
 
 ## 1.0.1 (2026-12-20)
 
