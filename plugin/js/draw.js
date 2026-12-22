@@ -653,7 +653,7 @@ function startTrim(row, part, x) {
   const g = members[0];
   act = { type: 'trim', part, x0: x, moved: false, members, b0: g.b0, b1: g.b1, ksnap: snapshot(allS), d: 0, selBefore: new Set(sel) };
 }
-// snapping follows the grabbed bar: its edge to the playhead, and lightly to the comp's first / last frame.
+// snapping follows the grabbed bar: its edge to the playhead, and to the comp's first / last frame.
 // A moved bar snaps its start to the first frames and its end to the last ones, whichever is nearer.
 function snapTrim(a, raw, d) {
   let bd = Infinity;
@@ -664,8 +664,8 @@ function snapTrim(a, raw, d) {
   };
   const [g0, g1, r0, r1] = M.range;   // global and render range: both are comp edges when they differ
   near(a.part === 'end' ? a.b1 : a.b0, M.time, 8);
-  if (a.part !== 'end') { near(a.b0, g0, 5); near(a.b0, r0, 5); }
-  if (a.part !== 'start') { near(a.b1, g1, 5); near(a.b1, r1, 5); }
+  if (a.part !== 'end') { near(a.b0, g0, 10); near(a.b0, r0, 10); }
+  if (a.part !== 'start') { near(a.b1, g1, 10); near(a.b1, r1, 10); }
   return d;
 }
 function moveTrim(x) {
