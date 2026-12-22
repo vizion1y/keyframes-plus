@@ -33,7 +33,7 @@ function hitKey(x, y) {
 }
 
 function snapDt(grabT, dt) {
-  if (!UI.snap) return dt;
+  if (!snapOn()) return dt;
   const target = grabT + dt, px = xOf(target);
   let best = null, bd = 8;
   const cands = [M.time];
@@ -197,19 +197,26 @@ window.addEventListener('mousemove', (e) => {
     }
     redraw(); return;
   }
-  if (act.type === 'stretch') { moveStretch(x); return; }
-  if (act.type === 'trim') { moveTrim(x); return; }
-  if (act.type === 'drag') {
-    let dt = Math.round((x - act.x0) / V.ppf);
-    if (!act.moved && Math.abs(x - act.x0) < 3) return;
-    dt = snapDt(act.grabT, dt);
-    if (dt === act.dt && act.moved) return;
-    if (!act.moved) { act.moved = true; }
-    act.dt = dt;
-    for (const s of moveFrom(act.orig, act.selOrig, dt)) queueWrite(s);
-    redraw();
-  }
+  if (SNAP_DRAGS[act.type]) { act.x = x; SNAP_DRAGS[act.type](x); }
 });
+function moveDrag(x) {
+  let dt = Math.round((x - act.x0) / V.ppf);
+  if (!act.moved && Math.abs(x - act.x0) < 3) return;
+  dt = snapDt(act.grabT, dt);
+  if (dt === act.dt && act.moved) return;
+  if (!act.moved) { act.moved = true; }
+  act.dt = dt;
+  for (const s of moveFrom(act.orig, act.selOrig, dt)) queueWrite(s);
+  redraw();
+}
+const SNAP_DRAGS = { drag: moveDrag, trim: (x) => moveTrim(x), stretch: (x) => moveStretch(x) };   // the drags that snap
+// the Snapping key mid-drag: flip it and show the result at once, without waiting for the mouse to move
+function flipSnap() {
+  act.snapFlip = !act.snapFlip;
+  if (act.x == null) return;
+  if (act.type === 'stretch') act.last = null;   // same edge frame, but the keys in between round differently
+  SNAP_DRAGS[act.type](act.x);
+}
 
 // Escape cancels a drag: keys, bars and selections go back to where they were (the preview writes had no undo step)
 function cancelAct() {
@@ -332,7 +339,11 @@ const typingIn = (t) => !!t && (t.tagName === 'TEXTAREA' || t.isContentEditable 
 window.addEventListener('keydown', (e) => {
   if (recording) return;
   if (typingIn(e.target)) return;
-  if (act) { if (e.key === 'Escape') { e.preventDefault(); cancelAct(); } return; }   // no shortcuts mid-drag
+  if (act) {   // no shortcuts mid-drag, except the Snapping key
+    if (e.key === 'Escape') { e.preventDefault(); cancelAct(); }
+    else if (SNAP_DRAGS[act.type] && BIND.snap.includes(comboOf(e))) { e.preventDefault(); if (!e.repeat) flipSnap(); }
+    return;
+  }
   if (easeAct) { e.preventDefault(); if (e.key === 'Escape') cancelEase(); return; }   // nor while an ease slider is held
   const rk = resolveKey(e);
   if (rk) { e.preventDefault(); if (!e.repeat) ask('passkey', { vk: rk.vk, ctrl: !!rk.ctrl, shift: !!rk.shift }); return; }

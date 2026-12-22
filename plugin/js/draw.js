@@ -672,7 +672,7 @@ function moveTrim(x) {
   const a = act;
   let d = Math.round((x - a.x0) / V.ppf);
   if (!a.moved && Math.abs(x - a.x0) < 3) return;
-  if (UI.snap) d = snapTrim(a, (x - a.x0) / V.ppf, d);
+  if (snapOn()) d = snapTrim(a, (x - a.x0) / V.ppf, d);
   // filters cannot reach beyond what their input delivers: limit the offset for the whole group.
   // Not when their source is trimmed in the same drag: then the limit moves along with it.
   for (const m of a.members) if (!m.gen && !m.fedByGroup) {
