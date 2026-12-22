@@ -13,7 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 ALLOW = [
     "manifest.xml", "package.json", "main.js", "preload.js", "ncfix.js", "index.html",
-    "kfworker.py", "winwatch.py",
+    "kfworker.py", "winwatch.py", "autostart.scriptlib",
     "js/core.js", "js/draw.js", "js/fusion.js", "js/keys.js", "js/input.js", "js/bars.js", "js/tools.js",
     "js/controls.js", "js/extras.js", "js/menus.js", "js/skins.js",
     "fonts/OpenSans-latin.woff2", "fonts/OpenSans-latin-ext.woff2", "fonts/OFL-OpenSans.txt",

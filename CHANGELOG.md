@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The panel now starts and closes together with Resolve; nothing runs in the background while Resolve is closed. "Start with Resolve" in Settings replaces "Start with Windows" and keeps your current choice
+
 ## 1.0.2 (2026-12-21)
 
 - Drag number boxes left / right to change them (Time, Value, offsets, ease, key box). Each control drags at a speed that fits its range; Shift faster, Ctrl finer

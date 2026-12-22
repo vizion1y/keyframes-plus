@@ -44,7 +44,7 @@ RestartApplications=no
 [Messages]
 WelcomeLabel2=Keyframes+ is a live keyframes editor for the Fusion page.%n%nIt needs DaVinci Resolve Studio 21.1 or later. Resolve can stay open while you install.
 SelectTasksDesc=How should the panel start?
-SelectTasksLabel2=Without this option you open the panel yourself on the Fusion page: Workspace > Workflow Integrations > Keyframes+. It closes when Resolve closes.%n%nWith it, a small background process starts with Windows, waits for Resolve and docks the panel over Fusion's Keyframes view every time. You can change this later in the panel's Settings ("Start with Windows").
+SelectTasksLabel2=Without this option you open the panel yourself on the Fusion page: Workspace > Workflow Integrations > Keyframes+.%n%nWith it, Resolve opens the panel every time it starts, docked over Fusion's Keyframes view. It closes when Resolve closes. You can change this later in the panel's Settings ("Start with Resolve").
 FinishedLabel=Open the Fusion page in DaVinci Resolve and choose Workspace > Workflow Integrations > Keyframes+.%n%nOne-time setting: Preferences > System > General > External scripting using: Local (then restart Resolve).
 FinishedLabelNoIcons=Open the Fusion page in DaVinci Resolve and choose Workspace > Workflow Integrations > Keyframes+.%n%nOne-time setting: Preferences > System > General > External scripting using: Local (then restart Resolve).
 WizardSelectTasks=Starting the panel
@@ -144,14 +144,14 @@ end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
-  { the background-mode box shows what is set now (the panel's own setting may have changed it since the last
+  { the "Start with Resolve" box shows what is set now (the panel's own setting may have changed it since the last
     install). Only on the first visit and never in silent mode, so the user's click and /MERGETASKS win. }
-  { an update shows the current background-mode state (the panel's own setting may have changed it); a new
+  { an update shows the current "Start with Resolve" state (the panel's own setting may have changed it); a new
     install keeps the default (on). Only on the first visit and never in silent mode. }
   if (CurPageID = wpSelectTasks) and (not TasksPageSeen) and (not WizardSilent()) then begin
     TasksPageSeen := True;
     if FileExists(WizardDirValue() + '\main.js') then
-      WizardForm.TasksList.Checked[0] := FileExists(StartupLnk());
+      WizardForm.TasksList.Checked[0] := FileExists(ExpandConstant('{commonappdata}\Blackmagic Design\DaVinci Resolve\Fusion\Scripts\keyframes-plus.scriptlib')) or FileExists(StartupLnk());
   end;
 end;
 
