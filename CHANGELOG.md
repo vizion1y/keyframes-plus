@@ -4,6 +4,7 @@
 
 - The panel now starts and closes together with Resolve; nothing runs in the background while Resolve is closed. "Start with Resolve" in Settings replaces "Start with Windows" and keeps your current choice
 - Fixed: a trim made in the panel as the last change could be missing after saving and reopening the project
+- Fixed: undo and redo now include trims, also with Ctrl+Z in Resolve itself
 
 ## 1.0.2 (2026-12-21)
 
