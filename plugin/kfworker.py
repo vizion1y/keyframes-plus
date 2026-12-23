@@ -187,6 +187,8 @@ class S:
     meta_send = True      # send range + markers with the next meta pass
     count_adopt = False   # remember the next tool count without rescanning (a rescan is already on its way)
     t_marks = 0.0
+    trims = {}            # comp -> trim steps for undo / redo, see trim_sync (kept across comp switches)
+    t_trims = 0.0
     paths = {}            # Path modifier Displacement curves (real name -> True): two rows, see add_mod_rows
 
 
@@ -1546,6 +1548,10 @@ def tick(m, res):
             S.sel_wait = (lua_request(c, "sel", SEL_LUA), t)
         except Exception:
             pass
+    # undo / redo in Fusion itself (the panel's own is handled right away)
+    if S.trims and not S.playing and t - S.t_trims > 0.25:
+        S.t_trims = t
+        trim_sync(c)
     # structure: one Lua pass, requested now and picked up by a later tick (never blocks the tick)
     if S.scan_wait is not None:
         lines = lua_collect("scan", S.scan_wait[0])
@@ -1648,19 +1654,111 @@ def apply_trim(c, m):
         t.SetAttrs({"TOOLNT_EnabledRegion_Start": {1: s}, "TOOLNT_EnabledRegion_End": {1: e if abs(e) >= 1e8 else e + 0.9999}})
 
 
-def mark_changed(c, trims):
-    # Resolve stores a comp only after Fusion reported a change, and a trim is not reported: a trim as the last edit was
-    # missing from the saved project. An input write is reported, so write a tool's comment back unchanged. It has to
-    # come before the trim: an input write right after a trim can be ignored by Resolve, which then stores nothing of
-    # that comp any more until the project is opened again (random, seen in Resolve 21.1.1).
+# Trims and Fusion's undo. Fusion records nothing for a trim: undo passes over it and takes back the edit before it, and
+# Resolve does not store it when saving. So a commit also changes a marker, which Fusion does record: the number of
+# spaces at the end of a tool's End Render Script (blank, so it does nothing). When undo or redo changes the marker,
+# from the panel or from Fusion itself, trim_sync puts the trims of that step back.
+MARK = "EndRenderScript"
+MARK_MAX = 16
+
+
+def region(t):
+    return [float(t.GetAttrs(k)[1]) for k in ("TOOLNT_EnabledRegion_Start", "TOOLNT_EnabledRegion_End")]
+
+
+def mark_of(t):
+    v = t.GetInput(MARK) if t is not None else None
+    return v if isinstance(v, str) else None
+
+
+def step_tool(c, step, n):
+    # by object, so a rename (or its undo) in between doesn't matter; by name when the tool was deleted and brought back
+    t = step["tools"].get(n)
+    return t if t is not None and attr(t, "TOOLS_Name") else c.FindTool(n)
+
+
+def step_regions(c, step, which):
+    for n, r in step[which].items():
+        t = step_tool(c, step, n)
+        if t is not None:
+            t.SetAttrs({"TOOLNT_EnabledRegion_Start": {1: r[0]}, "TOOLNT_EnabledRegion_End": {1: r[1]}})
+
+
+def trim_step(c, trims):
+    # Changes the marker for a commit's trims; returns what trim_done needs. It has to come before the trims: an input
+    # write right after a trim can be ignored by Resolve, which then stores nothing of that comp any more until the
+    # project is opened again (random, seen in Resolve 21.1.1). Generator extents are inputs, Fusion records those.
+    step = {"mark": None, "tools": {}, "old": {}, "new": {}}
     for tr in trims:
-        t = c.FindTool(tr["tool"])
-        try:
-            if t is not None:
-                t.SetInput("Comments", t.GetInput("Comments") or "")
-                return
-        except Exception:
-            pass
+        t = None if tr.get("gen") else c.FindTool(tr["tool"])
+        if t is not None:
+            step["tools"][tr["tool"]] = t
+            step["old"][tr["tool"]] = region(t)
+    for n, t in step["tools"].items():
+        v = mark_of(t)
+        if v is None:
+            continue
+        base = v.rstrip(" ")
+        new = base + " " * ((len(v) - len(base)) % MARK_MAX + 1)
+        t.SetInput(MARK, new)
+        if mark_of(t) == new:
+            step.update(mark=n, before=v, after=new)
+            break
+    return step
+
+
+def trim_done(c, step):
+    if step["mark"] is None:
+        return
+    step["new"] = dict((n, region(t)) for n, t in step["tools"].items())
+    h = S.trims.setdefault(S.comp_name, {"log": [], "pos": 0})
+    del h["log"][h["pos"]:]
+    h["log"].append(step)
+    del h["log"][:-200]
+    h["pos"] = len(h["log"])
+
+
+def trim_sync(c):
+    # Which logged steps did undo / redo pass? Steps are undone last first, so the marker of the next step each way
+    # tells. If it moved on by several steps at once, the steps of other tools in between were passed too.
+    h = S.trims.get(S.comp_name)
+    if not h or not h["log"]:
+        return
+    log = h["log"]
+
+    def look(step):
+        t = step_tool(c, step, step["mark"])
+        return mark_of(t), attr(t, "TOOLS_Name") if t is not None else None
+
+    def same(step, name):
+        return look(step)[1] == name
+    changed = False
+    while h["pos"] > 0:
+        top = log[h["pos"] - 1]
+        v, name = look(top)
+        if v is None or v == top["after"]:
+            break
+        k = next((i for i in range(h["pos"] - 1, -1, -1) if log[i]["before"] == v and same(log[i], name)), None)
+        if k is None:
+            break
+        for st in reversed(log[k:h["pos"]]):
+            step_regions(c, st, "old")
+        h["pos"] = k
+        changed = True
+    while not changed and h["pos"] < len(log):
+        nxt = log[h["pos"]]
+        v, name = look(nxt)
+        if v is None or v == nxt["before"]:
+            break
+        k = next((i for i in range(len(log) - 1, h["pos"] - 1, -1) if log[i]["after"] == v and same(log[i], name)), None)
+        if k is None:
+            break
+        for st in log[h["pos"]:k + 1]:
+            step_regions(c, st, "new")
+        h["pos"] = k + 1
+        changed = True
+    if changed:
+        S.tl_sig = None
 
 
 def set_trim(c, m):
@@ -2447,8 +2545,9 @@ def commit(c, m):
     except Exception:
         before = None
     c.StartUndo(m.get("name") or "Keyframes")
+    step = None
     try:
-        mark_changed(c, trims)
+        step = trim_step(c, trims)
         for tr in trims:
             apply_trim(c, tr)
         done = set()
@@ -2473,12 +2572,15 @@ def commit(c, m):
         if changed:
             try:
                 c.Undo(1)
+                if step:
+                    step_regions(c, step, "old")
                 rolled = True
             except Exception:
                 pass
         S.sent = {}; S.flags_pending |= set(S.splines); S.count_sig = None; S.tl_sig = None
         raise RuntimeError(str(e) + (" (undone)" if rolled else ""))
     c.EndUndo(True)
+    trim_done(c, step)
     S.tl_sig = None
 
 
@@ -2686,6 +2788,7 @@ def handle(m):
             c.Undo(1)
         else:
             c.Redo(1)
+        trim_sync(c)
         S.sent = {}
         S.flags_pending |= set(S.splines)
         S.count_sig = None
