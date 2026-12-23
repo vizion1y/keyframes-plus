@@ -2,8 +2,7 @@
 
 ## 1.0.3 (unreleased)
 
-- The panel starts and closes together with Resolve. "Start with Resolve" in Settings replaces "Start with Windows" and keeps your current choice
-- Removed: the background task that started with Windows and waited for Resolve. Updating removes its startup shortcut
+- Keyframes+ now starts and closes together with Resolve. It uses a Fusion startup script (`.scriptlib`) instead of a Windows startup shortcut, so nothing runs in the background while Resolve is closed. "Start with Resolve" in Settings replaces "Start with Windows" and keeps your current choice; updating removes the old shortcut
 - Opening the Keyframes view shows the panel right away, without Fusion's own view showing first
 - Timeline bars snap to the comp's first and last frame
 - Press N while dragging to flip snapping for that drag only
