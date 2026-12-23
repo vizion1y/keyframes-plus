@@ -2,7 +2,8 @@
 
 ## 1.0.3 (unreleased)
 
-- The panel starts and closes together with Resolve, and nothing runs in the background while Resolve is closed. "Start with Resolve" in Settings replaces "Start with Windows" and keeps your current choice
+- The panel starts and closes together with Resolve. "Start with Resolve" in Settings replaces "Start with Windows" and keeps your current choice
+- Removed: the background task that started with Windows and waited for Resolve. Updating removes its startup shortcut
 - Timeline bars snap to the comp's first and last frame
 - Press N while dragging to flip snapping for that drag only
 - Undo and redo now include trims, also with Ctrl+Z in Resolve
