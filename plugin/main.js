@@ -33,7 +33,7 @@ app.on('second-instance', async (_e, argv) => {
     if (!win) return;
     // not connected (e.g. External scripting is off): there is no view to dock onto, so show it floating with its hint
     const scriptingOff = !workerReady && /returned nothing/.test(workerErr || '');
-    if (!docked || scriptingOff) { if (scriptingOff) applyUndocked(); win.show(); win.focus(); return; }
+    if (!docked || scriptingOff) { if (scriptingOff) applyUndocked(); showPanel(true); win.focus(); return; }
     // docked: make sure Fusion's Keyframes view is open, the panel then docks onto it
     const r = await askT('dock', { pids: [process.pid] }, 3000);
     if (r.ok && !r.visible) await ask('showview', { view: 'Keyframes', show: true });
@@ -63,7 +63,7 @@ function startWorker() {
             p.on('exit', (code) => {
                 const was = workerReady;
                 if (worker && worker !== p) return;   // an old worker that was let go: a new one runs already
-                workerReady = false; worker = null; watching = false;
+                workerReady = false; worker = null; watching = '';
                 for (const [, w] of waiting) w({ ok: false, err: 'worker exited' });
                 waiting.clear(); sentAt.clear();
                 if (!settled) { settled = true; workerErr = `${exe} exited ${code}: ${stderr.slice(-300)}`; tryExe(exes.slice(1)); }
@@ -82,6 +82,7 @@ function startWorker() {
                         continue;
                     }
                     if (m.ev === 'rect') { onViewRect(m.rect, !!m.down); continue; }
+                    if (m.ev === 'open') { onViewOpen(m.rect); continue; }
                     const w = waiting.get(m.id); if (w) { waiting.delete(m.id); sentAt.delete(m.id); lastReply = Date.now(); answered = true; w(m); }
                 }
             });
@@ -158,7 +159,7 @@ function applyUndocked() {
     winB = null; content = null; setIgnore(false);
     win.webContents.send('kf:place', null);
     win.setBounds(b);
-    if (!win.isVisible()) win.show();
+    showPanel(true);
     lastB = '';
 }
 
@@ -182,7 +183,7 @@ ipcMain.handle('kf:setDock', async (_e, on, openView) => {
         saveFloat();
         lastB = ''; winB = null;
         if (openView) await ask('showview', { view: 'Keyframes', show: true });   // dock button: bring the view back
-        else if (win) win.hide();   // X on the floating window: closed until the Keyframes view is opened again
+        else hidePanel(true);   // X on the floating window: closed until the Keyframes view is opened again
     }
     return docked;
 });
@@ -280,7 +281,7 @@ ipcMain.handle('kf:resize', (_e, dir) => {
 // standalone: 'Close panel' keeps the panel closed until it is opened from Workspace > Workflow Integrations
 // (second-instance) or Resolve starts again; opening the Keyframes view does not bring it back
 let closedUntilHidden = false;
-ipcMain.handle('kf:close', () => { if (STANDALONE) { closedUntilHidden = true; if (win) win.hide(); } else app.quit(); });
+ipcMain.handle('kf:close', () => { if (STANDALONE) { closedUntilHidden = true; hidePanel(true); } else app.quit(); });
 // focus follows the mouse: Resolve only shows its tooltips (and takes its shortcuts) while it is the active window
 let busy = false, releasing = false, hoverFocus = false;
 ipcMain.handle('kf:busy', (_e, b) => { busy = !!b; });
@@ -296,7 +297,7 @@ async function releaseFocus() {
     try { await ask('focusResolve'); } finally { releasing = false; }
 }
 setInterval(() => {
-    if (!hoverFocus || !win || !win.isVisible() || !win.isFocused() || busy) return;
+    if (!hoverFocus || !shown() || !win.isFocused() || busy) return;
     const p = screen.getCursorScreenPoint(), b = docked && content ? content : win.getBounds();
     const inside = p.x >= b.x && p.x < b.x + b.width && p.y >= b.y && p.y < b.y + b.height;
     if (!inside) releaseFocus();
@@ -314,7 +315,33 @@ function matchResolveScale() {
     sendContent();
 }
 
-let lastMove = 0, watching = false;
+// Showing a hidden window takes ~200 ms: Windows (DWM) draws it once, drops it and then fades it in, and Resolve's own
+// Keyframes view shows meanwhile (measured; turning its window transitions off did not change that). So while the
+// view is closed the docked window stays open, fully transparent and click-through ("veiled"), and appears at once.
+let veiled = false;
+const shown = () => !!win && win.isVisible() && !veiled;
+function showPanel(activate) {
+    if (!win) return;
+    if (veiled) { veiled = false; win.setOpacity(1); }
+    if (!win.isVisible()) { if (activate) win.show(); else win.showInactive(); }
+}
+// full: really hidden (closed by the user, floating, Resolve minimized or not there)
+function hidePanel(full) {
+    if (!win) return;
+    if (full || !docked || !ownedTo) {
+        if (win.isVisible()) win.hide();
+        if (veiled) { veiled = false; win.setOpacity(1); }
+        return;
+    }
+    if (veiled && win.isVisible()) return;
+    if (win.isFocused()) win.hide();   // gives the keyboard back to Resolve
+    veiled = true;
+    win.setOpacity(0);
+    setIgnore(true);
+    if (!win.isVisible()) win.showInactive();
+}
+
+let lastMove = 0, watching = '';   // what the worker's watcher does: 'follow' the view, 'wait' for it to open, '' off
 // the worker's watcher pushes the view rectangle the moment it changes: place the window right away
 // not rounded: at 125 / 150 % the view's device pixels are fractional DIPs (709 px = 472.67), and rounding x and
 // width on their own moved the panel's left edge right by a pixel and its right / bottom edges past the view.
@@ -374,7 +401,7 @@ function setIgnore(on) {
     if (on) try { win.webContents.send('kf:mouseOut'); } catch (e) {}
 }
 // outside the panel the mouse belongs to Resolve; while a drag that started in the panel goes on, it stays ours
-setInterval(() => { if (win && win.isVisible()) setIgnore(docked ? !(cursorInPanel() || capDrag) : false); }, 15);
+setInterval(() => { if (shown()) setIgnore(docked ? !(cursorInPanel() || capDrag) : false); }, 15);
 // Following a drag. Fusion reports the view rectangle late and unevenly while Resolve is busy re-laying out
 // (measured: ~30 updates/s, stalls of 100-350 ms, 20-80 px behind). A splitter edge (or the whole view, when the
 // Resolve window is dragged) moves 1:1 with the mouse, so while the button is held the panel takes the dragged
@@ -460,7 +487,7 @@ function predicted() {
     return { x: e.l, y: e.t, width: e.r - e.l, height: e.b - e.t };
 }
 function trackTick() {
-    if (!trk || !win || !docked || closedUntilHidden || !win.isVisible() || !act || Date.now() - lastSample > 1500) { stopTrack(); if (act && win) place(act); return; }
+    if (!trk || !win || !docked || closedUntilHidden || !shown() || !act || Date.now() - lastSample > 1500) { stopTrack(); if (act && win) place(act); return; }
     noteCursor();
     place(predicted());
 }
@@ -505,7 +532,7 @@ function winWatch(rh) {
 function onWinRect(r) {
     const prev = winPos, now = Date.now();
     winPos = { x: r.x, y: r.y, w: r.w, h: r.h };
-    if (!prev || !win || !docked || closedUntilHidden || !win.isVisible() || !act) return;
+    if (!prev || !win || !docked || closedUntilHidden || !shown() || !act) return;
     if (prev.w !== r.w || prev.h !== r.h) {
         // resized: Fusion's samples follow that. Maximize / restore jump to the final size at once while Windows
         // animates only a picture of the window, with no in-between sizes to follow; so the panel steps aside for
@@ -513,7 +540,7 @@ function onWinRect(r) {
         winMoving = false; winMoveT = 0;
         if (!r.down && Math.abs(prev.w - r.w) + Math.abs(prev.h - r.h) > 80) {
             try { win.setOpacity(0); } catch (e) {}
-            clearTimeout(animT); animT = setTimeout(() => { try { if (win) win.setOpacity(1); } catch (e) {} }, 280);
+            clearTimeout(animT); animT = setTimeout(() => { try { if (win) win.setOpacity(veiled ? 0 : 1); } catch (e) {} }, 280);
         }
         return;
     }
@@ -532,7 +559,7 @@ function onWinRect(r) {
     }
 }
 function onViewRect(rect, down) {
-    if (!win || !docked || closedUntilHidden || !win.isVisible()) { stopTrack(); act = null; return; }
+    if (!win || !docked || closedUntilHidden || !shown()) { stopTrack(); act = null; return; }
     const now = Date.now(), b = viewBounds(rect), prev = act;
     logDrag(now, b, down);
     if (winMoving && now - winMoveT > 5000) winMoving = false;   // the release was never reported
@@ -549,16 +576,39 @@ function onViewRect(rect, down) {
         place(predicted());
     } else place(b);
 }
-function setWatch(on) {
-    if (on === watching || !workerReady) return;
-    watching = on; ask('dockwatch', { on });
+function setWatch(mode) {
+    if (mode === watching || !workerReady) return;
+    watching = mode; ask('dockwatch', { on: !!mode, wait: mode === 'wait' });
 }
 let zBusy = false;   // one z-order request at a time, so a busy worker does not collect a queue of them
+function askZorder() {
+    const zh = ownedTo && !zBusy ? myHwnd() : null;
+    if (zh) { zBusy = true; askT('zorder', { hwnd: zh }, 2000).then(() => { zBusy = false; }); }
+}
+// the worker's watcher saw the Keyframes view open: cover it right away instead of at the dock loop's next check.
+// Only a window that is set up already (owned by Resolve); the dock loop does the first show.
+let openedAt = 0;
+function onViewOpen(rect) {
+    if (!win || !docked || closedUntilHidden || !ownedTo || shown()) return;
+    openedAt = Date.now();
+    if (viewWasOn === false && viewPage === 'fusion') viewOpened = true;
+    viewWasOn = true; viewPage = 'fusion';
+    act = viewBounds(rect); lastSample = openedAt; winMoving = false;
+    place(act);
+    matchResolveScale();
+    win.webContents.send('kf:dockState', { docked, visible: true, shown: true, err: null, opened: viewOpened });
+    viewOpened = false;
+    showPanel();
+    setWatch('follow');
+    askZorder();
+}
 async function dockLoop() {
     try {
         if (win && docked) {
+            const asked = Date.now();
             const r = await askT('dock', { pids: [process.pid] }, 5000);
             if (!win || !docked) throw 0;
+            if (openedAt >= asked) throw 0;   // the view opened meanwhile: this answer can be from before that
             if (r.ok && r.rpid) resolvePid = r.rpid;
             if (r.ok && r.rh) winWatch(r.rh);
             if (r.ok) {
@@ -567,18 +617,18 @@ async function dockLoop() {
                 viewWasOn = on; viewPage = pg;
             }
             // closed with X: stays closed until the Keyframes view itself is closed (a page switch does not count)
-            if (closedUntilHidden) { if (win.isVisible()) win.hide(); win.webContents.send('kf:dockState', { docked, shown: false }); throw 0; }
+            if (closedUntilHidden) { setWatch(''); hidePanel(true); win.webContents.send('kf:dockState', { docked, shown: false }); throw 0; }
             if (r.ok && r.page && r.page !== 'fusion') r.visible = false;   // the view only counts on the Fusion page
             if (r.ok && r.rh && r.rh !== ownedTo) await ensureOwned(r.rh);
             if (!win || !docked) throw 0;
-            setWatch(!!(r.ok && r.visible && r.rect && !r.minimized));
+            setWatch(r.ok && r.visible && r.rect && !r.minimized ? 'follow' : 'wait');
             if (r.ok && r.visible && r.rect && !r.minimized) {
                 fgMiss = (r.fg || ownedTo) ? 0 : fgMiss + 1;
                 if (fgMiss < 3) {
                     const b = viewBounds(r.rect);
                     const k = JSON.stringify(b);
                     // the watcher's rectangle is newer while things move: an older one from here would pull the window back
-                    if (k !== lastB && !trk && !(watching && Date.now() - lastMove < 300)) place(b);
+                    if (k !== lastB && !trk && !(watching === 'follow' && Date.now() - lastMove < 300)) place(b);
                     // check the real window rectangle once things are still: Windows can place a frameless window off by
                     // its invisible borders (learn that offset), and a placement can get lost (place again)
                     const h = myHwnd();
@@ -600,14 +650,14 @@ async function dockLoop() {
                         }
                     }
                     matchResolveScale();   // also when the window moves to a monitor with other scaling
-                    if (!win.isVisible()) win.showInactive();
-                    if (ownedTo && !zBusy) { const zh = myHwnd(); if (zh) { zBusy = true; askT('zorder', { hwnd: zh }, 2000).then(() => { zBusy = false; }); } }
-                } else if (win.isVisible() && !win.isFocused()) win.hide();
-            } else if (win.isVisible() && (!win.isFocused() || (r.ok && !r.visible))) {
-                win.hide();
+                    showPanel();
+                    askZorder();
+                } else if (!shown() || !win.isFocused()) hidePanel();
+            } else if (!shown() || !win.isFocused() || (r.ok && !r.visible)) {
+                hidePanel(!!(r.ok && r.minimized));
             }
-            if (win) win.webContents.send('kf:dockState', { docked, visible: !!(r.ok && r.visible), shown: win.isVisible(), err: r.ok ? null : r.err, opened: viewOpened && win.isVisible() });
-            if (win && win.isVisible()) viewOpened = false;
+            if (win) win.webContents.send('kf:dockState', { docked, visible: !!(r.ok && r.visible), shown: shown(), err: r.ok ? null : r.err, opened: viewOpened && shown() });
+            if (shown()) viewOpened = false;
         } else if (win) {
             const r = await askT('dock', { pids: [process.pid] }, 5000);
             if (r.ok) {
@@ -622,17 +672,17 @@ async function dockLoop() {
                 if (!docked) {
                     // floating: only on the Fusion page and while Resolve is not minimized (and not closed by the user)
                     const show = r.page === 'fusion' && !r.minimized && !closedUntilHidden;
-                    if (show && !win.isVisible()) { matchResolveScale(); win.showInactive(); }
-                    else if (!show && win.isVisible()) win.hide();
+                    if (show && !shown()) { matchResolveScale(); showPanel(); }
+                    else if (!show) hidePanel(true);
                 }
             }
-            win.webContents.send('kf:dockState', { docked, shown: win.isVisible() });
+            win.webContents.send('kf:dockState', { docked, shown: shown() });
         }
     } catch (e) {}
     // fast while shown (follows Resolve's layout), slower while hidden (only waits for the view to open)
     // while Resolve's layout is changing (dragging a splitter) follow at ~60 fps, otherwise 10x a second
-    if (!docked) setWatch(false);
-    setTimeout(dockLoop, !docked ? 200 : !(win && win.isVisible()) ? 250 : 100);
+    if (!docked) setWatch('');
+    setTimeout(dockLoop, !docked ? 200 : !shown() ? 250 : 100);
 }
 
 app.whenReady().then(() => {
@@ -725,11 +775,11 @@ async function watchResolve() {
                 setupFor = worker; connectedOnce = true;
                 // a hint shown for a Resolve that was still starting: hidden again, the dock loop shows the panel
                 // where it belongs (on the Keyframes view)
-                if (scriptHintShown && docked && win && win.isVisible()) win.hide();
+                if (scriptHintShown && docked) hidePanel(true);
                 const h = myHwnd(); if (h) await askT('plain', { hwnd: h }, 5000);
                 ownedTo = null; await ensureOwned(); applyMode();
                 if (!dockLoopOn) { dockLoopOn = true; dockLoop(); }
-            } else if (!scriptHintShown && !connectedOnce && /returned nothing/.test(workerErr || '') && Date.now() - resolveSince > SCRIPT_OFF_MS && win && !win.isVisible()) {
+            } else if (!scriptHintShown && !connectedOnce && /returned nothing/.test(workerErr || '') && Date.now() - resolveSince > SCRIPT_OFF_MS && win && !shown()) {
                 // started with Resolve and External scripting off: nothing could ever dock, so the user would never see
                 // why. Show the panel floating once per Resolve session; it explains the setting in the middle.
                 scriptHintShown = true; applyUndocked();
