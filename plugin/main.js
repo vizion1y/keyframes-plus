@@ -5,11 +5,11 @@ const path = require('path');
 const fs = require('fs');
 const { spawn, execFile } = require('child_process');
 
-// Standalone: started with Windows (electron.exe <this folder> --standalone) instead of from Resolve's menu.
-// It waits in the background, connects when Resolve runs and lets go when Resolve closes.
+// Standalone: started by autostart.scriptlib or the installer (electron.exe main.js --standalone) instead of from
+// Resolve's menu. It stays hidden until Resolve answers and closes together with Resolve.
 const STANDALONE = process.argv.includes('--standalone');
 let resolveUp = !STANDALONE;
-// one settings folder for both ways of starting: electron.exe main.js (the Startup shortcut) ignores package.json and
+// one settings folder for both ways of starting: electron.exe main.js (standalone) ignores package.json and
 // would use the generic "Electron" folder, so settings and the single-instance lock would be split. Settings stored
 // there by older versions are copied over once.
 try {
@@ -26,9 +26,10 @@ try {
     app.setPath('userData', ud);
 } catch (e) {}
 if (!app.requestSingleInstanceLock()) { app.exit(0); }   // one panel only (menu + autostart)
-// opening it from Resolve's menu while the background panel runs: that copy quits, this one comes back
-app.on('second-instance', async () => {
+// opening it from Resolve's menu while the panel already runs: that copy quits, this one comes back
+app.on('second-instance', async (_e, argv) => {
     closedUntilHidden = false; lastB = '';
+    if (argv.includes('--autostart')) return;   // Resolve was restarted before this copy noticed: it just carries on
     if (!win) return;
     // not connected (e.g. External scripting is off): there is no view to dock onto, so show it floating with its hint
     const scriptingOff = !workerReady && /returned nothing/.test(workerErr || '');
@@ -185,22 +186,27 @@ ipcMain.handle('kf:setDock', async (_e, on, openView) => {
     }
     return docked;
 });
-// background mode = a shortcut in the Windows Startup folder: the panel starts at login, waits for Resolve and
-// stays between Resolve sessions. Without it the panel closes together with Resolve.
-const startupLnk = () => path.join(process.env.APPDATA || '', 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', 'Keyframes.lnk');
-const bgEnabled = () => { try { return fs.existsSync(startupLnk()); } catch (e) { return false; } };
-ipcMain.handle('kf:bgGet', () => bgEnabled());
-ipcMain.handle('kf:bgSet', async (_e, on) => {
+// start with Resolve = a copy of autostart.scriptlib in Fusion's Scripts folder: Resolve runs it when it starts and it
+// opens the panel. Either way the panel closes together with Resolve.
+const autoSrc = path.join(__dirname, 'autostart.scriptlib');
+const autoFile = path.join(process.env.PROGRAMDATA || 'C:\\ProgramData', 'Blackmagic Design', 'DaVinci Resolve', 'Fusion', 'Scripts', 'keyframes-plus.scriptlib');
+// versions up to 1.0.2 used a shortcut in the Windows Startup folder and kept running between Resolve sessions
+const startupLnk = path.join(process.env.APPDATA || '', 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', 'Keyframes.lnk');
+const autoOn = () => { try { return fs.existsSync(autoFile); } catch (e) { return false; } };
+function setAuto(on) {
     try {
-        if (!on) { if (bgEnabled()) fs.unlinkSync(startupLnk()); return bgEnabled(); }
-        const q = (s) => s.replace(/'/g, "''");
-        const ps = `$s = (New-Object -ComObject WScript.Shell).CreateShortcut('${q(startupLnk())}'); ` +
-            `$s.TargetPath = '${q(process.execPath)}'; $s.Arguments = '"${q(path.join(__dirname, 'main.js'))}" --standalone'; ` +
-            `$s.WorkingDirectory = '${q(__dirname)}'; $s.Description = 'Keyframes panel for Fusion: waits for DaVinci Resolve'; $s.Save()`;
-        await new Promise((res) => execFile('powershell', ['-NoProfile', '-Command', ps], { windowsHide: true }, () => res()));
+        if (on) { fs.mkdirSync(path.dirname(autoFile), { recursive: true }); fs.copyFileSync(autoSrc, autoFile); }
+        else fs.rmSync(autoFile, { force: true });
+        fs.rmSync(startupLnk, { force: true });
     } catch (e) {}
-    return bgEnabled();
-});
+    return autoOn();
+}
+// the old shortcut becomes the new file (removed only once that is written); a copy from another version is refreshed
+try {
+    if (fs.existsSync(startupLnk) || (autoOn() && !fs.readFileSync(autoFile).equals(fs.readFileSync(autoSrc)))) setAuto(true);
+} catch (e) {}
+ipcMain.handle('kf:autoGet', () => autoOn());
+ipcMain.handle('kf:autoSet', (_e, on) => setAuto(!!on));
 // Resolve's "Use gray background for user interface" (Preferences > User > UI Settings), stored in config.user.xml.
 // The Resolve skin follows it; true / false, null = not found. Resolve writes the file at once but applies the
 // setting only after a restart, so it is read when the panel starts and again whenever Resolve starts.
@@ -680,7 +686,7 @@ app.whenReady().then(() => {
     win.on('closed', () => { win = null; });
 });
 
-// standalone: every 3 s check whether Resolve runs; connect once it does, drop the worker when it closes
+// every 3 s check whether Resolve runs: connect once it does, quit when it closes
 let dockLoopOn = false;
 // true / false, or null when it cannot be told (then nothing changes). Once the worker has named Resolve's process,
 // that process id is checked directly; tasklist is only the way to find a Resolve that is starting.
@@ -706,6 +712,7 @@ let resolveSince = 0;   // when this Resolve session was first seen
 // the worker the window setup (plain style, owner, dock loop) was done for. The renderer's requests can start the
 // worker too (ask() starts it on demand), so 'worker ready' alone does not mean the setup ran.
 let setupFor = null;
+let notSeen = 0;   // checks that found no Resolve since the start
 async function watchResolve() {
     try {
         const up = await resolveRunning();
@@ -723,22 +730,18 @@ async function watchResolve() {
                 ownedTo = null; await ensureOwned(); applyMode();
                 if (!dockLoopOn) { dockLoopOn = true; dockLoop(); }
             } else if (!scriptHintShown && !connectedOnce && /returned nothing/.test(workerErr || '') && Date.now() - resolveSince > SCRIPT_OFF_MS && win && !win.isVisible()) {
-                // background mode with External scripting off: nothing could ever dock, so the user would never see
+                // started with Resolve and External scripting off: nothing could ever dock, so the user would never see
                 // why. Show the panel floating once per Resolve session; it explains the setting in the middle.
                 scriptHintShown = true; applyUndocked();
             }
-        } else if (up === false && resolveUp) {
-            if (!bgEnabled()) {
-                // Resolve was closed and background mode is off: quit completely
-                try { if (worker) worker.kill(); } catch (e) {}
-                app.quit();
-                return;
-            }
-            // background mode: drop the connection and wait for the next Resolve start
-            resolveUp = false; ownedTo = null; closedUntilHidden = false; scriptHintShown = false; connectedOnce = false; resolveSince = 0; setupFor = null;
-            endWorker();
-            workerReady = false; worker = null;
-            if (win && win.isVisible()) win.hide();
+        } else if (up === false && (resolveUp || ++notSeen > 1)) {
+            // Resolve was closed, or never ran (e.g. started by the installer): nothing stays behind
+            if (win && !win.isDestroyed()) win.hide();
+            const p = worker;
+            endWorker();   // lets it clean up its temp files; stopped after 2 s if it hangs
+            if (p && p.exitCode === null) await new Promise((r) => { p.once('exit', r); setTimeout(r, 2500); });
+            app.quit();
+            return;
         }
     } catch (e) {}
     setTimeout(watchResolve, 3000);

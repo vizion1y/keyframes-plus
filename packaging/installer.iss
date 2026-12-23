@@ -41,7 +41,7 @@ RestartApplications=no
 [Messages]
 WelcomeLabel2=Keyframes+ is a live keyframes editor for the Fusion page.%n%nIt is made for DaVinci Resolve Studio 21.1 and later. Resolve can stay open while you install.
 SelectTasksDesc=How should the panel start?
-SelectTasksLabel2=Without this option you open the panel yourself on the Fusion page: Workspace > Workflow Integrations > Keyframes+. It closes when Resolve closes.%n%nWith it, a small background process starts with Windows, waits for Resolve and docks the panel over Fusion's Keyframes view every time. You can change this later in the panel's Settings ("Start with Windows").
+SelectTasksLabel2=Without this option you open the panel yourself on the Fusion page: Workspace > Workflow Integrations > Keyframes+.%n%nWith it, Resolve opens the panel every time it starts, docked over Fusion's Keyframes view. It closes when Resolve closes. You can change this later in the panel's Settings ("Start with Resolve").
 FinishedLabel=Open the Fusion page in DaVinci Resolve and choose Workspace > Workflow Integrations > Keyframes+.%n%nOne-time setting: Preferences > System > General > External scripting using: Local (then restart Resolve).
 FinishedLabelNoIcons=Open the Fusion page in DaVinci Resolve and choose Workspace > Workflow Integrations > Keyframes+.%n%nOne-time setting: Preferences > System > General > External scripting using: Local (then restart Resolve).
 WizardSelectTasks=Starting the panel
@@ -57,9 +57,8 @@ Type: filesandordirs; Name: "{app}\*"
 Source: "art\keyframes.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "out\stage\{#PluginId}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
 
-[Icons]
-; the same shortcut the panel's own "Start with Windows" setting writes (main.js looks for Keyframes.lnk)
-Name: "{userstartup}\Keyframes"; Filename: "{code:ElectronExe}"; Parameters: """{app}\main.js"" --standalone"; WorkingDir: "{app}"; Comment: "Keyframes panel for Fusion: waits for DaVinci Resolve"; IconFilename: "{app}\keyframes.ico"; Tasks: startup
+; the same file the panel's own "Start with Resolve" setting writes: Resolve runs it when it starts
+Source: "out\stage\{#PluginId}\autostart.scriptlib"; DestDir: "{commonappdata}\Blackmagic Design\DaVinci Resolve\Fusion\Scripts"; DestName: "keyframes-plus.scriptlib"; Flags: ignoreversion; Tasks: startup
 
 [Run]
 Filename: "{code:ElectronExe}"; Parameters: """{app}\main.js"" --standalone"; WorkingDir: "{app}"; Flags: nowait runasoriginaluser; Check: StartAfter
@@ -87,12 +86,19 @@ begin
   Result := PanelWasRunning;
 end;
 
-{ start the panel after installing when it ran before, or when background mode was just chosen }
+{ start the panel after installing when it ran before, or when starting with Resolve was just chosen (it
+  closes itself again when Resolve isn't open) }
 function StartAfter(): Boolean;
 begin
   Result := PanelWasRunning or WizardIsTaskSelected('startup');
 end;
 
+function AutostartFile(): String;
+begin
+  Result := ExpandConstant('{commonappdata}\Blackmagic Design\DaVinci Resolve\Fusion\Scripts\keyframes-plus.scriptlib');
+end;
+
+{ how versions up to 1.0.2 started the panel }
 function StartupLnk(): String;
 begin
   Result := ExpandConstant('{userstartup}\Keyframes.lnk');
@@ -129,14 +135,12 @@ end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
-  { the background-mode box shows what is set now (the panel's own setting may have changed it since the last
-    install). Only on the first visit and never in silent mode, so the user's click and /MERGETASKS win. }
-  { an update shows the current background-mode state (the panel's own setting may have changed it); a new
+  { an update shows the current "Start with Resolve" state (the panel's own setting may have changed it); a new
     install keeps the default (on). Only on the first visit and never in silent mode. }
   if (CurPageID = wpSelectTasks) and (not TasksPageSeen) and (not WizardSilent()) then begin
     TasksPageSeen := True;
     if FileExists(WizardDirValue() + '\main.js') then
-      WizardForm.TasksList.Checked[0] := FileExists(StartupLnk());
+      WizardForm.TasksList.Checked[0] := FileExists(AutostartFile()) or FileExists(StartupLnk());
   end;
 end;
 
@@ -152,14 +156,17 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and (not WizardIsTaskSelected('startup')) and FileExists(StartupLnk()) then
+  if CurStep = ssPostInstall then begin
+    if not WizardIsTaskSelected('startup') then DeleteFile(AutostartFile());
     DeleteFile(StartupLnk());
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then StopPanel();   { after the user confirmed, before files are removed }
   if CurUninstallStep = usPostUninstall then begin
+    DeleteFile(AutostartFile());
     DeleteFile(StartupLnk());
     if (not UninstallSilent()) and (MsgBox('Also delete the panel''s settings and log?', mbConfirmation, MB_YESNO) = IDYES) then begin
       DelTree(ExpandConstant('{userappdata}\vizion1y-keyframes'), True, True, True);

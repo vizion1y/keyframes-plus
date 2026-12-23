@@ -1648,6 +1648,21 @@ def apply_trim(c, m):
         t.SetAttrs({"TOOLNT_EnabledRegion_Start": {1: s}, "TOOLNT_EnabledRegion_End": {1: e if abs(e) >= 1e8 else e + 0.9999}})
 
 
+def mark_changed(c, trims):
+    # Resolve stores a comp only after Fusion reported a change, and a trim is not reported: a trim as the last edit was
+    # missing from the saved project. An input write is reported, so write a tool's comment back unchanged. It has to
+    # come before the trim: an input write right after a trim can be ignored by Resolve, which then stores nothing of
+    # that comp any more until the project is opened again (random, seen in Resolve 21.1.1).
+    for tr in trims:
+        t = c.FindTool(tr["tool"])
+        try:
+            if t is not None:
+                t.SetInput("Comments", t.GetInput("Comments") or "")
+                return
+        except Exception:
+            pass
+
+
 def set_trim(c, m):
     # live preview while dragging: no undo entry (the commit on release records the step)
     c.StartUndo("Keyframes panel trim preview")
@@ -2433,6 +2448,7 @@ def commit(c, m):
         before = None
     c.StartUndo(m.get("name") or "Keyframes")
     try:
+        mark_changed(c, trims)
         for tr in trims:
             apply_trim(c, tr)
         done = set()

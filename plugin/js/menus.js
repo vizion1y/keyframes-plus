@@ -141,7 +141,7 @@ function renderSettings() {
   h += opt('follow', 'Follow playhead');
   h += '<div class="ssec">Window</div>';
   h += opt('hoverFocus', 'Focus follows mouse');
-  h += `<label class="srow" title="Docks whenever Resolve opens"><span>Start with Windows (background)</span><input type="checkbox" id="bgmode" ${bgOn ? 'checked' : ''}></label>`;
+  h += `<label class="srow"><span>Start with Resolve</span><input type="checkbox" id="autostart" ${autoOn ? 'checked' : ''}></label>`;
   h += '<div class="ssec">Updates</div>';
   h += `<div class="srow"><span>Version ${appVer || '–'}</span><span class="slink ${upd.state === 'new' ? 'new' : ''}" id="upd">${updLabel()}</span></div>`;
   h += '<div class="ssec">Shortcuts<span class="sreset" id="kreset">Reset</span></div>';
@@ -162,7 +162,7 @@ function renderSettings() {
   setp.innerHTML = h;
   setp.querySelector('.sbody').scrollTop = st;
 }
-let bgOn = false;
+let autoOn = false;
 // update check: runs by itself once a day and when its link in the settings is clicked (kf.upd keeps the last
 // answer). A newer version shows as a Download link to its release page and a small dot on the gear until that link
 // is clicked.
@@ -190,7 +190,7 @@ window.kf.version().then((v) => {
 });
 function openSettings() {
   closeMenu(); renderSettings(); setp.classList.add('open');
-  window.kf.bgGet().then((v) => { bgOn = !!v; const c = document.getElementById('bgmode'); if (c) c.checked = bgOn; });
+  window.kf.autoGet().then((v) => { autoOn = !!v; const c = document.getElementById('autostart'); if (c) c.checked = autoOn; });
 }
 function closeSettings() { recording = null; setp.classList.remove('open'); }
 $('gear').onclick = () => (setp.classList.contains('open') ? closeSettings() : openSettings());
@@ -219,7 +219,7 @@ setp.addEventListener('input', (e) => {
 });
 setp.addEventListener('change', (e) => {
   const t = e.target;
-  if (t.id === 'bgmode') { window.kf.bgSet(t.checked).then((v) => { bgOn = !!v; t.checked = bgOn; }); return; }
+  if (t.id === 'autostart') { window.kf.autoSet(t.checked).then((v) => { autoOn = !!v; t.checked = autoOn; }); return; }
   if (t.id === 'skin') { UI.skin = t.value; save('ui', UI); applySkin(UI.skin); renderSettings(); return; }
   if (t.id === 'accPick') { setAccent(t.value); return; }
   if (t.id === 'resolveUi') { UI.resolveUi = t.value; save('ui', UI); applySkin(UI.skin); return; }

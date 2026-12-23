@@ -23,7 +23,7 @@ Settings: %APPDATA%\vizion1y-keyframes
 Log: %LOCALAPPDATA%\vizion1y-keyframes\worker.log
 
 UNINSTALL
-Windows Settings > Apps, or delete the plugin folder.
+Windows Settings > Apps, or turn off "Start with Resolve" in the panel's settings and delete the plugin folder.
 
 LICENCES
 LICENSE.txt (MIT) and THIRD-PARTY-NOTICES.txt (koffi, Open Sans).

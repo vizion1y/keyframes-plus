@@ -31,8 +31,9 @@ Resolve does not include Python scripting or Workflow Integrations, which Keyfra
 3. Open the Keyframes view on the Fusion page. Keyframes+ opens over it. It is also in
    Workspace > Workflow Integrations > Keyframes+.
 
-The installer option "Open Keyframes+ automatically whenever Resolve starts" (on by default) keeps the panel
-ready in the background, so it opens with the Keyframes view without going through the Workflow Integrations menu.
+The installer option "Open Keyframes+ automatically whenever Resolve starts" (on by default) lets Resolve
+start the panel, so it opens with the Keyframes view without going through the Workflow Integrations menu. It closes
+together with Resolve. "Start with Resolve" in the panel's settings turns it on or off.
 
 Without the installer: extract the release zip into
 `C:\ProgramData\Blackmagic Design\DaVinci Resolve\Support\Workflow Integration Plugins\` and restart Resolve.
