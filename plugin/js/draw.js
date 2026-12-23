@@ -653,15 +653,26 @@ function startTrim(row, part, x) {
   const g = members[0];
   act = { type: 'trim', part, x0: x, moved: false, members, b0: g.b0, b1: g.b1, ksnap: snapshot(allS), d: 0, selBefore: new Set(sel) };
 }
+// snapping follows the grabbed bar: its edge to the playhead, and to the comp's first / last frame.
+// A moved bar snaps its start to the first frames and its end to the last ones, whichever is nearer.
+function snapTrim(a, raw, d) {
+  let bd = Infinity;
+  const near = (from, to, px) => {
+    if (to == null) return;
+    const dist = Math.abs(from + raw - to) * V.ppf;
+    if (dist < px && dist < bd) { bd = dist; d = to - from; }
+  };
+  const [g0, g1, r0, r1] = M.range;   // global and render range: both are comp edges when they differ
+  near(a.part === 'end' ? a.b1 : a.b0, M.time, 8);
+  if (a.part !== 'end') { near(a.b0, g0, 10); near(a.b0, r0, 10); }
+  if (a.part !== 'start') { near(a.b1, g1, 10); near(a.b1, r1, 10); }
+  return d;
+}
 function moveTrim(x) {
   const a = act;
   let d = Math.round((x - a.x0) / V.ppf);
   if (!a.moved && Math.abs(x - a.x0) < 3) return;
-  // snapping follows the grabbed bar
-  const snapTo = (f) => (UI.snap && Math.abs(xOf(M.time) - xOf(f)) < 8 ? M.time : f);
-  if (a.part === 'start') d = snapTo(a.b0 + d) - a.b0;
-  else if (a.part === 'end') d = snapTo(a.b1 + d) - a.b1;
-  else d = snapTo(a.b0 + d) - a.b0;
+  if (snapOn()) d = snapTrim(a, (x - a.x0) / V.ppf, d);
   // filters cannot reach beyond what their input delivers: limit the offset for the whole group.
   // Not when their source is trimmed in the same drag: then the limit moves along with it.
   for (const m of a.members) if (!m.gen && !m.fedByGroup) {

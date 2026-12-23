@@ -42,7 +42,7 @@ function moveStretch(x) {
   if (e === a.last) return;
   if (!a.moved) { if (Math.abs(x - a.x0) < 3) return; a.moved = true; }
   // with snap, compressing can round two keys onto one frame: stop at the last scale where every key keeps its own frame
-  if (UI.snap) {
+  if (snapOn()) {
     const step = a.edge === 'r' ? 1 : -1;
     while (stretchCollides(a, anchor, (e - anchor) / (edgeT - anchor))) {
       if (e === edgeT) return;
@@ -54,7 +54,7 @@ function moveStretch(x) {
   const sc = (e - anchor) / (edgeT - anchor);
   for (const s of transformFrom(a.orig, a.selOrig, (k) => {
     k.t = anchor + (k.t - anchor) * sc;
-    if (UI.snap) k.t = Math.round(k.t);
+    if (snapOn()) k.t = Math.round(k.t);
     if (k.lt != null) { k.lt *= sc; } if (k.rt != null) { k.rt *= sc; }
     return k;
   })) queueWrite(s);

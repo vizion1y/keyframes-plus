@@ -224,6 +224,8 @@ function syncFusionSelection(clicked) {
   if (tools.length) ask('selectmany', { tools });
 }
 let act = null;                   // current mouse action
+// the Snapping key pressed during a drag flips snapping for that drag only (kept on act, so it ends with it)
+const snapOn = () => UI.snap !== !!(act && act.snapFlip);
 const lastLocal = {};             // spline -> time of last local write
 const resyncNames = new Set();
 let fitted = false;
