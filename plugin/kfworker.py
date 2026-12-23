@@ -1302,7 +1302,39 @@ def dock_info(c, mypids):
 # ---- dock watcher: follows the Keyframes view while Resolve's layout changes (splitter drags, window moves).
 # Runs on its own thread with its own scripting connection, so it never waits behind a Fusion read of the main loop.
 # ~1 ms per check: every 8 ms while something moves, every 50 ms when it has been still for a second.
-DW = {"on": False, "th": None}
+# While the view is closed it waits for it to open ("wait") and reports that at once, so the panel covers Fusion's own
+# view before or just as it is drawn. A view opens by a click or a key: only right after one of those in Resolve it is
+# asked for every ~10 ms, otherwise every 100 ms (250 ms while another program is in front).
+DW = {"on": False, "wait": False, "th": None}
+
+
+class LastInput(object):
+    """tells a click or key press in Resolve from plain mouse movement, without asking Resolve anything"""
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+
+        class LII(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+        self.ct, self.wt, self.u = ctypes, wintypes, ctypes.windll.user32
+        self.lii = LII(ctypes.sizeof(LII), 0)
+        self.pt = wintypes.POINT()
+        self.last = None
+
+    def front(self):
+        pid = self.wt.DWORD()
+        self.u.GetWindowThreadProcessId(self.u.GetForegroundWindow(), self.ct.byref(pid))
+        return pid.value == _win.get("pid")
+
+    def acted(self):
+        self.u.GetLastInputInfo(self.ct.byref(self.lii))
+        self.u.GetCursorPos(self.ct.byref(self.pt))
+        cur = (self.lii.dwTime, (self.pt.x, self.pt.y), bool(self.u.GetAsyncKeyState(1) & 0x8000))
+        was, self.last = self.last, cur
+        if was is None or cur == was:
+            return False
+        return cur[2] != was[2] or (cur[0] != was[0] and cur[1] == was[1])
 
 
 def dock_watch(gen):
@@ -1318,9 +1350,43 @@ def dock_watch(gen):
     t_change = 0.0
     fine = False
     s = 1.0
+    inp = LastInput()
+    t_act = t_ask = t_open = 0.0
+    shown = False
     try:
         while DW["on"] and DW.get("gen") == gen:   # switched off and on quickly: the older thread stops
             t = time.perf_counter()
+            if DW["wait"]:
+                front = inp.front()
+                if inp.acted() and front:
+                    t_act = t
+                burst = t - t_act < 0.5
+                if burst != fine:
+                    fine = burst
+                    (wm.timeBeginPeriod if fine else wm.timeEndPeriod)(1)
+                if not shown and not burst and t - t_ask < (0.1 if front else 0.25):
+                    time.sleep(0.01)   # nothing is asked of Resolve here
+                    continue
+                t_ask = t
+                was = shown
+                try:
+                    if r2 is None:
+                        r2 = dvr.scriptapp("Resolve")
+                    c2 = r2.Fusion().CurrentComp if r2 else None
+                    shown = bool(c2 is not None and c2.IsViewShowing("Keyframes") and r2.GetCurrentPage() == "fusion"
+                                 and not u.IsIconic(_win.get("hwnd") or 0))
+                except Exception:
+                    r2 = c2 = v = None
+                    shown = False
+                    time.sleep(0.5)
+                if not shown:
+                    time.sleep(0.01)
+                    continue
+                if not was:
+                    v = None      # shown again it may be another view object
+                    last = None
+            else:
+                shown = False
             try:
                 if r2 is None:
                     r2 = dvr.scriptapp("Resolve")
@@ -1347,6 +1413,9 @@ def dock_watch(gen):
                             (a["VIEWN_Right"] - a["VIEWN_Left"] + 1) / s, (a["VIEWN_Bottom"] - a["VIEWN_Top"] + 1) / s)
                     # mouse button state: while a splitter / the window is dragged the panel follows the mouse itself
                     # and uses these samples (sent on every poll while held) to correct it and to see the edge stop
+                    if DW["wait"] and t - t_open > 0.25:   # repeated until the panel says it follows the view
+                        t_open = t
+                        out({"id": None, "ev": "open", "rect": {"x": rect[0], "y": rect[1], "w": rect[2], "h": rect[3]}})
                     if rect != last or down != last_down or (down and t - t_change < 1.0):
                         if rect != last:
                             t_change = t
@@ -1368,7 +1437,8 @@ def dock_watch(gen):
             wm.timeEndPeriod(1)
 
 
-def set_dock_watch(on):
+def set_dock_watch(on, wait=False):
+    DW["wait"] = wait
     if on and not DW["on"]:
         DW["on"] = True
         DW["gen"] = DW.get("gen", 0) + 1
@@ -2827,7 +2897,7 @@ def handle(m):
         S.gen.pop(m["old"], None)
         return {"name": new}
     if cmd == "dockwatch":
-        set_dock_watch(bool(m.get("on")))
+        set_dock_watch(bool(m.get("on")), bool(m.get("wait")))
         return {}
     if cmd == "select":
         t = c.FindTool(m["tool"])

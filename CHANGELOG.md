@@ -3,6 +3,7 @@
 ## Unreleased
 
 - The panel now starts and closes together with Resolve; nothing runs in the background while Resolve is closed. "Start with Resolve" in Settings replaces "Start with Windows" and keeps your current choice
+- Opening the Keyframes view shows the panel right away; Fusion's own view no longer shows first for about a quarter of a second
 - Fixed: a trim made in the panel as the last change could be missing after saving and reopening the project
 - Fixed: undo and redo now include trims, also with Ctrl+Z in Resolve itself
 
