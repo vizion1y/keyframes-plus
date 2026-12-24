@@ -37,7 +37,10 @@ function applyTick(r) {
   if (r.range && JSON.stringify(r.range) !== JSON.stringify(M.range)) { M.range = r.range; regCache = null; dirty = true; }
   if (r.markers && JSON.stringify(r.markers) !== JSON.stringify(M.markers)) { M.markers = r.markers; dirty = true; }
   let tlChanged = false;
-  if (r.tl && !(act && act.type === 'trim') && performance.now() - lastTrimLocal > 500 && !pendTrim.size && !trimWriting) { M.tl = r.tl; tlChanged = true; regCache = null; }
+  const tlBusy = (act && act.type === 'trim') || performance.now() - lastTrimLocal <= 500 || pendTrim.size || trimWriting;
+  if (r.tl && !tlBusy) { M.tl = r.tl; tlChanged = true; regCache = null; tlMissed = false; }
+  else if (r.tl) tlMissed = true;      // the worker sends bars only when they change: ask for these again
+  else if (tlMissed && !tlBusy) { tlMissed = false; tlNow = true; }
   const tnow = performance.now();
   if (r.keys) for (const s in r.keys) {
     if ((act && act.type === 'drag' && act.splines.includes(s)) || (lastLocal[s] != null && tnow - lastLocal[s] < 500)) { resyncNames.add(s); continue; }
@@ -93,15 +96,19 @@ function follow() {
 
 // every 30 ms while Resolve or the panel is in use; while nobody touches them (the worker says so) or the panel is not
 // on screen only a few times a second, until the main process reports activity
+let tlMissed = false;
 let msPoll = 0, loopT = null, lastLive = 0;   // lastLive: when Fusion could last have changed
 async function loop() {
   loopT = null;
   let wait = 250;
-  const t0 = performance.now(), askTl = tlNow;
+  const t0 = performance.now(), askTl = tlNow, trimAt = lastTrimLocal;
+  // bars asked for once a trim is completely written are the real ones, no need to wait
+  const settled = askTl && !(act && act.type === 'trim') && !pendTrim.size && !trimWriting && !committing;
   tlNow = false;     // set again while the tick is on its way: the next one asks
   try {
     const r = await ask('tick', { visible: visibleSplines(), timeline: isTL() || tlOnce, search: !!searchQ.trim(), tlNow: askTl, rows: isTL() ? visibleTools() : [], hidden: !panelShown, busy: !!(act || easeAct || writing || committing) });
     if (!r.ok) tlNow = tlNow || askTl;
+    else if (settled && lastTrimLocal === trimAt) lastTrimLocal = -Infinity;
     applyTick(r);
     if (r.ok) {
       if (!r.idle) lastLive = performance.now();
