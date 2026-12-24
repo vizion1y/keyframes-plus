@@ -1977,6 +1977,19 @@ def apply_trim(c, m):
         t.SetAttrs({"TOOLNT_EnabledRegion_Start": {1: s}, "TOOLNT_EnabledRegion_End": {1: e if abs(e) >= 1e8 else e + 0.9999}})
 
 
+def kids_of(c, name):
+    # the tools inside a group or macro, those in nested groups included (modifiers and curves are left to the panel,
+    # which only uses names it has a bar for)
+    out, todo = [], [c.FindTool(name)]
+    while todo:
+        t = todo.pop()
+        for k in ((t.GetChildrenList() or {}) if t is not None else {}).values():
+            out.append(attr(k, "TOOLS_Name"))
+            if attr(k, "TOOLS_RegID") in ("GroupOperator", "MacroOperator"):
+                todo.append(k)
+    return out
+
+
 # Trims and Fusion's undo. Fusion records nothing for a trim: undo passes over it and takes back the edit before it, and
 # Resolve does not store it when saving. So a commit also changes a marker, which Fusion does record: the number of
 # spaces at the end of a tool's End Render Script (blank, so it does nothing). When undo or redo changes the marker,
@@ -2084,11 +2097,12 @@ def trim_sync(c):
         S.tl_sig = None
 
 
-def set_trim(c, m):
+def set_trims(c, writes):
     # live preview while dragging: no undo entry (the commit on release records the step)
     c.StartUndo("Keyframes panel trim preview")
     try:
-        apply_trim(c, m)
+        for m in writes:
+            apply_trim(c, m)
     finally:
         c.EndUndo(False)
     S.tl_sig = None
@@ -3050,9 +3064,10 @@ def handle(m):
             res["renamed"] = dict(S.renamed)
         return res
     if cmd == "settrim":
-        for w in m["writes"]:
-            set_trim(c, w)
+        set_trims(c, m["writes"])
         return res
+    if cmd == "kids":
+        return {"kids": dict((g, kids_of(c, g)) for g in m["groups"])}
     if cmd == "values":
         t = float(m["t"])
         out_ = []

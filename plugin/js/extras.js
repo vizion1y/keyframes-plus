@@ -34,15 +34,21 @@ function zoomToSelection() {
 
 // move whole tools (trims + keys) by a per-tool offset; one undo step
 // stagger = true: filters get a later start (in-point) instead of a shifted range
-function shiftTools(names, offsetOf, label, stagger) {
+async function shiftTools(names, offsetOf, label, stagger) {
+  const comp = M.comp, kids = await readKids(names); if (!kids || M.comp !== comp) return;
   const members = [];
-  names.forEach((n, i) => {
+  dropKids(names, kids).forEach((n, i) => {
     const r = rows.find((x) => x.type === 'tool' && x.tool.name === n && x.tl); if (!r) return;
-    members.push({ r, n, d: offsetOf(i), orig: Object.assign({}, trimOf(r.tl)), splines: splinesOfRow(r) });
+    const [b0, b1] = barOf(r.tl);
+    members.push({ r, row: r, n, name: n, b0, b1, d: offsetOf(i), orig: Object.assign({}, trimOf(r.tl)), splines: splinesOfRow(r) });
   });
-  const allS = members.flatMap((m) => m.splines);
-  if (allS.length && !flagsReady(allS)) { waitFlags(allS).then((ok) => { if (ok) shiftTools(names, offsetOf, label, stagger); }); return; }
+  const linked = linkKids(members, kids);
+  for (const l of linked) l.splines = splinesOfRow(l.row);
+  const allS = members.concat(linked).flatMap((m) => m.splines);
+  if (allS.length && !flagsReady(allS) && !(await waitFlags(allS))) return;
+  if (M.comp !== comp) return;
   const ksnap = snapshot(allS), trims = [];
+  const moveKeys = (m, d) => { for (const s2 of m.splines) { M.keys[s2] = ksnap[s2].map((k) => Object.assign({}, k, { t: k.t + d, f: (k.f || []).slice() })); flagsFromKeys(s2); } };
   for (const m of members) {
     if (!m.d) continue;
     const tr = Object.assign({}, m.orig);
@@ -52,10 +58,17 @@ function shiftTools(names, offsetOf, label, stagger) {
     } else {
       if (tr.gen || Math.abs(tr.s) < 1e8) tr.s += m.d;
       if (tr.gen || Math.abs(tr.e) < 1e8) tr.e += m.d;
+      if (m.free) { if (isOpen(tr.s)) tr.s = m.b0 + m.d; if (isOpen(tr.e)) tr.e = m.b1 + m.d; }
     }
     setLocalTrim(m.r.tl, tr);
     trims.push(trimW(m.n, tr, m.orig));
-    for (const s2 of m.splines) { M.keys[s2] = ksnap[s2].map((k) => Object.assign({}, k, { t: k.t + m.d, f: (k.f || []).slice() })); flagsFromKeys(s2); }
+    moveKeys(m, m.d);
+    for (const l of m.kids) {
+      moveKeys(l, m.d);
+      const lt = stagger ? linkedEdge(l, 'start', tr.s, tr.e) : linkedMove(l, m.d);
+      if (sameTrim(lt, l.orig)) continue;
+      l.cur = lt; keepOwn(l, stagger ? 0 : m.d); setLocalTrim(l.row.tl, lt); trims.push(trimW(l.name, lt, l.orig));
+    }
   }
   redraw();
   if (trims.length) commit(label, ksnap, allS, trims, false);

@@ -537,7 +537,7 @@ function ghostOf(e) {
   const [b0, b1] = barOf(e); if (b1 >= b0) return null;
   if (Math.abs(e.e0) >= 1e8 && Math.abs(e.e1) >= 1e8) return null;
   const [r0, r1] = regionOf(e);
-  const g0 = Math.abs(e.e0) >= 1e8 ? r0 : e.e0, g1 = Math.abs(e.e1) >= 1e8 ? r1 : Math.floor(e.e1);
+  const g0 = Math.abs(e.e0) >= 1e8 ? r0 : Math.floor(e.e0), g1 = Math.abs(e.e1) >= 1e8 ? r1 : Math.floor(e.e1);
   return g1 >= g0 ? [g0, g1] : [g0, g0];
 }
 function drawBar(row, y) {
@@ -548,7 +548,7 @@ function drawBar(row, y) {
     ctx.save(); ctx.setLineDash([4, 3]); ctx.strokeStyle = rowSel.has(rowKey(row)) ? C.ghostSel : C.ghost;
     ctx.strokeRect(x0 + 0.5, top + 0.5, Math.max(4, x1 - x0) - 1, h - 1); ctx.restore();
     ctx.font = FONT_S; ctx.fillStyle = C.ghostText; ctx.textBaseline = 'middle';
-    ctx.fillText('trim outside input (right-click: Reset trim)', x0 + 6, top + h / 2);
+    ctx.fillText(isOff(trimOf(row.tl)) ? 'cut off by its group (right-click: Reset trim)' : 'trim outside input (right-click: Reset trim)', x0 + 6, top + h / 2);
     return;
   }
   let x0 = Math.round(xOf(b0)), x1 = Math.round(xOf(b1 + 1));
@@ -631,27 +631,128 @@ function setLocalTrim(e, tr) {
   if (tr.gen) { e.r0 = tr.s; e.r1 = tr.e + 0.9999; e.gi = tr.s; e.go = tr.e; }
   else { e.e0 = tr.s; e.e1 = Math.abs(tr.e) >= 1e8 ? tr.e : tr.e + 0.9999; }
 }
+// a group that makes its own image: the range Fusion reports for it follows the tools inside a moment later
+function freeRegion(m, tr) {
+  const e = m.row.tl; regCache = null;
+  if (!isOpen(e.r0)) e.r0 = Math.min(m.r0, isOpen(tr.s) ? m.r0 : tr.s);
+  if (!isOpen(e.r1)) e.r1 = Math.max(m.r1, isOpen(tr.e) ? m.r1 : tr.e) + 0.9999;
+}
 // all bars that trim/move together: the grabbed one plus every selected tool row
 function trimGroup(row) {
   const out = [row];
   for (const r of rows) if (r !== row && r.type === 'tool' && r.tl && rowSel.has(rowKey(r)) && rowSel.has(rowKey(row))) out.push(r);
   return out;
 }
-function startTrim(row, part, x) {
-  const members = trimGroup(row).map((r) => {
+
+// ---------------- groups and macros: the bar also controls the tools inside ----------------
+// Fusion ignores a trim on the group itself: the tools after it are connected to the tool inside. So the group's bar
+// passes its changes on: a move shifts every tool inside, an edge cuts the tools that reach past it (they come back when
+// the edge does). A tool inside keeps its own bar and can still be trimmed by itself.
+const isGroup = (e) => !!e && (e.regid === 'GroupOperator' || e.regid === 'MacroOperator');
+const isOpen = (v) => Math.abs(v) >= 1e8;
+const isOff = (t) => t.s > t.e;
+// the tools inside the groups among `names`, nested ones included: { group: [names] }, null when it can't be read
+async function readKids(names) {
+  const groups = names.filter((n) => isGroup(M.tl.find((e) => e.name === n)));
+  if (!groups.length) return {};
+  const r = await ask('kids', { groups, comp: M.comp });
+  if (!r.ok || !r.kids) { showWarn('Reading the group failed: ' + (r.err || 'no answer')); return null; }
+  return r.kids;
+}
+// What a tool's range is without the cuts of its group: comp|tool -> { set: the trim the group's bar left it with,
+// own: the range it had before, +-Infinity for an edge that goes with the group's }. Only used while the tool still has `set`.
+const ownTrims = new Map();
+function linkedOf(e, m) {
+  const orig = Object.assign({}, trimOf(e)), [b0, b1] = barOf(e), mem = ownTrims.get(M.comp + '|' + e.name);
+  let own;
+  if (mem && mem.set.s === orig.s && mem.set.e === orig.e) own = mem.own;
+  else if (isOff(orig)) own = { s: orig.s, e: orig.e };
+  else own = { s: isOpen(orig.s) || b0 === m.b0 ? -Infinity : orig.s, e: isOpen(orig.e) || b1 === m.b1 ? Infinity : orig.e };
+  const tool = M.tools.find((t) => t.name === e.name) || { name: e.name, rows: [] };
+  return { row: { type: 'tool', tool, tl: e }, name: e.name, orig, own, b0, b1, gen: !!e.gen, splines: [], of: m };
+}
+// the tools inside every group of `members`; kids: from readKids
+function linkKids(members, kids) {
+  const out = [], done = new Set(members.map((m) => m.name));
+  for (const m of members) for (const n of kids[m.name] || []) {
+    const e = !done.has(n) && M.tl.find((x) => x.name === n);
+    if (e) { done.add(n); out.push(linkedOf(e, m)); }
+  }
+  // a filter that only gets images from generators in here follows them by itself: an open end can stay open
+  const by = new Map(out.map((l) => [l.name, l]));
+  const rides = (l, seen) => l.gen || (!seen.has(l.name) && l.row.tl.src.length > 0
+    && l.row.tl.src.every((n) => by.has(n) && rides(by.get(n), new Set(seen).add(l.name))));
+  for (const l of out) l.rides = !l.gen && rides(l, new Set());
+  for (const m of members) {
+    m.kids = out.filter((l) => l.of === m);
+    // a group that makes its own image: no input limits it, only what the tools inside can reach
+    m.free = isGroup(m.row.tl) && !(m.row.tl.src || []).length && m.kids.some((l) => l.gen);
+  }
+  return out;
+}
+// the selected tools without those inside a selected group (they follow the group); `keep` stays in any case
+const dropKids = (names, kids, keep) => {
+  const inside = new Set(names.flatMap((n) => kids[n] || []));
+  return names.filter((n) => n === keep || !inside.has(n));
+};
+function linkedMove(l, d) {
+  const t = Object.assign({}, l.orig);
+  if (!d) return t;
+  const bar = !l.gen && !l.rides && l.b1 >= l.b0;
+  if (!isOpen(t.s)) t.s += d; else if (bar) t.s = l.b0 + d;
+  if (!isOpen(t.e)) t.e += d; else if (bar) t.e = l.b1 + d;
+  return t;
+}
+// part: the group's edge that moved; s / e: where the group's edges are now
+function linkedEdge(l, part, s, e) {
+  const t = Object.assign({}, l.orig), off = isOff(l.orig);
+  const stay = (v) => (l.rides || l.row.tl.conn === false) && isOpen(v);
+  if ((part !== 'end' || off) && !stay(l.orig.s)) t.s = Math.max(l.own.s, s);
+  if ((part !== 'start' || off) && !stay(l.orig.e)) t.e = Math.min(l.own.e, e);
+  if (l.gen) {   // its extent needs real frames
+    if (isOpen(t.s)) t.s = M.range[2] != null ? M.range[2] : l.orig.s;
+    if (isOpen(t.e)) t.e = M.range[3] != null ? M.range[3] : l.orig.e;
+  }
+  if (t.s <= t.e) return t;
+  if (off) return Object.assign({}, l.orig);
+  // nothing left. Fusion refuses an end before the start, so the filter gets a range between two frames; a generator
+  // always has at least one frame
+  const at = part === 'start' ? (l.b1 >= l.b0 ? l.b1 : t.e) : (l.b1 >= l.b0 ? l.b0 : t.s);
+  return { s: l.gen ? at : at + 0.5, e: at, gen: l.gen };
+}
+function keepOwn(l, d) {
+  if (!l.cur) return;
+  const own = d ? { s: l.own.s + d, e: l.own.e + d } : l.own;
+  ownTrims.set(M.comp + '|' + l.name, { set: { s: l.cur.s, e: l.cur.e }, own });
+}
+const sameTrim = (a, b) => a.s === b.s && a.e === b.e;
+
+async function startTrim(row, part, x, kids) {
+  if (!kids) {
+    const names = trimGroup(row).map((r) => r.tool.name);
+    if (names.some((n) => isGroup(M.tl.find((e) => e.name === n)))) {
+      kids = await readKids(names);
+      if (!kids || !btnDown || act) return;
+      row = rows.find((r) => rowKey(r) === rowKey(row) && r.tl); if (!row) return;   // the rows were built again meanwhile
+    } else kids = {};
+  }
+  const grab = trimGroup(row), use = new Set(dropKids(grab.map((r) => r.tool.name), kids, row.tool.name));
+  const members = grab.filter((r) => use.has(r.tool.name)).map((r) => {
     const [b0, b1] = barOf(r.tl);
     const ks = part === 'move' ? splinesOfRow(r) : [];
     const gen = !!r.tl.gen;
     const [rr0, rr1] = regionOf(r.tl);
     return { row: r, name: r.tool.name, orig: Object.assign({}, trimOf(r.tl)), b0, b1, splines: ks, gen, r0: rr0, r1: rr1 };
   });
-  const names = new Set(members.map((m) => m.name));
+  const linked = linkKids(members, kids);
+  if (part === 'move') for (const l of linked) l.splines = splinesOfRow(l.row);
+  const all = members.concat(linked), names = new Set(all.map((m) => m.name));
   const fedBy = (e, seen) => (e.src || []).some((n) => { if (names.has(n)) return true; if (seen.has(n)) return false; seen.add(n); const se = M.tl.find((x) => x.name === n); return se ? fedBy(se, seen) : false; });
   for (const m of members) m.fedByGroup = !m.gen && fedBy(m.row.tl, new Set([m.name]));
-  const allS = members.flatMap((m) => m.splines);
-  if (allS.length && !flagsReady(allS)) { whenFlags(allS, () => startTrim(row, part, x)); return; }
+  const allS = all.flatMap((m) => m.splines);
+  if (allS.length && !flagsReady(allS)) { whenFlags(allS, () => startTrim(row, part, x, kids)); return; }
   const g = members[0];
-  act = { type: 'trim', part, x0: x, moved: false, members, b0: g.b0, b1: g.b1, ksnap: snapshot(allS), d: 0, selBefore: new Set(sel) };
+  act = { type: 'trim', part, x0: x, moved: false, members, linked, b0: g.b0, b1: g.b1, ksnap: snapshot(allS), d: 0, selBefore: new Set(sel) };
 }
 // snapping follows the grabbed bar: its edge to the playhead, and to the comp's first / last frame.
 // A moved bar snaps its start to the first frames and its end to the last ones, whichever is nearer.
@@ -670,12 +771,18 @@ function snapTrim(a, raw, d) {
 }
 function moveTrim(x) {
   const a = act;
+  const moveKeys = (m, by) => {
+    for (const s2 of m.splines) {
+      M.keys[s2] = a.ksnap[s2].map((k) => Object.assign({}, k, { t: k.t + by, f: (k.f || []).slice() }));
+      flagsFromKeys(s2); queueWrite(s2);
+    }
+  };
   let d = Math.round((x - a.x0) / V.ppf);
   if (!a.moved && Math.abs(x - a.x0) < 3) return;
   if (snapOn()) d = snapTrim(a, (x - a.x0) / V.ppf, d);
   // filters cannot reach beyond what their input delivers: limit the offset for the whole group.
   // Not when their source is trimmed in the same drag: then the limit moves along with it.
-  for (const m of a.members) if (!m.gen && !m.fedByGroup) {
+  for (const m of a.members) if (!m.gen && !m.fedByGroup && !m.free) {
     if (a.part === 'start') d = Math.max(d, m.r0 - m.b0);
     else if (a.part === 'end') d = Math.min(d, m.r1 - m.b1);
     else { d = Math.max(d, m.r0 - m.b0); d = Math.min(d, m.r1 - m.b1); }
@@ -692,21 +799,36 @@ function moveTrim(x) {
       // only shift limits that exist: an untrimmed tool stays untrimmed, its keys still move
       if (tr.gen || Math.abs(m.orig.s) < 1e8) tr.s = m.orig.s + d;
       if (tr.gen || Math.abs(m.orig.e) < 1e8) tr.e = m.orig.e + d;
-      for (const s2 of m.splines) {
-        M.keys[s2] = a.ksnap[s2].map((k) => Object.assign({}, k, { t: k.t + d, f: (k.f || []).slice() }));
-        flagsFromKeys(s2); queueWrite(s2);
-      }
+      if (m.free && d) { tr.s = isOpen(m.orig.s) ? m.b0 + d : tr.s; tr.e = isOpen(m.orig.e) ? m.b1 + d : tr.e; }
+      moveKeys(m, d);
     }
     setLocalTrim(m.row.tl, tr);
+    if (m.free) freeRegion(m, tr);
     queueTrim(m.name, tr);
     m.cur = tr;
+    for (const l of m.kids || []) {
+      const lt = !d ? Object.assign({}, l.orig) : a.part === 'move' ? linkedMove(l, d) : linkedEdge(l, a.part, tr.s, tr.e);
+      if (a.part === 'move') moveKeys(l, d);
+      if (sameTrim(lt, l.cur || l.orig)) continue;
+      setLocalTrim(l.row.tl, lt); queueTrim(l.name, lt); l.cur = lt;
+    }
   }
   if (a.part === 'move') sel.clear();
   redraw();
 }
+const groupMember = (n) => { const e = M.tl.find((x) => x.name === n); if (!isGroup(e)) return null; const [b0, b1] = barOf(e); return { name: n, row: { tl: e }, b0, b1 }; };
 const trimW = (tool, tr, orig) => ({ tool, s: tr.s, e: tr.e, gen: !!tr.gen, orig: orig ? { s: orig.s, e: orig.e, gen: !!orig.gen } : null });
-function resetTrim(names) {
-  const trims = [];
+async function resetTrim(names) {
+  const comp = M.comp, kids = await readKids(names); if (!kids || M.comp !== comp) return;
+  const trims = [], picked = new Set(names);
+  // tools inside a group: only what the group's bar cut off comes back, their own trims stay
+  for (const n of names) for (const l of linkKids([groupMember(n)].filter(Boolean), kids)) {
+    if (picked.has(l.name)) continue;
+    let t = linkedEdge(l, 'both', -1e9, 1e9);
+    if (isOff(t)) t = { s: -1e9, e: 1e9, gen: false };
+    if (sameTrim(t, l.orig)) continue;
+    picked.add(l.name); l.cur = t; keepOwn(l); setLocalTrim(l.row.tl, t); trims.push(trimW(l.name, t, l.orig));
+  }
   for (const n of names) {
     const e = M.tl.find((x) => x.name === n); if (!e) continue;
     // generators: their own extent back to the render range; others: no enabled region
