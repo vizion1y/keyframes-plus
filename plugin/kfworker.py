@@ -201,6 +201,11 @@ class S:
     t_marks = 0.0
     trims = {}            # comp -> trim steps for undo / redo, see trim_sync (kept across comp switches)
     t_trims = 0.0
+    par = None            # tool name -> the group or macro it sits in, None = not read yet
+    kids_wait = None
+    kids_run = None
+    kids_due = False
+    t_kids = 0.0
     paths = {}            # Path modifier Displacement curves (real name -> True): two rows, see add_mod_rows
 
 
@@ -217,6 +222,7 @@ def reset():
     S.flags_pending = set(); S.flags_wait = None; S.count_sig = None; S.force = True; S.sel = []; S.tl_wait = None; S.gen = {}
     S.warm = None; S.warm_wait = None; S.scan_wait = None; S.sel_wait = None; S.warm_from = 1; S.warm_part = {}
     S.keys_want = {}; S.keys_force = set(); S.keys_wait = None; S.meta_wait = None; S.meta_send = True
+    S.par = None; S.kids_wait = None; S.kids_due = False
     S.spare_wait = None; S.scan = None; S.scan_o = []; S.scan_s = []; S.tl = []; S.tl_run = None; S.cost = {}; S.rr_left = 0; S.tl_sig = None
 
 
@@ -912,6 +918,76 @@ def scan_from(c, lines):
         if n not in S.splines:
             S.sent.pop(n, None); S.flags.pop(n, None)
     S.flags_pending |= set(n for n in S.splines if n not in S.flags)
+
+
+GROUPS = ("GroupOperator", "MacroOperator")
+# which tools sit in which group or macro, from group `from`; without `names` only how many
+KIDS_LUA = r"""
+for i = from, #groups do
+  if i > from and over(budget) then out[#out + 1] = "L\t" .. i break end
+  local g = comp:FindTool(groups[i])
+  local ks = sortedvals(g and g:GetChildrenList())
+  local r = {"K", esc(groups[i])}
+  if names then for _, k in ipairs(ks) do r[#r + 1] = esc(k.Name) end else r[3] = tostring(#ks) end
+  out[#out + 1] = table.concat(r, "\t")
+end
+"""
+
+
+def group_names():
+    return [x["name"] for x in S.tools if x["regid"] in GROUPS]
+
+
+def par_apply():
+    par = S.par or {}
+    for x in S.tools:
+        x["par"] = par.get(x["name"])
+
+
+def kids_ask(c, t, run):
+    head = "local groups, from, budget, names = {%s}, %d, %d, %s\n" % (
+        ",".join(json.dumps(n, ensure_ascii=False) for n in run["groups"]), run["from"], SLICE_MS, "true" if run["full"] else "false")
+    S.kids_run = run
+    S.kids_wait = (lua_request(c, "kids", head + KIDS_LUA), t)
+
+
+def kids_tick(c, t, res):
+    # read after every new structure. While the panel is in use the number of tools in each group is looked at now and
+    # then: a tool can be dragged into or out of a group without a change in the number of tools of the comp
+    if S.kids_wait is not None:
+        lines = lua_collect("kids", S.kids_wait[0])
+        if lines is None and t - S.kids_wait[1] < 3.0:
+            return
+        S.kids_wait = None
+        run, more = S.kids_run, None
+        for ln in lines or []:
+            p = ln.split("\t")
+            if p[0] == "K":
+                run["got"][p[1]] = p[2:]
+            elif p[0] == "L":
+                more = int(p[1])
+        if more is not None and not S.kids_due:
+            run["from"] = more
+            kids_ask(c, t, run)
+            return
+        if lines is not None and not run["full"]:
+            S.kids_due = S.kids_due or any(str(sum(1 for v in (S.par or {}).values() if v == g)) != k[0] for g, k in run["got"].items())
+        elif S.par is None or (lines is not None and more is None):
+            par = dict((n, g) for g, ks in run["got"].items() for n in ks)
+            if par != S.par:
+                S.par = par
+                par_apply()
+                res["struct"] = S.tools
+    if not S.tools or S.scan_wait is not None:
+        return
+    if S.kids_due or not (res["idle"] or S.playing) and t - S.t_kids > 5.0:
+        S.t_kids = t
+        full, S.kids_due = S.kids_due or S.par is None, False
+        names = group_names()
+        if names:
+            kids_ask(c, t, {"groups": names, "from": 1, "full": full, "got": {}})
+        elif S.par is None:
+            S.par = {}
 
 
 def scan_slow(c):
@@ -1895,7 +1971,10 @@ def tick(m, res):
         S.scan = None
         scan_start(c, t)
     elif S.scan_wait is not None and scan_tick(c, t):
-        res["struct"] = S.tools
+        S.kids_due = True
+        par_apply()
+        if S.par is not None or not group_names():      # a comp's first list waits for its groups, or it would jump
+            res["struct"] = S.tools
         S.t_tl = 0.0             # the bars of new tools right away
         fresh = [n for n in S.splines if n not in S.sent]
         if fresh:
@@ -1951,6 +2030,7 @@ def tick(m, res):
         except Exception:
             pass
     keys_tick(c, t, res)
+    kids_tick(c, t, res)
     tl_tick(c, m, t, res)
     spare_tick(c, m, t)
     warm_tick(c, m, t, res)
@@ -1960,7 +2040,7 @@ def tick(m, res):
     if any(k in res for k in ("struct", "keys", "sel", "tl")):
         S.t_change = t
     # an answer from Fusion is still due: the panel looks again right away instead of at the next slow check
-    res["due"] = any(x is not None for x in (S.sel_wait, S.scan_wait, S.keys_wait, S.meta_wait, S.tl_wait, S.flags_wait, S.warm_wait, S.spare_wait)) \
+    res["due"] = any(x is not None for x in (S.sel_wait, S.scan_wait, S.keys_wait, S.meta_wait, S.tl_wait, S.flags_wait, S.warm_wait, S.spare_wait, S.kids_wait)) \
         or bool(S.keys_want or S.flags_pending)
 
 
@@ -1985,7 +2065,7 @@ def kids_of(c, name):
         t = todo.pop()
         for k in ((t.GetChildrenList() or {}) if t is not None else {}).values():
             out.append(attr(k, "TOOLS_Name"))
-            if attr(k, "TOOLS_RegID") in ("GroupOperator", "MacroOperator"):
+            if attr(k, "TOOLS_RegID") in GROUPS:
                 todo.append(k)
     return out
 

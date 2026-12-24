@@ -265,7 +265,7 @@ async function edit(name, fn, names) {
 // If any of them is closed they all open, otherwise they all close.
 function toggleExpand(all) {
   let names = all ? [] : [...new Set(rows.filter((r) => rowSel.has(rowKey(r))).map((r) => r.tool.name))];
-  if (!names.length) names = rows.filter((r) => r.type === 'tool').map((r) => r.tool.name);
+  if (!names.length) names = withKids(rows.filter((r) => r.type === 'tool').map((r) => r.tool.name));
   if (!names.length) return;
   const open = names.some((n) => !expanded[n]);
   for (const n of names) expanded[n] = open;

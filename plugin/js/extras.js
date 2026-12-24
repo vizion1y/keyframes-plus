@@ -149,8 +149,9 @@ function startRename(row) {
   row = rows[i];
   renRow = row;
   const r = cv.getBoundingClientRect();
-  renEl.style.left = (r.left - OX + NAME_X() - 2) + 'px'; renEl.style.top = (r.top - OY + yOfRow(i) + 2) + 'px';
-  renEl.style.width = (V.LW - NAME_X() - 4 - NAV_W) + 'px'; renEl.style.height = (V.ROW - 4) + 'px';
+  const nx = NAME_X() + indentOf(row);
+  renEl.style.left = (r.left - OX + nx - 2) + 'px'; renEl.style.top = (r.top - OY + yOfRow(i) + 2) + 'px';
+  renEl.style.width = (V.LW - nx - 4 - NAV_W) + 'px'; renEl.style.height = (V.ROW - 4) + 'px';
   renEl.value = row.tool.name; renEl.hidden = false; renEl.focus(); renEl.select();
 }
 async function doRename(oldName, newName) {

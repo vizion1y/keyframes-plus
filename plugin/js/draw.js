@@ -234,21 +234,22 @@ function draw() {
     if (rs && C.selBar) { ctx.fillStyle = C.accent; ctx.fillRect(0, y, 2, V.ROW); }
     if (dim) ctx.globalAlpha = C.dimAlpha || 0.45;
     ctx.font = FONT; ctx.textBaseline = 'middle';
+    const ind = indentOf(row), nameX = NAME_X() + ind, ctrlX = CTRL_X() + ind;
     if (row.type === 'tool') {
       if (row.canOpen) {
         ctx.fillStyle = C.nameDim; ctx.beginPath();
-        if (expanded[row.tool.name]) { ctx.moveTo(10, cy - 2); ctx.lineTo(18, cy - 2); ctx.lineTo(14, cy + 3); }
-        else { ctx.moveTo(12, cy - 4); ctx.lineTo(17, cy); ctx.lineTo(12, cy + 4); }
+        if (expanded[row.tool.name]) { ctx.moveTo(ind + 10, cy - 2); ctx.lineTo(ind + 18, cy - 2); ctx.lineTo(ind + 14, cy + 3); }
+        else { ctx.moveTo(ind + 12, cy - 4); ctx.lineTo(ind + 17, cy); ctx.lineTo(ind + 12, cy + 4); }
         ctx.closePath(); ctx.fill();
       }
-      if (C.toolTile) { const nc = nodeColOf(row.tool); if (nc) { ctx.fillStyle = nc; ctx.beginPath(); ctx.roundRect(26, cy - 4, 8, 8, 2); ctx.fill(); } }
+      if (C.toolTile) { const nc = nodeColOf(row.tool); if (nc) { ctx.fillStyle = nc; ctx.beginPath(); ctx.roundRect(ind + 26, cy - 4, 8, 8, 2); ctx.fill(); } }
       ctx.fillStyle = shy.has(row.tool.name) ? C.shy : isSel ? C.nameSel : C.name;
       ctx.font = shy.has(row.tool.name) ? 'italic ' + FONT : C.toolBold ? FONT_B : FONT;
-      clipText(row.tool.name, NAME_X(), cy, V.LW - NAME_X() - 6 - navRoom(row));
+      clipText(row.tool.name, nameX, cy, V.LW - nameX - 6 - navRoom(row));
       ctx.font = FONT;
     } else {
       const r = row.r;
-      if (C.indentGuides && !row.flat) { const nc = C.guideByNode && nodeColOf(row.tool); ctx.fillStyle = nc ? rgbaOf(nc, 0.45) : 'rgba(255,255,255,0.08)'; ctx.fillRect(14, y, 1, V.ROW); }
+      if (C.indentGuides && !row.flat) { const nc = C.guideByNode && nodeColOf(row.tool); ctx.fillStyle = nc ? rgbaOf(nc, 0.45) : 'rgba(255,255,255,0.08)'; ctx.fillRect(ind + 14, y, 1, V.ROW); }
       ctx.fillStyle = C.nameDim;
       const hid = ctlHidden(row.tool, r);
       if (hid) { ctx.globalAlpha = 0.45; ctx.font = 'italic ' + FONT; }
@@ -258,15 +259,15 @@ function draw() {
         ctx.fillStyle = rowSel.has(rowKey(row)) ? C.nameSel : C.name;
         clipText(r.label + (r.via && !r.path ? ' › ' + r.sub : ''), 10 + w, cy, V.LW - 16 - w - navRoom(row));
         if (r.kind === 'expr') drawExtraTrack(row, y, cy);
-      } else if (r.kind === 'static') { ctx.fillStyle = C.static; clipText(r.label, CTRL_X(), cy, V.LW - CTRL_X() - 6 - navRoom(row)); }
+      } else if (r.kind === 'static') { ctx.fillStyle = C.static; clipText(r.label, ctrlX, cy, V.LW - ctrlX - 6 - navRoom(row)); }
       else if (r.kind === 'expr' || r.kind === 'mod') {
-        clipText(r.label, CTRL_X(), cy, V.LW - CTRL_X() - 6 - navRoom(row));
+        clipText(r.label, ctrlX, cy, V.LW - ctrlX - 6 - navRoom(row));
         drawExtraTrack(row, y, cy);
       } else if (r.via) {
-        clipText(r.label, CTRL_X(), cy, V.LW - CTRL_X() - 6 - navRoom(row));
+        clipText(r.label, ctrlX, cy, V.LW - ctrlX - 6 - navRoom(row));
         const w = ctx.measureText(r.label).width;
-        ctx.fillStyle = C.via; clipText((r.path ? '' : ' › ' + r.sub) + '  (' + r.via + ')', CTRL_X() + w, cy, V.LW - CTRL_X() - 6 - w - navRoom(row));
-      } else clipText(r.label, CTRL_X(), cy, V.LW - CTRL_X() - 6 - navRoom(row));
+        ctx.fillStyle = C.via; clipText((r.path ? '' : ' › ' + r.sub) + '  (' + r.via + ')', ctrlX + w, cy, V.LW - ctrlX - 6 - w - navRoom(row));
+      } else clipText(r.label, ctrlX, cy, V.LW - ctrlX - 6 - navRoom(row));
       if (hid) { ctx.globalAlpha = dim ? C.dimAlpha || 0.45 : 1; ctx.font = FONT; }
     }
     drawNav(row, cy, i);

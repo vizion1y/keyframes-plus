@@ -72,7 +72,7 @@ cv.addEventListener('contextmenu', (e) => {
     }
     items.push({ label: 'Animated controls only', key: keyLabel('reveal'), on: !!reveal, fn: () => ACTIONS.reveal() });
     items.push('-');
-    items.push({ label: 'Expand all', fn: () => { for (const t of M.tools) if (t.rows.length) expanded[t.name] = true; save('expanded', expanded); buildRows(); redraw(); } });
+    items.push({ label: 'Expand all', fn: () => { const kids = kidsIn(M.tools); for (const t of M.tools) if (t.rows.length || kids.has(t.name)) expanded[t.name] = true; save('expanded', expanded); buildRows(); redraw(); } });
     items.push({ label: 'Collapse all', fn: () => { for (const t of M.tools) expanded[t.name] = false; save('expanded', expanded); buildRows(); redraw(); } });
     openCtx(items, e.clientX, e.clientY); return;
   }

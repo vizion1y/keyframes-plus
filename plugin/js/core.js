@@ -310,6 +310,21 @@ function buildRows() {
     if (ck) { const i = rows.findIndex((r) => rowKey(r) === ck); rowCur = i >= 0 ? i : null; }
   }
 }
+// the tools directly inside each group or macro of the list: name -> tools
+function kidsIn(list) {
+  const out = new Map(), names = new Set(list.map((t) => t.name));
+  for (const t of list) if (t.par && t.par !== t.name && names.has(t.par)) { if (!out.has(t.par)) out.set(t.par, []); out.get(t.par).push(t); }
+  return out;
+}
+const hasSel = (tool, kids) => M.sel.includes(tool.name) || (kids.get(tool.name) || []).some((t) => hasSel(t, kids));
+// these tools plus everything inside the groups among them
+function withKids(names) {
+  const kids = kidsIn(M.tools), out = new Set();
+  const add = (n) => { if (out.has(n)) return; out.add(n); for (const t of kids.get(n) || []) add(t.name); };
+  names.forEach(add);
+  return [...out];
+}
+const indentOf = (row) => (row.depth || 0) * 14;
 function buildRowsInner() {
   rows = [];
   const q = searchQ.trim().toLowerCase();
@@ -334,20 +349,35 @@ function buildRowsInner() {
     updateFilterNote();
     return;
   }
-  for (const tool of list) {
+  const kids = kidsIn(list);
+  // a group or macro opens to the tools inside it, like in Fusion's own view (a search lists its hits without them)
+  const add = (tool, depth, inSel) => {
+    if (shy.has(tool.name) && !UI.showShy) return;
+    const own = kids.get(tool.name) || [];
+    inSel = inSel || !UI.onlySel || M.sel.includes(tool.name);
+    const tl = isTL() ? tlBy[tool.name] : undefined;
+    // "only selected tools": a group around a selected tool shows above it, without its other tools
+    if (!inSel) {
+      if (!own.some((t) => hasSel(t, kids))) return;
+      rows.push({ type: 'tool', tool, tl, depth, open: false, canOpen: false });
+      for (const t of own) add(t, depth + 1, false);
+      return;
+    }
+    const ctrls = expanded[tool.name] ? ctrlRowsFor(tool, '') : [];
+    const some = own.some((t) => UI.showShy || !shy.has(t.name));
+    rows.push({ type: 'tool', tool, tl, depth, open: ctrls.length > 0, canOpen: some || canOpen(tool, ctrls) });   // open: its control rows follow (no arrows on the tool row then)
+    for (const c2 of ctrls) { c2.depth = depth; rows.push(c2); }
+    if (expanded[tool.name]) for (const t of own) add(t, depth + 1, true);
+  };
+  if (!q) { const inside = new Set([...kids.values()].flat()); for (const tool of list) if (!inside.has(tool)) add(tool, 0, false); }
+  else for (const tool of list) {
     if (UI.onlySel && !M.sel.includes(tool.name)) continue;
     if (shy.has(tool.name) && !UI.showShy) continue;
     const tl = isTL() ? tlBy[tool.name] : undefined;
-    if (q) {
-      const nameHit = tool.name.toLowerCase().includes(q);
-      const ctrls = ctrlRowsFor(tool, nameHit ? '' : q);
-      if (!nameHit && !ctrls.length) continue;
-      rows.push({ type: 'tool', tool, tl, open: ctrls.length > 0, canOpen: canOpen(tool, ctrls) });
-      for (const c2 of ctrls) rows.push(c2);
-      continue;
-    }
-    const ctrls = expanded[tool.name] ? ctrlRowsFor(tool, '') : [];
-    rows.push({ type: 'tool', tool, tl, open: ctrls.length > 0, canOpen: canOpen(tool, ctrls) });   // open: its control rows follow (no arrows on the tool row then)
+    const nameHit = tool.name.toLowerCase().includes(q);
+    const ctrls = ctrlRowsFor(tool, nameHit ? '' : q);
+    if (!nameHit && !ctrls.length) continue;
+    rows.push({ type: 'tool', tool, tl, open: ctrls.length > 0, canOpen: canOpen(tool, ctrls) });
     for (const c2 of ctrls) rows.push(c2);
   }
   pruneSel();
