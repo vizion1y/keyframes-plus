@@ -819,6 +819,18 @@ function moveTrim(x) {
 }
 const groupMember = (n) => { const e = M.tl.find((x) => x.name === n); if (!isGroup(e)) return null; const [b0, b1] = barOf(e); return { name: n, row: { tl: e }, b0, b1 }; };
 const trimW = (tool, tr, orig) => ({ tool, s: tr.s, e: tr.e, gen: !!tr.gen, orig: orig ? { s: orig.s, e: orig.e, gen: !!orig.gen } : null });
+// how far a tool may reach inside the groups around it, leaving out the groups in `skip`
+function groupLimits(name, skip) {
+  let s = -1e9, e = 1e9;
+  const seen = new Set();
+  for (let t = M.tools.find((x) => x.name === name); t && t.par && !seen.has(t.par); t = M.tools.find((x) => x.name === t.par)) {
+    seen.add(t.par);
+    const g = !skip.has(t.par) && M.tl.find((x) => x.name === t.par); if (!g) continue;
+    const tr = trimOf(g); if (isOff(tr)) continue;
+    s = Math.max(s, tr.s); e = Math.min(e, tr.e);
+  }
+  return s <= e ? { s, e } : { s: -1e9, e: 1e9 };
+}
 async function resetTrim(names) {
   const comp = M.comp, kids = await readKids(names); if (!kids || M.comp !== comp) return;
   const trims = [], picked = new Set(names);
@@ -832,10 +844,11 @@ async function resetTrim(names) {
   }
   for (const n of names) {
     const e = M.tl.find((x) => x.name === n); if (!e) continue;
-    // generators: their own extent back to the render range; others: no enabled region
-    const before = trimOf(e);
-    const after = e.gen ? { s: M.range[2], e: M.range[3], gen: true } : { s: -1e9, e: 1e9, gen: false };
-    if (e.gen ? (M.range[2] == null || (before.s === after.s && before.e === after.e)) : (Math.abs(before.s) >= 1e8 && Math.abs(before.e) >= 1e8)) continue;
+    // generators: their own extent back to the render range; others: no enabled region. Inside a group: as long as its bar
+    const before = trimOf(e), lim = groupLimits(n, picked);
+    if (e.gen && M.range[2] == null) continue;
+    const after = e.gen ? { s: Math.max(M.range[2], lim.s), e: Math.min(M.range[3], lim.e), gen: true } : { s: lim.s, e: lim.e, gen: false };
+    if (after.s > after.e || sameTrim(before, after) || (!e.gen && isOpen(before.s) && isOpen(before.e))) continue;
     setLocalTrim(e, after); trims.push(trimW(n, after, before));
   }
   redraw();

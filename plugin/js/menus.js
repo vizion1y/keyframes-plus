@@ -77,7 +77,8 @@ cv.addEventListener('contextmenu', (e) => {
     openCtx(items, e.clientX, e.clientY); return;
   }
   // right-click on a key that is not selected selects it (like a normal click)
-  if (isTL() && row && row.type === 'tool' && row.tl && barHit(row, x)) {
+  // a row that only shows the hint about its trim has no bar to hit: its whole track counts
+  if (isTL() && row && row.type === 'tool' && row.tl && (barHit(row, x) || (ghostOf(row.tl) && !hitKey(x, y)))) {
     if (!rowSel.has(rowKey(row))) { rowSel = new Set([rowKey(row)]); rowAnchor = ri; redraw(); }
     const names = shownSel().filter((k) => k.startsWith('tool:')).map((k) => k.slice(5));
     openCtx([{ label: 'Reset trim', fn: () => resetTrim(names) },
