@@ -163,7 +163,7 @@ class S:
     tl_sig = None
     gen = {}              # tool name -> has GlobalIn/GlobalOut (generator extent)
     cats = {}             # RegID -> registry category (Generator, Transform, Mask, ...)
-    reqimg = {}           # RegID -> ids of required image inputs
+    reqimg = {}           # RegID (macros and groups: "RegID#tool name") -> ids of required image inputs
     scan_wait = None      # pending structure read: (token, asked at)
     scan = None           # the structure read under way, see scan_start
     scan_sig = None       # tool / curve count and last names (see META_LUA) of the last structure read
@@ -212,6 +212,7 @@ def real_of(n):
 
 
 def reset():
+    S.reqimg = dict((k, v) for k, v in S.reqimg.items() if "#" not in k)   # macros and groups belong to their comp
     S.comp = None; S.comp_name = None; S.tools = []; S.splines = {}; S.sent = {}; S.flags = {}; S.paths = {}; S.renamed = {}
     S.flags_pending = set(); S.flags_wait = None; S.count_sig = None; S.force = True; S.sel = []; S.tl_wait = None; S.gen = {}
     S.warm = None; S.warm_wait = None; S.scan_wait = None; S.sel_wait = None; S.warm_from = 1; S.warm_part = {}
@@ -334,8 +335,10 @@ if f then f:write(table.concat(out, "\n")) f:close() os.remove("%s") os.rename("
 LUA_HEAD = r"""
 local out = {}
 local t0__ = os.clock()
-local function over(ms) return (os.clock() - t0__) * 1000 > ms end
 local function esc(v) return (tostring(v == nil and "" or v):gsub("[\t\r\n]", " ")) end
+-- which cache entry holds a tool's required image inputs: one per tool type, but macros and groups each have their own
+local function reqkey(rid, n) if rid == "MacroOperator" or rid == "GroupOperator" then return rid .. "#" .. esc(n) end return rid end
+local function over(ms) return (os.clock() - t0__) * 1000 > ms end
 local function n1(v) if type(v) == "table" then v = v[1] end if v == nil then return "" end return string.format("%.10g", v) end
 local function sortedvals(tbl) local ks = {} for k in pairs(tbl or {}) do ks[#ks + 1] = k end table.sort(ks) local r = {} for _, k in ipairs(ks) do r[#r + 1] = tbl[k] end return r end
 """
@@ -536,6 +539,9 @@ def scan_tick(c, t):
         S.count_sig = r["sig"]
     new = r["o"] != S.scan_o or r["s"] != S.scan_s
     S.scan_o, S.scan_s = r["o"], r["s"]
+    if new:      # a macro or group that is gone: another one can get its name
+        names = set(ln.split("\t")[1] for ln in S.scan_o)
+        S.reqimg = dict((k, v) for k, v in S.reqimg.items() if "#" not in k or k.split("#", 1)[1] in names)
     scan_from(c, S.scan_o + S.scan_s)
     return new
 
@@ -553,6 +559,7 @@ for i = from, #list do
   local a = t:GetAttrs()
   if a.TOOLB_Visible ~= false then
     local rid = a.TOOLS_RegID
+    local key = reqkey(rid, a.TOOLS_Name)
     local gen = gens[a.TOOLS_Name]
     if gen == nil then gen = t.GlobalOut ~= nil out[#out + 1] = "G\t" .. esc(a.TOOLS_Name) .. "\t" .. (gen and "1" or "0") end
     local tile = "-"
@@ -560,16 +567,16 @@ for i = from, #list do
     if type(tc) == "table" and tc.R then tile = n1(tc.R) .. "," .. n1(tc.G) .. "," .. n1(tc.B) end
     local conn, srcs = "-", {}
     if not gen then
-      if not req[rid] then
-        req[rid] = {}
+      if not req[key] then
+        req[key] = {}
         for _, i in ipairs(sortedvals(t:GetInputList())) do
           local ia = i:GetAttrs()
-          if ia.INPS_DataType == "Image" and ia.INPB_Required then req[rid][#req[rid] + 1] = ia.INPS_ID end
+          if ia.INPS_DataType == "Image" and ia.INPB_Required then req[key][#req[key] + 1] = ia.INPS_ID end
         end
-        out[#out + 1] = "R\t" .. esc(rid) .. "\t" .. table.concat(req[rid], ",")
+        out[#out + 1] = "R\t" .. key .. "\t" .. table.concat(req[key], ",")
       end
       conn = "1"
-      for _, iid in ipairs(req[rid]) do
+      for _, iid in ipairs(req[key]) do
         local inp = t[iid]
         local o = inp and inp:GetConnectedOutput()
         if o then srcs[#srcs + 1] = esc(o:GetTool():GetAttrs().TOOLS_Name) else conn = "0" end
@@ -601,7 +608,8 @@ if from then
       local n, rid = a.TOOLS_Name, a.TOOLS_RegID
       local gen = gens[n]
       if gen == nil then gen = t.GlobalOut ~= nil out[#out + 1] = "G\t" .. esc(n) .. "\t" .. (gen and "1" or "0") end
-      if not gen and not req[rid] and not seen[rid] then seen[rid] = true out[#out + 1] = "U\t" .. esc(rid) .. "\t" .. esc(n) end
+      local key = reqkey(rid, n)
+      if not gen and not req[key] and not seen[key] then seen[key] = true out[#out + 1] = "U\t" .. key .. "\t" .. esc(n) end
     end
   end
 else
