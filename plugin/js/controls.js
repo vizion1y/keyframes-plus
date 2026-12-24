@@ -56,25 +56,25 @@ setInterval(async () => {
       }
     }
     // read again only when something could have changed since: a list costs Fusion ~0.4 ms per control
-    const now = performance.now(), need = [], old = (n) => now - INP[n].at > 4000 && lastLive > INP[n].at;
+    const now = performance.now(), need = [], known = (n) => INP[n] && !INP[n].stale, old = (n) => now - INP[n].at > 4000 && lastLive > INP[n].at;
     const i0 = Math.max(0, Math.floor(V.y0 / V.ROW)), i1 = Math.min(rows.length, i0 + Math.ceil(H / V.ROW) + 1);
     for (let i = i0; i < i1; i++) {
       const row = rows[i]; if (row.type !== 'tool') continue;
       const n = row.tool.name;
       // a collapsed tool without animated controls: read its inputs once, so its arrow shows only if it has something to open
-      if (!(expanded[n] || q)) { if (!row.canOpen && !INP[n]) need.push(n); continue; }
-      if (!INP[n] || old(n)) need.push(n);
+      if (!(expanded[n] || q)) { if (!known(n) && (!row.canOpen || (INP[n] && !(row.tool.rows || []).length))) need.push(n); continue; }
+      if (!known(n) || old(n)) need.push(n);
     }
     // U list: no tool rows on screen, read the listed tools (an expression hides a control there)
-    if (reveal && !q) for (const t of M.tools) { if (need.length >= 2) break; if (inReveal(t.name) && t.rows.length && (!INP[t.name] || old(t.name))) need.push(t.name); }
+    if (reveal && !q) for (const t of M.tools) { if (need.length >= 2) break; if (inReveal(t.name) && t.rows.length && (!known(t.name) || old(t.name))) need.push(t.name); }
     // while searching, also read tools that are not on screen (their own controls, user controls included)
-    if (!need.length && q) for (const e of M.tl) if (!INP[e.name]) { need.push(e.name); if (need.length >= 2) break; }
+    if (!need.length && q) for (const e of M.tl) if (!known(e.name)) { need.push(e.name); if (need.length >= 2) break; }
     if (!need.length) return;
-    const batch = need.slice(0, 2), again = batch.every((n) => INP[n]);
+    const batch = need.slice(0, 2), again = batch.every(known);
     const r = await ask('inputs', { tools: batch });
     inpNext = performance.now() + (performance.now() - now) * (again ? 9 : 1);
     if (r.ok) for (const t of r.tools) INP[t.name] = { at: performance.now(), inputs: t.inputs };
-    for (const n of batch) if (!INP[n]) INP[n] = { at: performance.now(), inputs: [] };
+    for (const n of batch) if (!known(n)) INP[n] = { at: performance.now(), inputs: [] };
     buildRows(); redraw();
   } finally { inpBusy = false; }
 }, 200);

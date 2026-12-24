@@ -514,7 +514,8 @@ function regionOf(e, seen) {
     r = [-Infinity, Infinity];
     for (const n of e.src) {
       const se = M.tl.find((x) => x.name === n);
-      const sr = se && !seen.has(n) ? regionOf(se, seen) : [e.r0, Math.floor(e.r1)];
+      // one source can be reached over several paths: `seen` alone would take it for a loop and use Fusion's older range
+      const sr = regCache[n] || (se && !seen.has(n) ? regionOf(se, seen) : [e.r0, Math.floor(e.r1)]);
       r = [Math.max(r[0], sr[0]), Math.min(r[1], sr[1])];
     }
   } else r = [e.r0, Math.floor(e.r1)];
@@ -638,6 +639,15 @@ function freeRegion(m, tr) {
   if (!isOpen(e.r0)) e.r0 = Math.min(m.r0, isOpen(tr.s) ? m.r0 : tr.s);
   if (!isOpen(e.r1)) e.r1 = Math.max(m.r1, isOpen(tr.e) ? m.r1 : tr.e) + 0.9999;
 }
+// a linked tool whose sources aren't known here (3D and material tools: only images are followed): its range in Fusion
+// is from before the drag, so it goes along until Fusion's own one is read again
+function linkedRegion(l, part, d, tr) {
+  const e = l.row.tl; if (l.gen || (e.src || []).length) return;
+  const [r0, r1] = l.raw; e.r0 = r0; e.r1 = r1; regCache = null;
+  if (!d) return;
+  if (!isOpen(r0)) { if (part === 'move') e.r0 = Math.min(r0, r0 + d); else if (part === 'start' && l.b0 === l.of.b0) e.r0 = Math.min(r0, tr.s); }
+  if (!isOpen(r1)) { if (part === 'move') e.r1 = Math.max(r1, r1 + d); else if (part === 'end' && l.b1 === l.of.b1) e.r1 = Math.max(r1, tr.e + 0.9999); }
+}
 // all bars that trim/move together: the grabbed one plus every selected tool row
 function trimGroup(row) {
   const out = [row];
@@ -670,7 +680,7 @@ function linkedOf(e, m) {
   else if (isOff(orig)) own = { s: orig.s, e: orig.e };
   else own = { s: isOpen(orig.s) || b0 === m.b0 ? -Infinity : orig.s, e: isOpen(orig.e) || b1 === m.b1 ? Infinity : orig.e };
   const tool = M.tools.find((t) => t.name === e.name) || { name: e.name, rows: [] };
-  return { row: { type: 'tool', tool, tl: e }, name: e.name, orig, own, b0, b1, gen: !!e.gen, splines: [], of: m };
+  return { row: { type: 'tool', tool, tl: e }, name: e.name, orig, own, b0, b1, raw: [e.r0, e.r1], gen: !!e.gen, splines: [], of: m };
 }
 // the tools inside every group of `members`; kids: from readKids
 function linkKids(members, kids) {
@@ -766,6 +776,15 @@ function snapTrim(a, raw, d) {
   if (a.part !== 'start') { near(a.b1, g1, 10); near(a.b1, r1, 10); }
   return d;
 }
+// a moved bar. Only limits that exist shift: an untrimmed tool stays untrimmed, its keys still move. A bar trimmed on
+// one side only moves as a whole, like in Resolve: its open side is set too, unless it is back at the end of its input
+function movedTrim(m, tr, d) {
+  if (tr.gen || !isOpen(m.orig.s)) tr.s = m.orig.s + d;
+  if (tr.gen || !isOpen(m.orig.e)) tr.e = m.orig.e + d;
+  if (tr.gen || !d || m.fedByGroup || isOpen(m.orig.s) === isOpen(m.orig.e) || !(m.b1 >= m.b0)) return;
+  if (isOpen(m.orig.s) && m.b0 + d > m.r0) tr.s = m.b0 + d;
+  if (isOpen(m.orig.e) && m.b1 + d < m.r1) tr.e = m.b1 + d;
+}
 function moveTrim(x) {
   const a = act;
   const moveKeys = (m, by) => {
@@ -793,9 +812,7 @@ function moveTrim(x) {
     if (a.part === 'start') tr.s = Math.min(m.b0 + d, m.b1);
     else if (a.part === 'end') tr.e = Math.max(m.b1 + d, m.b0);
     else {
-      // only shift limits that exist: an untrimmed tool stays untrimmed, its keys still move
-      if (tr.gen || Math.abs(m.orig.s) < 1e8) tr.s = m.orig.s + d;
-      if (tr.gen || Math.abs(m.orig.e) < 1e8) tr.e = m.orig.e + d;
+      movedTrim(m, tr, d);
       if (m.free && d) { tr.s = isOpen(m.orig.s) ? m.b0 + d : tr.s; tr.e = isOpen(m.orig.e) ? m.b1 + d : tr.e; }
       moveKeys(m, d);
     }
@@ -806,6 +823,7 @@ function moveTrim(x) {
     for (const l of m.kids || []) {
       const lt = !d ? Object.assign({}, l.orig) : a.part === 'move' ? linkedMove(l, d) : linkedEdge(l, a.part, tr.s, tr.e);
       if (a.part === 'move') moveKeys(l, d);
+      linkedRegion(l, a.part, d, lt);
       if (sameTrim(lt, l.cur || l.orig)) continue;
       setLocalTrim(l.row.tl, lt); queueTrim(l.name, lt); l.cur = lt;
     }

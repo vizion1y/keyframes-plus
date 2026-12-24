@@ -265,7 +265,7 @@ async function undoRedoNow(which, comp) {
   // everything may have changed: take Fusion's state as it is now
   for (const k in lastLocal) delete lastLocal[k];
   lastTrimLocal = -Infinity; tlNow = true; undoSel = { until: performance.now() + 3000 };   // keys stay selected (pruned when gone)
-  for (const k in INP) delete INP[k];
+  for (const k in INP) INP[k] = { at: -Infinity, stale: true, inputs: INP[k].inputs };   // read again; until then the arrows stay
   redraw();
 }
 const undo = () => undoRedo('undo'), redo = () => undoRedo('redo');

@@ -229,7 +229,7 @@ function cancelAct() {
   } else if (a.type === 'trim' && a.moved) {
     if (a.selBefore) sel = new Set(a.selBefore);
     for (const m of a.members.concat(a.linked)) {
-      if (m.cur) { setLocalTrim(m.row.tl, m.orig); queueTrim(m.name, m.orig); if (m.free) freeRegion(m, m.orig); }
+      if (m.cur) { setLocalTrim(m.row.tl, m.orig); queueTrim(m.name, m.orig); if (m.free) freeRegion(m, m.orig); } if (m.raw) linkedRegion(m, a.part, 0);
       for (const s2 of m.splines) { M.keys[s2] = a.ksnap[s2].map((k) => Object.assign({}, k, { f: (k.f || []).slice() })); flagsFromKeys(s2); queueWrite(s2); }
     }
   } else if (a.type === 'box') { sel = new Set(a.base); rowSel = new Set(a.baseRows); }
