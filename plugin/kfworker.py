@@ -1792,6 +1792,13 @@ def set_owner(our):
     h = resolve_window()
     if not h:
         raise RuntimeError("Resolve window not found")
+    # right above Resolve before it becomes the owner: Windows keeps an owner below its windows, so a panel window that
+    # is still behind other programs would pull Resolve down there with its next change
+    p = u.SetWindowPos
+    p.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [ctypes.c_uint]
+    above = u.GetWindow(wintypes.HWND(int(h)), 3)               # GW_HWNDPREV
+    if int(above or 0) != int(our):
+        p(int(our), int(above or 0), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0200)   # NOSIZE|NOMOVE|NOACTIVATE|NOOWNERZORDER
     f = u.SetWindowLongPtrW
     f.restype = ctypes.c_void_p
     f.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
