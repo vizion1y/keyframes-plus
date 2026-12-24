@@ -97,10 +97,11 @@ let msPoll = 0, loopT = null, lastLive = 0;   // lastLive: when Fusion could las
 async function loop() {
   loopT = null;
   let wait = 250;
-  const t0 = performance.now();
+  const t0 = performance.now(), askTl = tlNow;
+  tlNow = false;     // set again while the tick is on its way: the next one asks
   try {
-    const r = await ask('tick', { visible: visibleSplines(), timeline: isTL(), search: !!searchQ.trim(), tlNow, rows: isTL() ? visibleTools() : [], hidden: !panelShown, busy: !!(act || easeAct || writing || committing) });
-    tlNow = false;
+    const r = await ask('tick', { visible: visibleSplines(), timeline: isTL() || tlOnce, search: !!searchQ.trim(), tlNow: askTl, rows: isTL() ? visibleTools() : [], hidden: !panelShown, busy: !!(act || easeAct || writing || committing) });
+    if (!r.ok) tlNow = tlNow || askTl;
     applyTick(r);
     if (r.ok) {
       if (!r.idle) lastLive = performance.now();
@@ -111,7 +112,7 @@ async function loop() {
       const names = [...resyncNames].filter((s) => performance.now() - (lastLocal[s] || 0) > 500);
       if (names.length) { names.forEach((s) => resyncNames.delete(s)); ask('resync', { names }); }
     }
-  } catch (e) { baseStatus('tick', String(e)); }
+  } catch (e) { tlNow = tlNow || askTl; baseStatus('tick', String(e)); }
   loopT = setTimeout(loop, wait);
 }
 function wake() { if (loopT) { clearTimeout(loopT); loop(); } }
@@ -138,6 +139,18 @@ function flagsFromKeys(s) { const m = {}; for (const k of M.keys[s] || []) if (k
 // one undo step for a whole edit
 function flagsReady(names) {
   return !names.some((s) => !M.flags[s]);
+}
+// one fresh read of all timeline bars, for edits outside Timeline mode
+let tlOnce = false;
+async function readBars() {
+  const comp = M.comp, t0 = performance.now();
+  while (performance.now() - lastTrimLocal < 520) await new Promise((r) => setTimeout(r, 20));   // bars are ignored right after a trim
+  const old = M.tl;
+  tlOnce = tlNow = true; wake();
+  while (M.tl === old && M.comp === comp && performance.now() - t0 < 5000) await new Promise((r) => setTimeout(r, 20));
+  tlOnce = false;
+  if (M.tl === old && M.comp === comp) showWarn('Fusion has not sent the trims yet');
+  return M.tl !== old && M.comp === comp;
 }
 // interactive starts (drags, trims, sliders): start as soon as the key types are there, if the button is still held
 let btnDown = false;

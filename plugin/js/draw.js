@@ -710,10 +710,6 @@ function linkedEdge(l, part, s, e) {
   const stay = (v) => (l.rides || l.row.tl.conn === false) && isOpen(v);
   if ((part !== 'end' || off) && !stay(l.orig.s)) t.s = Math.max(l.own.s, s);
   if ((part !== 'start' || off) && !stay(l.orig.e)) t.e = Math.min(l.own.e, e);
-  if (l.gen) {   // its extent needs real frames
-    if (isOpen(t.s)) t.s = M.range[2] != null ? M.range[2] : l.orig.s;
-    if (isOpen(t.e)) t.e = M.range[3] != null ? M.range[3] : l.orig.e;
-  }
   if (t.s <= t.e) return t;
   if (off) return Object.assign({}, l.orig);
   // nothing left. Fusion refuses an end before the start, so the filter gets a range between two frames; a generator
@@ -817,7 +813,6 @@ function moveTrim(x) {
   if (a.part === 'move') sel.clear();
   redraw();
 }
-const groupMember = (n) => { const e = M.tl.find((x) => x.name === n); if (!isGroup(e)) return null; const [b0, b1] = barOf(e); return { name: n, row: { tl: e }, b0, b1 }; };
 const trimW = (tool, tr, orig) => ({ tool, s: tr.s, e: tr.e, gen: !!tr.gen, orig: orig ? { s: orig.s, e: orig.e, gen: !!orig.gen } : null });
 // how far a tool may reach inside the groups around it, leaving out the groups in `skip`
 function groupLimits(name, skip) {
@@ -832,18 +827,14 @@ function groupLimits(name, skip) {
   return s <= e ? { s, e } : { s: -1e9, e: 1e9 };
 }
 async function resetTrim(names) {
-  const comp = M.comp, kids = await readKids(names); if (!kids || M.comp !== comp) return;
-  const trims = [], picked = new Set(names);
-  // tools inside a group: only what the group's bar cut off comes back, their own trims stay
-  for (const n of names) for (const l of linkKids([groupMember(n)].filter(Boolean), kids)) {
-    if (picked.has(l.name)) continue;
-    let t = linkedEdge(l, 'both', -1e9, 1e9);
-    if (isOff(t)) t = { s: -1e9, e: 1e9, gen: false };
-    if (sameTrim(t, l.orig)) continue;
-    picked.add(l.name); l.cur = t; keepOwn(l); setLocalTrim(l.row.tl, t); trims.push(trimW(l.name, t, l.orig));
-  }
-  for (const n of names) {
+  const comp = M.comp;
+  if (!isTL() && !(await readBars())) return;      // Keyframes mode doesn't keep the bars up to date
+  const kids = await readKids(names); if (!kids || M.comp !== comp) return;
+  // a group or macro: everything inside it too, also trims made on the tools themselves
+  const trims = [], picked = new Set(names.concat(...names.map((n) => kids[n] || [])));
+  for (const n of picked) {
     const e = M.tl.find((x) => x.name === n); if (!e) continue;
+    ownTrims.delete(M.comp + '|' + n);
     // generators: their own extent back to the render range; others: no enabled region. Inside a group: as long as its bar
     const before = trimOf(e), lim = groupLimits(n, picked);
     if (e.gen && M.range[2] == null) continue;
@@ -853,6 +844,7 @@ async function resetTrim(names) {
   }
   redraw();
   if (trims.length) commit('Reset trim', {}, [], trims, false);
+  else flashStatus('No trim to reset', 1500);
 }
 
 // ---------------- scrollbars (like the Spline view) ----------------

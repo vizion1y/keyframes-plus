@@ -29,6 +29,13 @@ cmenu.addEventListener('click', (e) => {
   const it = cmenu._items[Number(el.dataset.i)]; closeCtx(); if (it && it.fn) it.fn();
 });
 document.addEventListener('mousedown', (e) => { if (!cmenu.contains(e.target)) closeCtx(); });
+// Reset trim is in every right-click menu: for the clicked row's tool, or the selected ones if it is one of them (or on
+// empty space)
+function resetItem(row) {
+  const picked = [...new Set(rows.filter((r) => rowSel.has(rowKey(r))).map((r) => r.tool.name))];
+  const names = row && !picked.includes(row.tool.name) ? [row.tool.name] : picked;
+  return { label: 'Reset trim', fn: () => resetTrim(names), dis: !names.length };
+}
 cv.addEventListener('contextmenu', (e) => {
   e.preventDefault();
   const r = cv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
@@ -55,11 +62,7 @@ cv.addEventListener('contextmenu', (e) => {
         items.push({ label: on ? 'Hide' : 'Unhide', fn: () => { for (const n of names.length ? names : [row.tool.name]) { if (on) shy.add(n); else shy.delete(n); } saveShy(); if (on) rowSel.clear(); buildRows(); redraw(); } });
       }
       if (row.type === 'tool' || !isTL()) items.push({ label: isTL() ? 'Stagger selected tools…' : 'Stagger selected rows…', fn: () => stagger(e.clientX, e.clientY), dis: staggerCount() < 2 });
-      if (row.type === 'tool' && row.tl) {
-        // the selected tools when this row is one of them, otherwise just this tool
-        const tn = rowSel.has(rowKey(row)) ? shownSel().filter((k) => k.startsWith('tool:')).map((k) => k.slice(5)) : [row.tool.name];
-        items.push({ label: 'Reset trim', fn: () => resetTrim(tn) });
-      }
+      items.push(resetItem(row));
       {
         // multi-selection: act on all selected tools, otherwise on this one
         const selTools = [...new Set(rows.filter((r2) => rowSel.has(rowKey(r2))).map((r2) => r2.tool.name))];
@@ -70,6 +73,7 @@ cv.addEventListener('contextmenu', (e) => {
       }
       items.push('-');
     }
+    if (!row) items.push(resetItem(null), '-');
     items.push({ label: 'Animated controls only', key: keyLabel('reveal'), on: !!reveal, fn: () => ACTIONS.reveal() });
     items.push('-');
     items.push({ label: 'Expand all', fn: () => { const kids = kidsIn(M.tools); for (const t of M.tools) if (t.rows.length || kids.has(t.name)) expanded[t.name] = true; save('expanded', expanded); buildRows(); redraw(); } });
@@ -81,7 +85,7 @@ cv.addEventListener('contextmenu', (e) => {
   if (isTL() && row && row.type === 'tool' && row.tl && (barHit(row, x) || (ghostOf(row.tl) && !hitKey(x, y)))) {
     if (!rowSel.has(rowKey(row))) { rowSel = new Set([rowKey(row)]); rowAnchor = ri; redraw(); }
     const names = shownSel().filter((k) => k.startsWith('tool:')).map((k) => k.slice(5));
-    openCtx([{ label: 'Reset trim', fn: () => resetTrim(names) },
+    openCtx([resetItem(row),
       { label: 'Stagger selected tools…', fn: () => stagger(e.clientX, e.clientY), dis: names.length < 2 },
       { label: 'Zoom to selection', key: keyLabel('zoomSel'), fn: () => zoomToSelection() }], e.clientX, e.clientY);
     return;
@@ -110,6 +114,7 @@ cv.addEventListener('contextmenu', (e) => {
     { label: 'Ease…', key: keyLabel('ease'), fn: () => { if (!UI.ease) toggleEase(); }, dis: none },
     { label: 'Time stretch', key: keyLabel('stretch'), on: !!UI.stretch, fn: () => toggleStretch() },
     { label: 'Reverse', key: keyLabel('reverse'), fn: () => reverseKeys(), dis: sel.size < 2 },
+    resetItem(row),
     { label: 'Zoom to selection', key: keyLabel('zoomSel'), fn: () => zoomToSelection() },
   ], e.clientX, e.clientY);
 });
