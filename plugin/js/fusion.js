@@ -91,21 +91,31 @@ function follow() {
   if (M.time < a || M.time > b - 1) V.f0 = M.time - span * 0.1;
 }
 
-let msPoll = 0;
+// every 30 ms while Resolve or the panel is in use; while nobody touches them (the worker says so) or the panel is not
+// on screen only a few times a second, until the main process reports activity
+let msPoll = 0, loopT = null, lastLive = 0;   // lastLive: when Fusion could last have changed
 async function loop() {
+  loopT = null;
+  let wait = 250;
   const t0 = performance.now();
   try {
-    const r = await ask('tick', { visible: visibleSplines(), timeline: isTL(), search: !!searchQ.trim(), tlNow, busy: !!(act || easeAct || writing || committing) });
+    const r = await ask('tick', { visible: visibleSplines(), timeline: isTL(), search: !!searchQ.trim(), tlNow, rows: isTL() ? visibleTools() : [], hidden: !panelShown, busy: !!(act || easeAct || writing || committing) });
     tlNow = false;
     applyTick(r);
+    if (r.ok) {
+      if (!r.idle) lastLive = performance.now();
+      wait = r.playing && panelShown ? 8 : !panelShown ? (r.due ? 100 : 1000) : r.idle && !r.due ? 250 : 30;
+    }
     msPoll = msPoll * 0.9 + (performance.now() - t0) * 0.1;
     if (resyncNames.size && !(act && act.type === 'drag') && !writing && !pend.size) {
       const names = [...resyncNames].filter((s) => performance.now() - (lastLocal[s] || 0) > 500);
       if (names.length) { names.forEach((s) => resyncNames.delete(s)); ask('resync', { names }); }
     }
   } catch (e) { baseStatus('tick', String(e)); }
-  setTimeout(loop, playing ? 8 : panelShown ? 30 : 400);
+  loopT = setTimeout(loop, wait);
 }
+function wake() { if (loopT) { clearTimeout(loopT); loop(); } }
+window.kf.onWake(() => { if (panelShown) wake(); });
 
 // ---------------- writing ----------------
 const pend = new Set(); let writing = false;

@@ -124,7 +124,25 @@ async function ask(cmd, extra) {
     });
 }
 
-ipcMain.handle('kf:ask', (_e, cmd, extra) => ask(cmd, extra));
+ipcMain.handle('kf:ask', (_e, cmd, extra) => {
+    if (cmd === 'tick') return ask(cmd, Object.assign({}, extra, { idle: idleFor(1500) }));
+    if (!/^(inputs|typeinputs|values|scales)$/.test(cmd)) noteActivity();   // the panel's own reads are no activity
+    return ask(cmd, extra);
+});
+
+// Activity: winwatch.py reports clicks, keys and window changes in Resolve or the panel. In between nothing changes
+// in Fusion, so the panel only looks a few times a second (page: kf:wake, dock loop: dockT). Without winwatch
+// (not started yet, or it ended) nothing counts as idle.
+let lastActivity = 0, activityKnown = false;
+const idleFor = (ms) => activityKnown && Date.now() - lastActivity > ms;
+function noteActivity() {
+    const wasIdle = idleFor(1000);
+    lastActivity = Date.now();
+    if (!wasIdle) return;
+    if (win && !win.isDestroyed()) win.webContents.send('kf:wake');
+    if (dockT && dockSlow) { clearTimeout(dockT); dockT = null; dockLoop(); }
+}
+let dockT = null, dockSlow = false;   // the dock loop's next run, and whether it is a slow one
 
 // ---------------- window + docking ----------------
 let win = null;
@@ -400,8 +418,22 @@ function setIgnore(on) {
     // the page gets no mouseleave once the mouse belongs to Resolve: tell it, so hover highlights go away
     if (on) try { win.webContents.send('kf:mouseOut'); } catch (e) {}
 }
-// outside the panel the mouse belongs to Resolve; while a drag that started in the panel goes on, it stays ours
-setInterval(() => { if (shown()) setIgnore(docked ? !(cursorInPanel() || capDrag) : false); }, 15);
+// outside the panel the mouse belongs to Resolve; while a drag that started in the panel goes on, it stays ours.
+// Checked every 15 ms while the mouse moves, less often once it has been still for a second or the panel is hidden.
+let curKey = '', curMoved = 0;
+function mouseLoop() {
+    let ms = 100;
+    try {
+        if (shown()) {
+            const p = screen.getCursorScreenPoint(), k = p.x + ',' + p.y, now = Date.now();
+            if (k !== curKey) { curKey = k; curMoved = now; }
+            setIgnore(docked ? !(cursorInPanel() || capDrag) : false);
+            ms = docked && now - curMoved > 1000 && !capDrag ? 50 : 15;
+        }
+    } catch (e) {}
+    setTimeout(mouseLoop, ms);
+}
+app.whenReady().then(mouseLoop);
 // Following a drag. Fusion reports the view rectangle late and unevenly while Resolve is busy re-laying out
 // (measured: ~30 updates/s, stalls of 100-350 ms, 20-80 px behind). A splitter edge (or the whole view, when the
 // Resolve window is dragged) moves 1:1 with the mouse, so while the button is held the panel takes the dragged
@@ -521,13 +553,13 @@ function winWatch(rh) {
             let buf = '';
             ww.stdout.on('data', (d) => {
                 buf += d; let i;
-                while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); try { onWinRect(JSON.parse(l)); } catch (e) {} }
+                while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); try { const m = JSON.parse(l); if (m.act) { activityKnown = true; noteActivity(); } else onWinRect(m); } catch (e) {} }
             });
             ww.stdin.on('error', () => {});
-            ww.on('exit', () => { ww = null; wwHwnd = null; winPos = null; });
+            ww.on('exit', () => { ww = null; wwHwnd = null; winPos = null; activityKnown = false; });
         } catch (e) { ww = null; return; }
     }
-    if (rh && rh !== wwHwnd) { wwHwnd = rh; try { ww.stdin.write(JSON.stringify({ hwnd: rh }) + '\n'); } catch (e) {} }
+    if (rh && rh !== wwHwnd) { wwHwnd = rh; try { ww.stdin.write(JSON.stringify({ hwnd: rh, pids: [process.pid] }) + '\n'); } catch (e) {} }
 }
 function onWinRect(r) {
     const prev = winPos, now = Date.now();
@@ -603,6 +635,7 @@ function onViewOpen(rect) {
     askZorder();
 }
 async function dockLoop() {
+    dockT = null;
     try {
         if (win && docked) {
             const asked = Date.now();
@@ -681,8 +714,11 @@ async function dockLoop() {
     } catch (e) {}
     // fast while shown (follows Resolve's layout), slower while hidden (only waits for the view to open)
     // while Resolve's layout is changing (dragging a splitter) follow at ~60 fps, otherwise 10x a second
+    // and once a second when nobody has touched Resolve or the panel for a few seconds (noteActivity ends that at once;
+    // the watchers report a moved or opened view themselves)
     if (!docked) setWatch('');
-    setTimeout(dockLoop, !docked ? 200 : !shown() ? 250 : 100);
+    dockSlow = idleFor(3000);
+    dockT = setTimeout(dockLoop, dockSlow ? 1000 : !docked ? 200 : !shown() ? 250 : 100);
 }
 
 app.whenReady().then(() => {

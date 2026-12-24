@@ -426,6 +426,13 @@ function idsAt(row, t) {
   return out;
 }
 
+function visibleTools() {
+  const out = new Set();
+  const i0 = Math.max(0, Math.floor(V.y0 / V.ROW)), i1 = Math.min(rows.length, i0 + Math.ceil(H / V.ROW) + 1);
+  for (let i = i0; i < i1; i++) out.add(rows[i].tool.name);
+  return [...out];
+}
+
 function visibleSplines() {
   const out = new Set();
   const i0 = Math.max(0, Math.floor(V.y0 / V.ROW)), i1 = Math.min(rows.length, i0 + Math.ceil(H / V.ROW) + 1);
