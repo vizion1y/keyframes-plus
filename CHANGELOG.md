@@ -8,6 +8,7 @@
 - Press N while dragging to flip snapping for that drag only
 - Undo and redo now include trims, also with Ctrl+Z in Resolve
 - Fixed: a trim made as the last change could be missing after saving and reopening the project
+- Fixed: Resolve could drop behind other open windows when the panel started
 
 ## 1.0.2 (2026-12-21)
 
