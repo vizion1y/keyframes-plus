@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.3 (unreleased)
+## 1.0.3 (2026-12-25)
 
 - Keyframes+ now starts and closes together with Resolve. It uses a Fusion startup script (`.scriptlib`) instead of a Windows startup shortcut, so nothing runs in the background while Resolve is closed. "Start with Resolve" in Settings replaces "Start with Windows" and keeps your current choice; updating removes the old shortcut
 - The panel is now called "Keyframes+" in its own header too, and so is the button above the Fusion page (in an English Resolve)
