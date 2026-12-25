@@ -125,6 +125,8 @@ async function ask(cmd, extra) {
     });
 }
 
+let accent;      // the panel's accent colour, for the "+" in Resolve's Keyframes button (kfworker.py, button_tick)
+ipcMain.on('kf:accent', (_e, c) => { accent = String(c || ''); });
 ipcMain.handle('kf:ask', (_e, cmd, extra) => {
     if (cmd === 'tick') return ask(cmd, Object.assign({}, extra, { idle: idleFor(1500) }));
     if (!/^(inputs|typeinputs|values|scales)$/.test(cmd)) noteActivity();   // the panel's own reads are no activity
@@ -681,7 +683,7 @@ async function dockLoop() {
     try {
         if (win && docked) {
             const asked = Date.now();
-            const r = await askT('dock', { pids: [process.pid] }, 5000);
+            const r = await askT('dock', { pids: [process.pid], accent }, 5000);
             if (!win || !docked) throw 0;
             if (hinting) { if (!r.ok) throw 0; endHint(); }   // the hint stays until Resolve answers, then the panel docks
             if (openedAt >= asked) throw 0;   // the view opened meanwhile: this answer can be from before that
@@ -735,7 +737,7 @@ async function dockLoop() {
             if (win) win.webContents.send('kf:dockState', { docked, visible: !!(r.ok && r.visible), shown: shown(), err: r.ok ? null : r.err, opened: viewOpened && shown() });
             if (shown()) viewOpened = false;
         } else if (win) {
-            const r = await askT('dock', { pids: [process.pid] }, 5000);
+            const r = await askT('dock', { pids: [process.pid], accent }, 5000);
             if (r.ok) {
                 if (r.rpid) resolvePid = r.rpid;
                 if (r.rh && r.rh !== ownedTo) await ensureOwned(r.rh);

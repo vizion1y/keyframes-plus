@@ -140,6 +140,8 @@ async function ask(cmd, extra) {
     });
 }
 
+let accent;      // the panel's accent colour, for the "+" in Resolve's Keyframes button (kfworker.py, button_tick)
+ipcMain.on('kf:accent', (_e, c) => { accent = String(c || ''); });
 ipcMain.handle('kf:ask', (_e, cmd, extra) => {
     if (cmd === 'tick') return ask(cmd, Object.assign({}, extra, { idle: idleFor(1500) }));
     if (!/^(inputs|typeinputs|values|scales)$/.test(cmd)) noteActivity();   // the panel's own reads are no activity
@@ -639,7 +641,7 @@ let viewWasOn = null, viewPage = '', viewOpened = false, viewMissing = false, fu
 async function dockLoop() {
     dockT = null;
     try {
-        const r = await askT('dock', { pids: [process.pid], light: true }, 5000);
+        const r = await askT('dock', { pids: [process.pid], light: true, accent }, 5000);
         if (!win) throw 0;
         if (r.ok && r.rpid) resolvePid = r.rpid;
         if (r.ok && r.rh) { if (rmain !== BigInt(r.rh)) { rmain = BigInt(r.rh); helper = false; views.clear(); } winWatch(r.rh); own(popH); if (floating()) { own(hwnd); win.setAlwaysOnTop(false); } }

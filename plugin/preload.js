@@ -17,6 +17,7 @@ contextBridge.exposeInMainWorld('kf', {
     autoGet: () => ipcRenderer.invoke('kf:autoGet'),
     autoSet: (on) => ipcRenderer.invoke('kf:autoSet', on),
     onDockState: (fn) => ipcRenderer.on('kf:dockState', (_e, s) => fn(s)),
+    accent: (c) => ipcRenderer.send('kf:accent', c),
     placed: () => ipcRenderer.send('kf:placed'),
     onPlace: (fn) => ipcRenderer.on('kf:place', (_e, r) => fn(r)),
     onWake: (fn) => ipcRenderer.on('kf:wake', () => fn()),

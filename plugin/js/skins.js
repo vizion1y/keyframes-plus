@@ -286,6 +286,7 @@ function applySkin(id) {
   const A = accentOf(id);
   let css = alt ? resolveDefaultCss() : '';
   if (A) { Object.assign(C, accentColors(A, alt ? C.bg : null)); css += accentCss(A); }
+  if (window.kf.accent) window.kf.accent(A || '');      // the "+" in Resolve's Keyframes button has it too
   const T = A || C.accent;
   // only with an accent: the Resolve skin without one stays native grey (its own red is the playhead / key colour, not a tint)
   if (UI.selTint && A) { C.selTint = true; C.nameRowSel = mixC(C.nameRowSel, T, 0.16); }   // the selected row carries the accent across the track and in its name cell

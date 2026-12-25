@@ -1,6 +1,6 @@
 # Keyframes panel - Fusion worker (by vizion1y)
 # External scripting (fusionscript). Talks to the panel over stdin/stdout, one JSON object per line.
-import sys, os, json, time, tempfile, threading, zlib
+import sys, os, re, json, time, tempfile, threading, zlib
 
 MOD = r"C:\ProgramData\Blackmagic Design\DaVinci Resolve\Support\Developer\Scripting\Modules"
 if MOD not in sys.path:
@@ -2358,9 +2358,9 @@ def plain_window(our):
 # to give the button another text. Nothing is stored, Resolve starts with its own text again.
 # - Everything is looked up and compared first (Qt 5, the button's name, class and present text). If anything
 #   differs - another Resolve version, another language - nothing is touched.
-# - Asked once per worker, when the Fusion page is showing and Resolve is idle. Never repeated.
+# - Asked once per worker, when the Fusion page is showing and Resolve is idle. Repeated only when the accent changes.
 # - BUTTON_MARK exists while it runs. Found at the next start, Resolve did not survive the last try: this Resolve
-#   version is left alone from then on.
+#   version gets a plain "+" from then on, and is left alone if it didn't survive that either.
 # The interface thread gets a Lua state of its own: Fusion's shared one must never run on two threads. A message hook
 # hands it over: a few bytes of native code pass every message on, except ours, which calls lua_pcall there.
 # HWND = the window whose thread runs it, JOB = the job, which gets HWND, its own Lua state and the number of the window
@@ -2457,6 +2457,10 @@ end)
 out[#out + 1] = "B\t" .. esc(answer)
 """
 
+# The "+" is a drawing (three pluses, one behind the other, the front one in the panel's accent colour): two labels on the
+# button, one for the open view and one for the closed. Qt itself shows the right one (the button's toggled signal), no
+# script is called for that. Spaces behind the name make room for it. Where the name ends is looked up in a picture of the
+# button. ACCENT = 0xRRGGBB, or nil for a plain "+" - also what it falls back to if anything about the drawing fails.
 BUTTON_JOB = r"""
 local hwnd = ...
 jit.off()
@@ -2469,7 +2473,7 @@ local function address(dll, name)
   return p
 end
 local function fn(dll, name, sig) return ffi.cast(sig, address(dll, name)) end
-local CORE, WIDGETS = "Qt5Core.dll", "Qt5Widgets.dll"
+local CORE, GUI, WIDGETS = "Qt5Core.dll", "Qt5Gui.dll", "Qt5Widgets.dll"
 local version = fn(CORE, "qVersion", "const char*(*)(void)")
 local fromUtf8 = fn(CORE, "?fromUtf8@QString@@SA?AV1@PEBDH@Z", "void*(*)(void*, const char*, int)")
 local free = fn(CORE, "??1QString@@QEAA@XZ", "void(*)(void*)")
@@ -2485,26 +2489,212 @@ local setText = fn(WIDGETS, "?setText@QAbstractButton@@QEAAXAEBVQString@@@Z", "v
 if not ffi.string(version()):match("^5%.15%.") then return "other Qt" end
 local window = widgetOf(hwnd)
 if window == nil then return "no window" end
-local function str(s) local q = ffi.new("void*[1]") fromUtf8(q, s, #s) return q end
-local name, native, ours, text = str("btnFusionToggleLayersInSSM"), str("Keyframes"), str("Keyframes+"), ffi.new("void*[1]")
+local kept = {}
+local function str(s) local q = ffi.new("void*[1]") fromUtf8(q, s, #s) kept[#kept + 1] = q return q end
+local native, plain = str("Keyframes"), str("Keyframes+")
+local ON, OFF, SPACE = "KeyframesPlus.On", "KeyframesPlus.Off", "\194\160"
+local button = findChild(window, str("btnFusionToggleLayersInSSM"), buttonType, 1)   -- 1 = Qt::FindChildrenRecursively
+
+local function drop()      -- the labels of an earlier drawing
+  local labelType = address(WIDGETS, "?staticMetaObject@QLabel@@2UQMetaObject@@B")
+  local setName = fn(CORE, "?setObjectName@QObject@@QEAAXAEBVQString@@@Z", "void(*)(void*, const void*)")
+  local later = fn(CORE, "?deleteLater@QObject@@QEAAXXZ", "void(*)(void*)")
+  local setHidden = fn(WIDGETS, "?setHidden@QWidget@@QEAAX_N@Z", "void(*)(void*, bool)")
+  for _, name in ipairs{ ON, OFF } do
+    local w = findChild(button, str(name), labelType, 0)
+    if w ~= nil then setHidden(w, true) setName(w, str("")) later(w) end
+  end
+end
+
+local function prepare()      -- looks up everything the drawing needs before anything is changed, returns what draws it
+  local alloc = fn("ucrtbase.dll", "malloc", "void*(*)(size_t)")      -- what Qt's delete frees
+  local newLabel = fn(WIDGETS, "??0QLabel@@QEAA@PEAVQWidget@@V?$QFlags@W4WindowType@Qt@@@@@Z", "void*(*)(void*, void*, int)")
+  local setPixmap = fn(WIDGETS, "?setPixmap@QLabel@@QEAAXAEBVQPixmap@@@Z", "void(*)(void*, const void*)")
+  local setStyle = fn(WIDGETS, "?setStyleSheet@QWidget@@QEAAXAEBVQString@@@Z", "void(*)(void*, const void*)")
+  local setAttribute = fn(WIDGETS, "?setAttribute@QWidget@@QEAAXW4WidgetAttribute@Qt@@_N@Z", "void(*)(void*, int, bool)")
+  local setGeometry = fn(WIDGETS, "?setGeometry@QWidget@@QEAAXHHHH@Z", "void(*)(void*, int, int, int, int)")
+  local setHidden = fn(WIDGETS, "?setHidden@QWidget@@QEAAX_N@Z", "void(*)(void*, bool)")
+  local raise = fn(WIDGETS, "?raise@QWidget@@QEAAXXZ", "void(*)(void*)")
+  local fontOf = fn(WIDGETS, "?font@QWidget@@QEBAAEBVQFont@@XZ", "const void*(*)(const void*)")
+  local parentOf = fn(WIDGETS, "?parentWidget@QWidget@@QEBAPEAV1@XZ", "void*(*)(const void*)")
+  local grab = fn(WIDGETS, "?grab@QWidget@@QEAA?AVQPixmap@@AEBVQRect@@@Z", "void*(*)(void*, void*, const int*)")
+  local checkable = fn(WIDGETS, "?isCheckable@QAbstractButton@@QEBA_NXZ", "bool(*)(const void*)")
+  local checked = fn(WIDGETS, "?isChecked@QAbstractButton@@QEBA_NXZ", "bool(*)(const void*)")
+  local setName = fn(CORE, "?setObjectName@QObject@@QEAAXAEBVQString@@@Z", "void(*)(void*, const void*)")
+  local connect = fn(CORE, "?connect@QObject@@SA?AVConnection@QMetaObject@@PEBV1@PEBD01W4ConnectionType@Qt@@@Z",
+    "void*(*)(void*, const void*, const char*, const void*, const char*, int)")
+  local connected = fn(CORE, "??1Connection@QMetaObject@@QEAA@XZ", "void(*)(void*)")
+  local sendPosted = fn(CORE, "?sendPostedEvents@QCoreApplication@@SAXPEAVQObject@@H@Z", "void(*)(void*, int)")
+  local newInfo, freeInfo = fn(GUI, "??0QFontInfo@@QEAA@AEBVQFont@@@Z", "void*(*)(void*, const void*)"), fn(GUI, "??1QFontInfo@@QEAA@XZ", "void(*)(void*)")
+  local pixelSize = fn(GUI, "?pixelSize@QFontInfo@@QEBAHXZ", "int(*)(const void*)")
+  local newMetrics, freeMetrics = fn(GUI, "??0QFontMetrics@@QEAA@AEBVQFont@@@Z", "void*(*)(void*, const void*)"), fn(GUI, "??1QFontMetrics@@QEAA@XZ", "void(*)(void*)")
+  local advance = fn(GUI, "?horizontalAdvance@QFontMetrics@@QEBAHAEBVQString@@H@Z", "int(*)(const void*, const void*, int)")
+  local freePixmap, freeImage = fn(GUI, "??1QPixmap@@UEAA@XZ", "void(*)(void*)"), fn(GUI, "??1QImage@@UEAA@XZ", "void(*)(void*)")
+  local toImage = fn(GUI, "?toImage@QPixmap@@QEBA?AVQImage@@XZ", "void*(*)(const void*, void*)")
+  local fromImage = fn(GUI, "?fromImage@QPixmap@@SA?AV1@AEBVQImage@@V?$QFlags@W4ImageConversionFlag@Qt@@@@@Z", "void*(*)(void*, const void*, int)")
+  local newImage = fn(GUI, "??0QImage@@QEAA@HHW4Format@0@@Z", "void*(*)(void*, int, int, int)")
+  local ratioOf = fn(GUI, "?devicePixelRatio@QImage@@QEBANXZ", "double(*)(const void*)")
+  local setRatio = fn(GUI, "?setDevicePixelRatio@QPixmap@@QEAAXN@Z", "void(*)(void*, double)")
+  local bits, line = fn(GUI, "?bits@QImage@@QEAAPEAEXZ", "uint8_t*(*)(void*)"), fn(GUI, "?bytesPerLine@QImage@@QEBAHXZ", "int(*)(const void*)")
+  local wide, high = fn(GUI, "?width@QImage@@QEBAHXZ", "int(*)(const void*)"), fn(GUI, "?height@QImage@@QEBAHXZ", "int(*)(const void*)")
+  local depth = fn(GUI, "?depth@QImage@@QEBAHXZ", "int(*)(const void*)")
+  if not checkable(button) then error("not checkable", 0) end
+
+  -- the sizes of the drawing are for a 15 px name: 30 x 22 units, 13 px high, its middle 5 px above the name's middle
+  local font, info, metrics = fontOf(button), ffi.new("void*[4]"), ffi.new("void*[4]")
+  newInfo(info, font)
+  local px = pixelSize(info)
+  freeInfo(info)
+  if px < 6 or px > 60 then error("font size " .. px, 0) end
+  local unit = 13 / 22 * px / 15
+  local room = math.ceil(30 * unit)
+
+  -- from here on the button changes; an error leads to the plain "+"
+  return function()
+    drop()
+    newMetrics(metrics, font)
+    local spaces = ""
+    repeat
+      spaces = spaces .. SPACE
+      local n = advance(metrics, str(spaces), -1)
+    until n >= room or #spaces > 60
+    freeMetrics(metrics)
+    setText(button, str("Keyframes" .. spaces))
+    local p = parentOf(button)                              -- the bar makes room at once, not a moment later
+    while p ~= nil do sendPosted(p, 76) p = parentOf(p) end      -- QEvent::LayoutRequest
+
+    -- where the name ends: the last column that differs from the button's ground, in the middle half of its height
+    local shot, image = ffi.new("void*[8]"), ffi.new("void*[8]")
+    grab(button, shot, ffi.new("int[4]", 0, 0, -2, -2))     -- all of it
+    toImage(shot, image)
+    freePixmap(shot)
+    local ratio, w, h, last = ratioOf(image), wide(image), high(image), nil
+    if depth(image) == 32 and w > 0 and h > 0 then
+      local d, bpl, most, by = bits(image), line(image), 0, {}
+      for x = 0, w - 1 do
+        by[x] = 0
+        for y = math.floor(h / 4), math.floor(h * 3 / 4) do
+          local at, ground = y * bpl + x * 4, y * bpl
+          local v = math.abs(d[at] - d[ground]) + math.abs(d[at + 1] - d[ground + 1]) + math.abs(d[at + 2] - d[ground + 2])
+          if v > by[x] then by[x] = v end
+        end
+        most = math.max(most, by[x])
+      end
+      if most > 90 then for x = w - 1, 0, -1 do if by[x] > most / 6 then last = x + 1 break end end end
+    end
+    freeImage(image)
+    if not last or ratio < 0.5 then error("no name in the picture", 0) end
+    if w - last < room * ratio - 2 then error(("no room, name ends at %d of %d"):format(last, w), 0) end
+
+    -- the drawing on whole pixels of the screen, so it stays sharp: bars and the steps between the three
+    local u = unit * ratio
+    local thick, step = math.max(1, math.floor(5 * u + 0.5)), math.max(1, math.floor(4 * u + 0.5))
+    local long = math.ceil(19 * u - 0.5)
+    if (long - thick) % 2 ~= 0 then long = long + 1 end
+    local gap = math.max(1, math.floor(1.5 * u + 0.5))
+    local rim = 0.9 * u                                     -- cut out of the ones behind
+    local left = math.floor(last / ratio)                   -- the label starts at a whole point, the drawing at a whole pixel
+    local inset = last + gap - math.floor(left * ratio + 0.5)
+    local wPt = math.ceil((inset + long + 2 * step) / ratio)
+    local top = h / 2 - 5 * px / 15 * ratio - long / 2
+    local topPt = math.max(0, math.floor(top / ratio))
+    local down = math.max(0, math.floor(top - topPt * ratio + 0.5))
+    local hPt = math.ceil((down + long) / ratio)
+    local wPx, hPx = math.floor(wPt * ratio + 0.5), math.floor(hPt * ratio + 0.5)
+    local function cross(x, y, i, more)                     -- is this point in plus i, or no further than "more" from it?
+      local dx, dy = math.abs(x - inset - i * step - long / 2), math.abs(y - down - long / 2)
+      local a, b = long / 2 + more, thick / 2 + more
+      return (dx <= a and dy <= b) or (dx <= b and dy <= a)
+    end
+    local function label(name, text, front)                 -- text: the grey of the name, front: how strong the colour is
+      local rgb = { math.floor(ACCENT / 65536) % 256, math.floor(ACCENT / 256) % 256, ACCENT % 256 }
+      local strong = { [0] = 0.35, 0.65, front }
+      local img, pix = ffi.new("void*[8]"), ffi.new("void*[8]")
+      newImage(img, wPx, hPx, 6)                            -- ARGB32_Premultiplied
+      local d, bpl = bits(img), line(img)
+      if d == nil then freeImage(img) error("no picture", 0) end
+      for y = 0, hPx - 1 do
+        for x = 0, wPx - 1 do
+          local a, r, g, b = 0, 0, 0, 0
+          for k = 0, 15 do
+            local sx, sy = x + (k % 4 + 0.5) / 4, y + (math.floor(k / 4) + 0.5) / 4
+            for i = 2, 0, -1 do
+              if cross(sx, sy, i, 0) then
+                local s = strong[i]
+                a = a + s
+                if i == 2 then r, g, b = r + s * rgb[1], g + s * rgb[2], b + s * rgb[3] else r, g, b = r + s * text, g + s * text, b + s * text end
+                break
+              end
+              if cross(sx, sy, i, rim) then break end
+            end
+          end
+          local at = y * bpl + x * 4
+          d[at], d[at + 1], d[at + 2], d[at + 3] = b / 16 + 0.5, g / 16 + 0.5, r / 16 + 0.5, a / 16 * 255 + 0.5
+        end
+      end
+      fromImage(pix, img, 0)
+      freeImage(img)
+      setRatio(pix, ratio)
+      local mem = alloc(256)                                -- a QLabel is 48 bytes
+      if mem == nil then freePixmap(pix) error("no memory", 0) end
+      local w = newLabel(mem, button, 0)
+      setHidden(w, true)
+      setName(w, str(name))
+      setAttribute(w, 51, true)                             -- WA_TransparentForMouseEvents
+      setStyle(w, str("background: none; border: none; padding: 0; margin: 0; min-width: 0; min-height: 0;"))
+      setPixmap(w, pix)
+      freePixmap(pix)
+      setGeometry(w, left, topPt, wPt, hPt)
+      raise(w)
+      return w
+    end
+    local on, off = label(ON, 246, 1), label(OFF, 149, 0.7)
+    local c = ffi.new("void*[2]")
+    connect(c, button, "2toggled(bool)", on, "1setVisible(bool)", 0) connected(c)
+    connect(c, button, "2toggled(bool)", off, "1setHidden(bool)", 0) connected(c)
+    setHidden(on, not checked(button))
+    setHidden(off, checked(button))
+    return ("drawn, name %d px, %d x %d at %d %d, scale %g"):format(px, wPt, hPt, left, topPt, ratio)
+  end
+end
+
 local answer
-local button = findChild(window, name, buttonType, 1)   -- 1 = Qt::FindChildrenRecursively
 if button == nil then answer = "no button"
 elseif not inherits(button, "UiIconTextButton") then answer = "other button"
 else
+  local text = ffi.new("void*[1]")
   getText(button, text)
-  if same(text, ours) then answer = "already"
-  elseif not same(text, native) then answer = "other text"
-  else setText(button, ours) answer = "renamed" end
+  local is = same(text, native) and "native" or same(text, plain) and "plain"
+  if not is then      -- drawn earlier: the name and spaces
+    local s = "Keyframes"
+    for _ = 1, 40 do s = s .. SPACE if same(text, str(s)) then is = "drawn" break end end
+  end
   free(text)
+  if not is then answer = "other text"
+  else
+    local ok, r = true, nil
+    if ACCENT then
+      ok, r = pcall(prepare)
+      if ok then ok, r = pcall(r) end
+    end
+    if ACCENT and ok then answer = r
+    elseif ok and is == "plain" then answer = "already"
+    else
+      pcall(drop)
+      setText(button, plain)
+      answer = "renamed"
+    end
+    if not ok then answer = "plain, " .. tostring(r) end
+  end
 end
-free(name) free(native) free(ours)
+for _, q in ipairs(kept) do free(q) end
 return answer
 """
 
 BUTTON_MARK = os.path.join(DATA_DIR, "button-rename.txt")
-# state: "new" (not tried), "ask" (waiting for the answer), "check" (answered, does Resolve go on?), "done"
-_button = {"state": "new", "since": None, "tok": 0, "t": 0.0}
+BUTTON_RED = "#e74c40"      # without an accent
+# state: "new" (to be done), "ask" (waiting for the answer), "check" (answered, does Resolve go on?), "done"
+_button = {"state": "new", "since": None, "tok": 0, "t": 0.0, "want": None, "has": None, "keep": None}
 
 
 def resolve_version():
@@ -2525,46 +2715,59 @@ def button_idle(h):
     return bool(u.SendMessageTimeoutW(h, 0, 0, 0, 0x0002, 100, None))   # WM_NULL, SMTO_ABORTIFHUNG
 
 
-def button_tick(c, r):
-    """called with every dock answer (4-10 times a second), never waits for the rename"""
+def button_tick(c, r, accent):
+    """called with every dock answer (4-10 times a second), never waits for the button.
+    accent: "#rrggbb", "" (none) or None (the page hasn't told yet)"""
     b = _button
-    if b["state"] == "done":
-        return
     t = now()
+    if accent is not None and not re.fullmatch("#[0-9a-f]{6}", accent):
+        accent = BUTTON_RED
+    if b["state"] == "done":
+        if b["has"] is None or accent in (None, b["has"]):      # has: the accent of the drawing, None if there is none
+            return
+        b.update(state="new", since=None)
     try:
         if b["state"] == "new":
             if r.get("page") != "fusion" or r.get("minimized") or not r.get("rh"):
                 b["since"] = None
                 return
-            if b["since"] is None:
-                b["since"] = t
-            if t - b["since"] < 3.0:   # the page has settled
+            if b["since"] is None or accent != b["want"]:
+                b.update(since=t, want=accent)
+            # the page has settled; or the accent, while it is being picked
+            if t - b["since"] < (3.0 if b["has"] is None else 0.7):
+                return
+            if accent is None and t - b["since"] < 10.0:
                 return
             if not button_idle(r["rh"]):
                 b["since"] = None
                 return
             b["state"] = "done"   # whatever happens below: only this one try
-            marked = False
+            marked, had = False, b["has"]
+            b["has"] = None
             try:
                 v = resolve_version()
                 if not v or int(r["rh"]) >> 31:      # (Lua has no room for such a window number)
                     return
                 try:
                     with open(BUTTON_MARK, encoding="utf-8") as fh:
-                        was = fh.read().split() + [""]
-                        if was[0] == v and was[1] != str(_win.get("pid")):      # the same process is still there: it survived
+                        was = fh.read().split() + ["", "", ""]
+                    if was[0] == v and was[1] != str(_win.get("pid")):      # the same process is still there: it survived
+                        if was[2] != "drawn" and was[1] != "-":
                             log.info("Keyframes button: left alone, Resolve %s did not survive the last rename", v)
                             return
+                        b["keep"] = "%s -" % v
                 except FileNotFoundError:
                     pass
+                color = None if b["keep"] else accent or BUTTON_RED
                 with open(BUTTON_MARK, "w", encoding="utf-8") as fh:
-                    fh.write("%s %s" % (v, _win.get("pid")))
+                    fh.write("%s %s%s" % (v, _win.get("pid"), " drawn" if color else ""))
                 marked = True
-                b["tok"] = lua_inside(c, "button", "local HWND = %d\nlocal JOB = [==[%s]==]\n" % (int(r["rh"]), BUTTON_JOB) + HAND_LUA)
+                b["tok"] = lua_inside(c, "button", "local HWND = %d\nlocal JOB = [==[local ACCENT = %s\n%s]==]\n" % (
+                    int(r["rh"]), "0x" + color[1:] if color else "nil", BUTTON_JOB) + HAND_LUA)
             except Hold:              # Resolve is busy, nothing was sent: later
                 if marked:
-                    os.remove(BUTTON_MARK)
-                b.update(state="new", since=None)
+                    button_unmark()
+                b.update(state="new", since=None, has=had)
                 raise
             b["t"] = t
             b["state"] = "ask"
@@ -2572,15 +2775,26 @@ def button_tick(c, r):
             lines = lua_collect("button", b["tok"])
             if lines is None and t - b["t"] < 10.0:
                 return
-            log.info("Keyframes button: %s", lines[0].split("\t")[-1] if lines else "no answer")
+            answer = lines[0].split("\t")[-1] if lines else "no answer"
+            log.info("Keyframes button: %s", answer)
+            if answer.startswith("drawn"):
+                b["has"] = b["want"] or BUTTON_RED
             b["t"] = t
             b["state"] = "check"
         elif t - b["t"] > 1.0 and button_idle(r.get("rh") or 0):   # Resolve is still fine: the mark can go
             b["state"] = "done"
-            os.remove(BUTTON_MARK)
+            button_unmark()
     except Exception as e:
         b["state"] = "done"
         log.warning("Keyframes button: %s", e)
+
+
+def button_unmark():
+    if _button["keep"]:      # the drawing stays off for this Resolve version
+        with open(BUTTON_MARK, "w", encoding="utf-8") as fh:
+            fh.write(_button["keep"])
+    else:
+        os.remove(BUTTON_MARK)
 
 
 # ---------------- the panel inside Fusion's Keyframes view ----------------
@@ -4794,7 +5008,7 @@ def handle(m):
             if c is None:
                 raise RuntimeError("no current comp")
             r = dock_info(c, m.get("pids"), not m.get("light"))
-            button_tick(c, r)
+            button_tick(c, r, m.get("accent"))
             inside_tick(r.get("rh"))
             return r
         except Hold:
