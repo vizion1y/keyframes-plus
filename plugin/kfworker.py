@@ -2585,6 +2585,8 @@ def button_tick(c, r):
 #   version is left alone from then on.
 # - A view that is about to be destroyed (project closed) would take the panel's window with it. A few bytes of native
 #   code in front of the view's window procedure let go of it first (hidden, no longer a child).
+# - Qt places a view with a handle of its own by where the widgets around it are at that moment and forgets it when they
+#   move later. The helper compares and corrects: whenever the view itself moved, and when main.js asks (settleView).
 INSIDE_JOB = r"""
 local hwnd, state, message = ...
 jit.off()
@@ -2615,6 +2617,9 @@ local setAttribute = fn(WIDGETS, "?setAttribute@QWidget@@QEAAXW4WidgetAttribute@
 local winId = fn(WIDGETS, "?winId@QWidget@@QEBA_KXZ", "uintptr_t(*)(const void*)")
 local handleOf = fn(WIDGETS, "?windowHandle@QWidget@@QEBAPEAVQWindow@@XZ", "void*(*)(const void*)")
 local setGeometry = fn(GUI, "?setGeometry@QWindow@@QEAAXAEBVQRect@@@Z", "void(*)(void*, const int*)")
+local geometry = fn(GUI, "?geometry@QWindow@@QEBA?AVQRect@@XZ", "void*(*)(const void*, int*)")
+local widgetOf = fn(WIDGETS, "?find@QWidget@@SAPEAV1@_K@Z", "void*(*)(uintptr_t)")
+local windowRect = fn(USER, "GetWindowRect", "int(*)(uintptr_t, int*)")
 local appTest = fn(CORE, "?testAttribute@QCoreApplication@@SA_NW4ApplicationAttribute@Qt@@@Z", "bool(*)(int)")
 local appSet = fn(CORE, "?setAttribute@QCoreApplication@@SAXW4ApplicationAttribute@Qt@@_N@Z", "void(*)(int, bool)")
 local getLong = fn(USER, "GetWindowLongPtrW", "intptr_t(*)(uintptr_t, int)")
@@ -2622,7 +2627,7 @@ local setLong = fn(USER, "SetWindowLongPtrW", "intptr_t(*)(uintptr_t, int, intpt
 local MetaFn, voidp, voidpp, voidppp = ffi.typeof("const void*(*)(const void*)"), ffi.typeof("void*"), ffi.typeof("void**"), ffi.typeof("void***")
 local charp, intp, intpp, uptrpp, intptr = ffi.typeof("char*"), ffi.typeof("int*"), ffi.typeof("int**"), ffi.typeof("uintptr_t**"), ffi.typeof("intptr_t")
 local zero, list = ffi.new("int[2]"), ffi.new("void*[1]")
-local spot, base, box = ffi.new("int[2]"), ffi.new("int[2]"), ffi.new("int[4]")
+local spot, base, box, is, rc = ffi.new("int[2]"), ffi.new("int[2]"), ffi.new("int[4]"), ffi.new("int[4]"), ffi.new("int[4]")
 
 local function code(write)      -- native code from a list of bytes
   local b = {}
@@ -2642,35 +2647,57 @@ local function code(write)      -- native code from a list of bytes
   return mem
 end
 
--- in front of a view's window procedure: on WM_DESTROY its child window (the panel) is hidden and handed to the desktop
+-- in front of a view's window procedure: on WM_DESTROY its child window (the panel) is hidden and handed to the desktop;
+-- when it was moved, resized or shown, our message asks for a look at its place once Qt is done (see settle)
 local GetWindow, ShowWindow, SetParent = address(USER, "GetWindow"), address(USER, "ShowWindow"), address(USER, "SetParent")
+local PostMessage = address(USER, "PostMessageW")
+local PLACE = 2 ^ 32
 local guards = {}      -- one per window procedure; all of Qt's windows share the same one
 local function guard(old)
   local k = tostring(old)
   if not guards[k] then
-    guards[k] = code(function(add, add32, add64, call)
-      add(0x83, 0xFA, 0x02)                                 -- cmp edx, WM_DESTROY
-      add(0x74, 0x0C)                                       -- je gone
+    guards[k] = code(function(add, add32, add64, call, b)
+      local function save()
+        add(0x48, 0x83, 0xEC, 0x58)                         -- sub rsp, 58h
+        add(0x48, 0x89, 0x4C, 0x24, 0x28)                   -- mov [rsp+28h], rcx
+        add(0x48, 0x89, 0x54, 0x24, 0x30)                   -- mov [rsp+30h], rdx
+        add(0x4C, 0x89, 0x44, 0x24, 0x38)                   -- mov [rsp+38h], r8
+        add(0x4C, 0x89, 0x4C, 0x24, 0x40)                   -- mov [rsp+40h], r9
+      end
+      local function goOn()
+        add(0x48, 0x8B, 0x4C, 0x24, 0x28)
+        add(0x48, 0x8B, 0x54, 0x24, 0x30)
+        add(0x4C, 0x8B, 0x44, 0x24, 0x38)
+        add(0x4C, 0x8B, 0x4C, 0x24, 0x40)
+        add(0x48, 0x83, 0xC4, 0x58)                         -- add rsp, 58h
+        add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)          -- jmp old
+      end
+      local function je()                                   -- je to where the returned function is called
+        add(0x0F, 0x84) add32(0)
+        local at = #b
+        return function() local d = #b - at b[at - 3], b[at - 2] = d % 256, math.floor(d / 256) end
+      end
+      add(0x83, 0xFA, 0x02) local gone = je()               -- cmp edx, WM_DESTROY
+      add(0x83, 0xFA, 0x47) local moved = je()              -- cmp edx, WM_WINDOWPOSCHANGED
       add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)            -- jmp old
-      -- gone:
-      add(0x48, 0x83, 0xEC, 0x58)                           -- sub rsp, 58h
-      add(0x48, 0x89, 0x4C, 0x24, 0x28)                     -- mov [rsp+28h], rcx
-      add(0x48, 0x89, 0x54, 0x24, 0x30)                     -- mov [rsp+30h], rdx
-      add(0x4C, 0x89, 0x44, 0x24, 0x38)                     -- mov [rsp+38h], r8
-      add(0x4C, 0x89, 0x4C, 0x24, 0x40)                     -- mov [rsp+40h], r9
+      gone()
+      save()
       add(0xBA) add32(5) call(GetWindow)                    -- GetWindow(view, GW_CHILD)
       add(0x48, 0x89, 0x44, 0x24, 0x48)                     -- mov [rsp+48h], rax
       add(0x48, 0x85, 0xC0)                                 -- test rax, rax
-      add(0x74, 36)                                         -- jz back
+      add(0x74, 36)                                         -- jz over
       add(0x48, 0x89, 0xC1, 0x31, 0xD2) call(ShowWindow)    -- ShowWindow(child, SW_HIDE)
       add(0x48, 0x8B, 0x4C, 0x24, 0x48, 0x31, 0xD2) call(SetParent)      -- SetParent(child, NULL)
-      -- back:
-      add(0x48, 0x8B, 0x4C, 0x24, 0x28)
-      add(0x48, 0x8B, 0x54, 0x24, 0x30)
-      add(0x4C, 0x8B, 0x44, 0x24, 0x38)
-      add(0x4C, 0x8B, 0x4C, 0x24, 0x40)
-      add(0x48, 0x83, 0xC4, 0x58)                           -- add rsp, 58h
-      add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)            -- jmp old
+      -- over:
+      goOn()
+      moved()
+      save()
+      add(0x49, 0xB8) add32(0) add32(1)                     -- mov r8, 100000000h (PLACE)
+      add(0x49, 0x01, 0xC8)                                 -- add r8, rcx
+      add(0x48, 0xB9) add64(hwnd)          -- mov rcx, main window
+      add(0xBA) add32(message)
+      add(0x45, 0x31, 0xC9) call(PostMessage)               -- PostMessage(main, message, PLACE + view, 0)
+      goOn()
     end)
   end
   return guards[k]
@@ -2724,14 +2751,41 @@ local function find()
   return answer
 end
 
+-- Qt works out a view's place from the widgets around it at that moment; when one of those moves afterwards, a view with
+-- a handle of its own stays behind. Is it where its widget is? If not it is put there.
+local tried = {}
+local function settle(h)
+  local w = widgetOf(h)
+  if w == nil or not isVisible(w) then return 0 end
+  local win = handleOf(w)
+  if win == nil then return 0 end
+  toGlobal(w, spot, zero) toGlobal(windowOf(w), base, zero)
+  local r = ffi.cast(intpp, ffi.cast(charp, w) + 40)[0]
+  box[0], box[1] = spot[0] - base[0], spot[1] - base[1]
+  box[2], box[3] = box[0] + r[7] - r[5], box[1] + r[8] - r[6]
+  geometry(win, is)
+  local right = is[0] == box[0] and is[1] == box[1] and is[2] == box[2] and is[3] == box[3]
+  if right and windowRect(h, rc) ~= 0 and rc[2] - rc[0] == box[2] - box[0] + 1 then right = rc[0] == spot[0] and rc[1] == spot[1] end
+  if right then tried[h] = nil return 1 end
+  local place = box[0] .. " " .. box[1] .. " " .. box[2] .. " " .. box[3]
+  local t = tried[h]
+  if not t or t.place ~= place then t = { place = place, n = 0 } tried[h] = t end
+  t.n = t.n + 1
+  if t.n > 5 then return 3 end                               -- it doesn't take it: no endless tries
+  setGeometry(win, box)
+  return 2
+end
+
 local page = ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04)      -- first byte: ask() is running; at 8: what was asked for
 if page == nil then error("no memory", 0) end
 local wanted = ffi.cast("int64_t*", page) + 1
 local told = false
 local function ask()
   local n = tonumber(wanted[0])
-  if n >= 2 then return handles[n - 1] or 0 end
-  local ok, r = pcall(find)
+  local ok, r
+  if n >= PLACE then ok, r = pcall(settle, n - PLACE)
+  elseif n >= 2 then return handles[n - 1] or 0
+  else ok, r = pcall(find) end
   if ok then return r end
   if not told then
     told = true
@@ -2743,7 +2797,7 @@ end
 
 -- in front of the main window's procedure: our message with wParam 0 is answered with a number (is it here?), with 1
 -- ask() looks for the views and answers with the visible one, with 2, 3, ... it goes through all views of that look (0 =
--- no more). Every other message goes on untouched.
+-- no more), with PLACE + a view it checks that view's place (1 = right, 2 = put right). Every other message goes on untouched.
 local L = ffi.cast(voidp, ffi.cast("uintptr_t", state))
 local settop, pushvalue = address(LUA, "lua_settop"), address(LUA, "lua_pushvalue")
 local pcallAt, tointeger = address(LUA, "lua_pcall"), address(LUA, "lua_tointeger")

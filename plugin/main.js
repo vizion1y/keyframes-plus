@@ -274,6 +274,15 @@ function place() {
     placed = k;
     send('kf:place', { x: 0, y: 0, w: s.w, h: s.h });
 }
+// Qt can leave the view behind when only something around it moved (kfworker.py, settle): the helper puts it right. Asked
+// often while the view has just come up, a few times a second after that
+let settling = false, settleAt = 0, shownAt = 0;
+function settleView(now) {
+    if (!helper || settling || now < settleAt) return;
+    settling = true;
+    settleAt = now + (now - shownAt < 1500 ? 0 : idleFor(3000) ? 1000 : 200);
+    W.call(rmain, msg, 0x100000000n + host, 1000).finally(() => { settling = false; });
+}
 let seeking = false, seekUntil = 0, seekNext = 0, seekStep = 0;
 async function seek() {
     if (seeking || !helper || !rmain) return;
@@ -455,7 +464,7 @@ function watchFocus() {
 // ---------------- what Windows says, a few dozen times a second ----------------
 let watchT = null, watchSlow = false, wasShown = false;
 function nowShown() {
-    wasShown = true;
+    wasShown = true; shownAt = Date.now(); settleAt = 0;
     if (viewWasOn === false && viewPage === 'fusion') viewOpened = true;
     viewWasOn = true; viewPage = 'fusion';
     send('kf:dockState', { docked, visible: true, shown: true, err: null, opened: viewOpened });
@@ -478,7 +487,7 @@ function watch() {
                 }
                 if (on && !wasShown) nowShown();
                 else if (!on && wasShown) { wasShown = false; seekFor(3000); send('kf:dockState', { docked, visible: false, shown: false, err: null }); if (dockT) { clearTimeout(dockT); dockT = null; dockLoop(); } }
-                if (on) { place(); matchScale(); } else if (now < seekUntil && now >= seekNext) { seekStep = Math.min(400, seekStep * 1.5); seekNext = now + seekStep; seek(); }
+                if (on) { place(); matchScale(); settleView(now); } else if (now < seekUntil && now >= seekNext) { seekStep = Math.min(400, seekStep * 1.5); seekNext = now + seekStep; seek(); }
             }
             placePop(); watchFocus(); popMouse();
             const on = shown();

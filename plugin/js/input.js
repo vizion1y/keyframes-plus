@@ -304,7 +304,7 @@ const ACTIONS = {
   smooth: () => setInterp('smooth'), flat: () => setInterp('flat'), linear: () => setInterp('linear'), hold: () => cycleHold(),
   del: () => deleteSelected(), fit: () => fit(), undo: () => undo(), redo: () => redo(),
   all: () => { sel.clear(); for (const row of rows) if (row.type === 'ctrl' || !row.open) for (const s2 of splinesOfRow(row)) if (s2) for (const kk of M.keys[s2] || []) sel.add(id(s2, kk.t)); redraw(); },
-  deselect: () => { if (UI.stretch) toggleStretch(); sel.clear(); rowSel.clear(); focusS = null; closeMenu(); redraw(); },   // Escape also clears the paste target   // Escape also ends Time stretch
+  deselect: () => { if (UI.stretch) toggleStretch(); sel.clear(); rowSel.clear(); focusS = null; closeMenu(); closeCtx(); redraw(); },   // Escape also clears the paste target   // Escape also ends Time stretch
   copy: () => copyKeys(), paste: () => pasteKeys(), ease: () => toggleEase(), reverse: () => reverseKeys(),
   stretch: () => toggleStretch(), mode: () => toggleMode(),
   snap: () => { UI.snap = !UI.snap; save('ui', UI); syncMenu(); },
@@ -346,7 +346,6 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (easeAct) { e.preventDefault(); if (e.key === 'Escape') cancelEase(); return; }   // nor while an ease slider is held
-  if (e.key === 'Escape' && [menu, cmenu].some((m) => m.classList.contains('open'))) { e.preventDefault(); closeMenu(); closeCtx(); return; }   // only the menu
   const rk = resolveKey(e);
   if (rk) { e.preventDefault(); if (!e.repeat) ask('passkey', { vk: rk.vk, ctrl: !!rk.ctrl, shift: !!rk.shift }); return; }
   const c = comboOf(e); if (!c) return;
