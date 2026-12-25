@@ -3327,6 +3327,8 @@ def write_keys(c, m):
             sp.DeleteKeyFrames(t)
         except Exception:
             pass
+    if stray:
+        sp.SetKeyFrames(d, True)      # deleting a key gave its neighbours other handles (an undo would bring those back)
     fd = dict((float(k[0]), {1: float(k[1]), "Flags": dict((f, True) for f in k[6] if not str(f).startswith("__"))})
               for k in m["keys"] if len(k) > 6 and k[6])
     if fd:
