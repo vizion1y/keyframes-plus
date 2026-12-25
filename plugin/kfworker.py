@@ -2457,8 +2457,8 @@ end)
 out[#out + 1] = "B\t" .. esc(answer)
 """
 
-# The "+" is a drawing (three pluses, one behind the other, the front one in the panel's accent colour): two labels on the
-# button, one for the open view and one for the closed. Qt itself shows the right one (the button's toggled signal), no
+# The "+" is a drawing (raised, in the panel's accent colour): two labels on the button, one for the open view and one for
+# the closed. Qt itself shows the right one (the button's toggled signal), no
 # script is called for that. Spaces behind the name make room for it. Where the name ends is looked up in a picture of the
 # button. ACCENT = 0xRRGGBB, or nil for a plain "+" - also what it falls back to if anything about the drawing fails.
 BUTTON_JOB = r"""
@@ -2540,14 +2540,13 @@ local function prepare()      -- looks up everything the drawing needs before an
   local depth = fn(GUI, "?depth@QImage@@QEBAHXZ", "int(*)(const void*)")
   if not checkable(button) then error("not checkable", 0) end
 
-  -- the sizes of the drawing are for a 15 px name: 30 x 22 units, 13 px high, its middle 5 px above the name's middle
+  -- a "+" of 7.3 px next to a 15 px name, its middle 5 px above the name's middle
   local font, info, metrics = fontOf(button), ffi.new("void*[4]"), ffi.new("void*[4]")
   newInfo(info, font)
   local px = pixelSize(info)
   freeInfo(info)
   if px < 6 or px > 60 then error("font size " .. px, 0) end
-  local unit = 13 / 22 * px / 15
-  local room = math.ceil(30 * unit)
+  local size = 7.3 * px / 15
 
   -- from here on the button changes; an error leads to the plain "+"
   return function()
@@ -2557,7 +2556,7 @@ local function prepare()      -- looks up everything the drawing needs before an
     repeat
       spaces = spaces .. SPACE
       local n = advance(metrics, str(spaces), -1)
-    until n >= room or #spaces > 60
+    until n >= size or #spaces > 60
     freeMetrics(metrics)
     setText(button, str("Keyframes" .. spaces))
     local p = parentOf(button)                              -- the bar makes room at once, not a moment later
@@ -2584,52 +2583,32 @@ local function prepare()      -- looks up everything the drawing needs before an
     end
     freeImage(image)
     if not last or ratio < 0.5 then error("no name in the picture", 0) end
-    if w - last < room * ratio - 2 then error(("no room, name ends at %d of %d"):format(last, w), 0) end
 
-    -- the drawing on whole pixels of the screen, so it stays sharp: bars and the steps between the three
-    local u = unit * ratio
-    local thick, step = math.max(1, math.floor(5 * u + 0.5)), math.max(1, math.floor(4 * u + 0.5))
-    local long = math.ceil(19 * u - 0.5)
-    if (long - thick) % 2 ~= 0 then long = long + 1 end
-    local gap = math.max(1, math.floor(1.5 * u + 0.5))
-    local rim = 0.9 * u                                     -- cut out of the ones behind
+    -- the drawing on whole pixels of the screen, so it stays sharp
+    local thick = math.max(1, math.floor(size * ratio / 3.5 + 0.5))
+    local arm = math.floor((size * ratio - thick) / 2 + 0.5)
+    local long, gap = thick + 2 * arm, math.max(1, math.floor(ratio * px / 15 + 0.5))
+    if w - last < gap + long then error(("no room, name ends at %d of %d"):format(last, w), 0) end
     local left = math.floor(last / ratio)                   -- the label starts at a whole point, the drawing at a whole pixel
     local inset = last + gap - math.floor(left * ratio + 0.5)
-    local wPt = math.ceil((inset + long + 2 * step) / ratio)
     local top = h / 2 - 5 * px / 15 * ratio - long / 2
     local topPt = math.max(0, math.floor(top / ratio))
     local down = math.max(0, math.floor(top - topPt * ratio + 0.5))
-    local hPt = math.ceil((down + long) / ratio)
+    local wPt, hPt = math.ceil((inset + long) / ratio), math.ceil((down + long) / ratio)
     local wPx, hPx = math.floor(wPt * ratio + 0.5), math.floor(hPt * ratio + 0.5)
-    local function cross(x, y, i, more)                     -- is this point in plus i, or no further than "more" from it?
-      local dx, dy = math.abs(x - inset - i * step - long / 2), math.abs(y - down - long / 2)
-      local a, b = long / 2 + more, thick / 2 + more
-      return (dx <= a and dy <= b) or (dx <= b and dy <= a)
-    end
-    local function label(name, text, front)                 -- text: the grey of the name, front: how strong the colour is
-      local rgb = { math.floor(ACCENT / 65536) % 256, math.floor(ACCENT / 256) % 256, ACCENT % 256 }
-      local strong = { [0] = 0.35, 0.65, front }
+    local function label(name, strong)                      -- strong: 0 to 1
       local img, pix = ffi.new("void*[8]"), ffi.new("void*[8]")
       newImage(img, wPx, hPx, 6)                            -- ARGB32_Premultiplied
       local d, bpl = bits(img), line(img)
       if d == nil then freeImage(img) error("no picture", 0) end
-      for y = 0, hPx - 1 do
-        for x = 0, wPx - 1 do
-          local a, r, g, b = 0, 0, 0, 0
-          for k = 0, 15 do
-            local sx, sy = x + (k % 4 + 0.5) / 4, y + (math.floor(k / 4) + 0.5) / 4
-            for i = 2, 0, -1 do
-              if cross(sx, sy, i, 0) then
-                local s = strong[i]
-                a = a + s
-                if i == 2 then r, g, b = r + s * rgb[1], g + s * rgb[2], b + s * rgb[3] else r, g, b = r + s * text, g + s * text, b + s * text end
-                break
-              end
-              if cross(sx, sy, i, rim) then break end
-            end
+      ffi.fill(d, bpl * hPx)
+      for y = 0, long - 1 do
+        for x = 0, long - 1 do
+          if (x >= arm and x < arm + thick) or (y >= arm and y < arm + thick) then
+            local at = (y + down) * bpl + (x + inset) * 4
+            for i = 0, 2 do d[at + i] = math.floor(ACCENT / 256 ^ i) % 256 * strong + 0.5 end      -- blue, green, red
+            d[at + 3] = 255 * strong + 0.5
           end
-          local at = y * bpl + x * 4
-          d[at], d[at + 1], d[at + 2], d[at + 3] = b / 16 + 0.5, g / 16 + 0.5, r / 16 + 0.5, a / 16 * 255 + 0.5
         end
       end
       fromImage(pix, img, 0)
@@ -2648,13 +2627,13 @@ local function prepare()      -- looks up everything the drawing needs before an
       raise(w)
       return w
     end
-    local on, off = label(ON, 246, 1), label(OFF, 149, 0.7)
+    local on, off = label(ON, 1), label(OFF, 0.8)
     local c = ffi.new("void*[2]")
     connect(c, button, "2toggled(bool)", on, "1setVisible(bool)", 0) connected(c)
     connect(c, button, "2toggled(bool)", off, "1setHidden(bool)", 0) connected(c)
     setHidden(on, not checked(button))
     setHidden(off, checked(button))
-    return ("drawn, name %d px, %d x %d at %d %d, scale %g"):format(px, wPt, hPt, left, topPt, ratio)
+    return ("drawn, name %d px, plus %d px at %d %d, scale %g, button %d"):format(px, long, left, topPt, ratio, w / ratio)
   end
 end
 
@@ -2692,7 +2671,7 @@ return answer
 """
 
 BUTTON_MARK = os.path.join(DATA_DIR, "button-rename.txt")
-BUTTON_RED = "#e74c40"      # without an accent
+BUTTON_RED = "#d93025"      # without an accent
 # state: "new" (to be done), "ask" (waiting for the answer), "check" (answered, does Resolve go on?), "done"
 _button = {"state": "new", "since": None, "tok": 0, "t": 0.0, "want": None, "has": None, "keep": None}
 

@@ -2,7 +2,7 @@
 
 ## Next
 
-- The "+" of the Keyframes+ button above the Fusion page is now a small drawing in the panel's accent color (red without one). If it can't be drawn, the plain "+" stays
+- The "+" of the Keyframes+ button above the Fusion page is now a small raised plus in the panel's accent color (red without one). If it can't be drawn, the plain "+" stays
 
 ## 1.0.4 (2026-12-25)
 
