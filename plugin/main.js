@@ -458,9 +458,15 @@ function popMouse() {
 // menus are clicked without taking the keyboard; the settings, the key box and the number box need it
 ipcMain.handle('kf:popFocus', (_e, on) => {
     if (!pop || pop.isDestroyed()) return;
-    const had = pop.isFocused();
-    pop.setFocusable(!!on); pop.setSkipTaskbar(true);
-    if (on) { focusHold = Date.now() + 500; pop.focus(); pop.webContents.focus(); } else if (had) takeFocus(true);
+    if (!on) {
+        if (pop.isFocused()) takeFocus(true);
+        // setFocusable(false) activates whatever window lies below this one. That has to be the active one already: another
+        // one would come up in the middle of the click that closed the settings, and Resolve would drop that click
+        W.above(popH, W.foreground());
+        pop.setFocusable(false);
+        W.above(popH, rmain);
+    } else { focusHold = Date.now() + 500; pop.setFocusable(true); pop.focus(); pop.webContents.focus(); }
+    pop.setSkipTaskbar(true);
 });
 
 // ---------------- keyboard ----------------

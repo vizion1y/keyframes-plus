@@ -73,6 +73,7 @@ const W = {
     moved(h) { u.Post(h, 0x3, 0, 0); },   // WM_MOVE: Chromium only takes it as a sign to look where the window is
     // a window of ours that belongs to Resolve's: it stays above it and is minimized with it
     own(h, main) { u.SetLong(h, GWLP_OWNER, Number(main)); },
+    above(h, x) { if (x && x !== h) u.SetPos(h, Number(big(u.GetWindow(x, 3))), 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x200); },   // right above x (3: the window above that)
     raise(h) { u.SetPos(h, 0, 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x200); },
     // keyboard
     foreground: () => big(u.Foreground()),
