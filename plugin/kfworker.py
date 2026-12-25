@@ -1828,6 +1828,223 @@ def plain_window(our):
     return res
 
 
+# ---------------- Resolve's "Keyframes" button ----------------
+# The button in the bar above the Fusion page opens the view the panel covers, so it reads "Keyframes+" while the
+# panel is in use. Resolve offers no way to do this: a script inside Resolve asks Qt, on Resolve's interface thread,
+# to give the button another text. Nothing is stored, Resolve starts with its own text again.
+# - Everything is looked up and compared first (Qt 5, the button's name, class and present text). If anything
+#   differs - another Resolve version, another language - nothing is touched.
+# - Asked once per worker, when the Fusion page is showing and Resolve is idle. Never repeated.
+# - BUTTON_MARK exists while it runs. Found at the next start, Resolve did not survive the last try: this Resolve
+#   version is left alone from then on.
+# The interface thread gets a Lua state of its own: Fusion's shared one must never run on two threads. A message hook
+# hands it over: a few bytes of native code pass every message on, except ours, which calls lua_pcall there.
+BUTTON_LUA = r"""
+local ok, answer = pcall(function()
+  jit.off(true, true)   -- this script only, not Fusion's whole Lua state
+  local ffi = require("ffi")
+  if ffi.arch ~= "x64" then return "not x64" end
+  for _, d in ipairs{
+    'void* kfp_module(const char*) __asm__("GetModuleHandleA");',
+    'void* kfp_address(void*, const char*) __asm__("GetProcAddress");',
+    'uint32_t kfp_pid(void) __asm__("GetCurrentProcessId");',
+    'void* kfp_alloc(void*, size_t, uint32_t, uint32_t) __asm__("VirtualAlloc");',
+    'int kfp_protect(void*, size_t, uint32_t, uint32_t*) __asm__("VirtualProtect");',
+  } do pcall(ffi.cdef, d) end
+  local C = ffi.C
+  local function address(dll, name)
+    local m = C.kfp_module(dll)
+    local p = m ~= nil and C.kfp_address(m, name) or nil
+    if p == nil then error("missing " .. name, 0) end
+    return p
+  end
+  local function fn(dll, name, sig) return ffi.cast(sig, address(dll, name)) end
+  local LUA, USER = "lua5.1.dll", "user32.dll"
+  local newstate = fn(LUA, "luaL_newstate", "void*(*)(void)")
+  local openlibs = fn(LUA, "luaL_openlibs", "void(*)(void*)")
+  local load = fn(LUA, "luaL_loadstring", "int(*)(void*, const char*)")
+  local pushnumber = fn(LUA, "lua_pushnumber", "void(*)(void*, double)")
+  local tolstring = fn(LUA, "lua_tolstring", "const char*(*)(void*, int, size_t*)")
+  local close = fn(LUA, "lua_close", "void(*)(void*)")
+  local pcallAt, nextHook = address(LUA, "lua_pcall"), address(USER, "CallNextHookEx")
+  local threadOf = fn(USER, "GetWindowThreadProcessId", "uint32_t(*)(void*, uint32_t*)")
+  local setHook = fn(USER, "SetWindowsHookExA", "void*(*)(int, void*, void*, uint32_t)")
+  local unhook = fn(USER, "UnhookWindowsHookEx", "int(*)(void*)")
+  local register = fn(USER, "RegisterWindowMessageA", "uint32_t(*)(const char*)")
+  local send = fn(USER, "SendMessageTimeoutA", "intptr_t(*)(void*, uint32_t, uintptr_t, intptr_t, uint32_t, uint32_t, uintptr_t*)")
+
+  local h = ffi.cast("void*", ffi.cast("uintptr_t", HWND))
+  local pid = ffi.new("uint32_t[1]")
+  local thread = threadOf(h, pid)
+  if thread == 0 or pid[0] ~= C.kfp_pid() then return "not Resolve's window" end
+  local message = register("KeyframesPlus.Button")
+  if message == 0 then return "no message" end
+
+  local L = newstate()
+  if L == nil then return "no Lua state" end
+  openlibs(L)
+  if load(L, JOB) ~= 0 then close(L) return "job does not compile" end
+  pushnumber(L, HWND)
+
+  local b = {}
+  local function add(...) for _, v in ipairs{...} do b[#b + 1] = v end end
+  local function add32(v) for i = 0, 3 do add(math.floor(v / 256 ^ i) % 256) end end
+  local function addPtr(p)
+    local raw = ffi.new("uintptr_t[1]", ffi.cast("uintptr_t", p))
+    local c = ffi.cast("uint8_t*", raw)
+    for i = 0, 7 do add(c[i]) end
+  end
+  -- hook(code rcx, wParam rdx, CWPSTRUCT* r8)
+  add(0x85, 0xC9, 0x78, 57)                          -- test ecx, ecx / js next
+  add(0x41, 0x81, 0x78, 0x10) add32(message)         -- cmp dword [r8+16], message
+  add(0x75, 47)                                      -- jne next
+  add(0x48, 0x83, 0xEC, 0x28)                        -- sub rsp, 28h
+  add(0x48, 0xB9) addPtr(L)                          -- mov rcx, L
+  add(0xBA) add32(1)                                 -- mov edx, 1   (arguments)
+  add(0x41, 0xB8) add32(1)                           -- mov r8d, 1   (results)
+  add(0x45, 0x31, 0xC9)                              -- xor r9d, r9d
+  add(0x48, 0xB8) addPtr(pcallAt) add(0xFF, 0xD0)    -- mov rax, lua_pcall / call rax
+  add(0x48, 0x83, 0xC4, 0x28, 0x31, 0xC0, 0xC3)      -- add rsp, 28h / xor eax, eax / ret
+  assert(#b == 61)                                   -- next: CallNextHookEx(0, code, wParam, lParam)
+  add(0x4D, 0x89, 0xC1, 0x49, 0x89, 0xD0, 0x89, 0xCA, 0x31, 0xC9)
+  add(0x48, 0xB8) addPtr(nextHook) add(0xFF, 0xE0)
+  local mem = C.kfp_alloc(nil, 4096, 0x3000, 0x04)
+  if mem == nil then close(L) return "no memory" end
+  local p = ffi.cast("uint8_t*", mem)
+  for i, v in ipairs(b) do p[i - 1] = v end
+  if C.kfp_protect(mem, 4096, 0x20, ffi.new("uint32_t[1]")) == 0 then close(L) return "not executable" end
+
+  local hook = setHook(4, mem, nil, thread)          -- WH_CALLWNDPROC, that thread only
+  if hook == nil then close(L) return "no hook" end
+  -- a time limit: the interface thread may itself be waiting for this script thread (closing a project)
+  local done = send(h, message, 0, 0, 0, 2000, nil)
+  unhook(hook)                                       -- the 4 KB stay: a message may still be passing through
+  if done == 0 then return "busy" end                -- L stays too: the job may still be running
+  local s = tolstring(L, -1, nil)
+  local r = s ~= nil and ffi.string(s) or "no answer"
+  close(L)
+  return r
+end)
+out[#out + 1] = "B\t" .. esc(answer)
+"""
+
+BUTTON_JOB = r"""
+local hwnd = ...
+jit.off()
+local ffi = require("ffi")
+ffi.cdef('void* GetModuleHandleA(const char*); void* GetProcAddress(void*, const char*);')
+local function address(dll, name)
+  local m = ffi.C.GetModuleHandleA(dll)
+  local p = m ~= nil and ffi.C.GetProcAddress(m, name) or nil
+  if p == nil then error("missing " .. name, 0) end
+  return p
+end
+local function fn(dll, name, sig) return ffi.cast(sig, address(dll, name)) end
+local CORE, WIDGETS = "Qt5Core.dll", "Qt5Widgets.dll"
+local version = fn(CORE, "qVersion", "const char*(*)(void)")
+local fromUtf8 = fn(CORE, "?fromUtf8@QString@@SA?AV1@PEBDH@Z", "void*(*)(void*, const char*, int)")
+local free = fn(CORE, "??1QString@@QEAA@XZ", "void(*)(void*)")
+local same = fn(CORE, "??8@YA_NAEBVQString@@0@Z", "bool(*)(const void*, const void*)")
+local inherits = fn(CORE, "?inherits@QObject@@QEBA_NPEBD@Z", "bool(*)(const void*, const char*)")
+local findChild = fn(CORE, "?qt_qFindChild_helper@@YAPEAVQObject@@PEBV1@AEBVQString@@AEBUQMetaObject@@V?$QFlags@W4FindChildOption@Qt@@@@@Z",
+  "void*(*)(const void*, const void*, const void*, int)")
+local buttonType = address(WIDGETS, "?staticMetaObject@QPushButton@@2UQMetaObject@@B")
+local widgetOf = fn(WIDGETS, "?find@QWidget@@SAPEAV1@_K@Z", "void*(*)(uintptr_t)")
+local getText = fn(WIDGETS, "?text@QAbstractButton@@QEBA?AVQString@@XZ", "void*(*)(const void*, void*)")
+local setText = fn(WIDGETS, "?setText@QAbstractButton@@QEAAXAEBVQString@@@Z", "void(*)(void*, const void*)")
+
+if not ffi.string(version()):match("^5%.15%.") then return "other Qt" end
+local window = widgetOf(hwnd)
+if window == nil then return "no window" end
+local function str(s) local q = ffi.new("void*[1]") fromUtf8(q, s, #s) return q end
+local name, native, ours, text = str("btnFusionToggleLayersInSSM"), str("Keyframes"), str("Keyframes+"), ffi.new("void*[1]")
+local answer
+local button = findChild(window, name, buttonType, 1)   -- 1 = Qt::FindChildrenRecursively
+if button == nil then answer = "no button"
+elseif not inherits(button, "UiIconTextButton") then answer = "other button"
+else
+  getText(button, text)
+  if same(text, ours) then answer = "already"
+  elseif not same(text, native) then answer = "other text"
+  else setText(button, ours) answer = "renamed" end
+  free(text)
+end
+free(name) free(native) free(ours)
+return answer
+"""
+
+BUTTON_MARK = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "vizion1y-keyframes", "button-rename.txt")
+# state: "new" (not tried), "ask" (waiting for the answer), "check" (answered, does Resolve go on?), "done"
+_button = {"state": "new", "since": None, "tok": 0, "t": 0.0}
+
+
+def resolve_version():
+    try:
+        return str(resolve.GetVersionString())
+    except Exception:
+        return ""
+
+
+def button_idle(h):
+    # no dialog open (Resolve disables its main window then) and the interface thread answers at once
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    h = wintypes.HWND(int(h))
+    if not u.IsWindowEnabled(h):
+        return False
+    return bool(u.SendMessageTimeoutW(h, 0, 0, 0, 0x0002, 100, None))   # WM_NULL, SMTO_ABORTIFHUNG
+
+
+def button_tick(c, r):
+    """called with every dock answer (4-10 times a second), never waits for the rename"""
+    b = _button
+    if b["state"] == "done":
+        return
+    t = now()
+    try:
+        if b["state"] == "new":
+            if r.get("page") != "fusion" or r.get("minimized") or not r.get("rh"):
+                b["since"] = None
+                return
+            if b["since"] is None:
+                b["since"] = t
+            if t - b["since"] < 3.0:   # the page has settled
+                return
+            if not button_idle(r["rh"]):
+                b["since"] = None
+                return
+            b["state"] = "done"   # whatever happens below: only this one try
+            v = resolve_version()
+            if not v:
+                return
+            try:
+                with open(BUTTON_MARK, encoding="utf-8") as fh:
+                    if fh.read().strip() == v:
+                        log.info("Keyframes button: left alone, Resolve %s did not survive the last rename", v)
+                        return
+            except FileNotFoundError:
+                pass
+            with open(BUTTON_MARK, "w", encoding="utf-8") as fh:
+                fh.write(v)
+            b["tok"] = lua_request(c, "button", "local HWND = %d\nlocal JOB = [==[%s]==]\n" % (int(r["rh"]), BUTTON_JOB) + BUTTON_LUA)
+            b["t"] = t
+            b["state"] = "ask"
+        elif b["state"] == "ask":
+            lines = lua_collect("button", b["tok"])
+            if lines is None and t - b["t"] < 10.0:
+                return
+            log.info("Keyframes button: %s", lines[0].split("\t")[-1] if lines else "no answer")
+            b["t"] = t
+            b["state"] = "check"
+        elif t - b["t"] > 1.0 and button_idle(r.get("rh") or 0):   # Resolve is still fine: the mark can go
+            b["state"] = "done"
+            os.remove(BUTTON_MARK)
+    except Exception as e:
+        b["state"] = "done"
+        log.warning("Keyframes button: %s", e)
+
+
 # ---------------- commands ----------------
 def marker_colors(ms):
     # Fusion's comp markers have no colour: it lives on the Resolve markers they come from (timeline markers, or
@@ -3119,7 +3336,9 @@ def handle(m):
         c.Execute('comp:DoAction("Fusion_View_Show", {view = "%s", show = %s})' % (str(m["view"]).replace('"', ""), "true" if m.get("show") else "false"))
         return {"done": True}
     if cmd == "dock":
-        return dock_info(c, m.get("pids"))
+        r = dock_info(c, m.get("pids"))
+        button_tick(c, r)
+        return r
     if cmd == "setkeys":
         # Fusion's undo does not restore scripted replace/delete cleanly, so the panel keeps its own
         # undo history; EndUndo(False) keeps the change but leaves no broken entry in Fusion's stack
