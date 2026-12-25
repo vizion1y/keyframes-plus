@@ -3,13 +3,20 @@
 ## 1.0.3 (unreleased)
 
 - Keyframes+ now starts and closes together with Resolve. It uses a Fusion startup script (`.scriptlib`) instead of a Windows startup shortcut, so nothing runs in the background while Resolve is closed. "Start with Resolve" in Settings replaces "Start with Windows" and keeps your current choice; updating removes the old shortcut
-- The Keyframes button above the Fusion page now reads "Keyframes+" (in an English Resolve)
+- The panel is now called "Keyframes+" in its own header too, and so is the button above the Fusion page (in an English Resolve)
 - Opening the Keyframes view shows the panel right away, without Fusion's own view showing first
+- The panel uses less CPU while Resolve and the panel are not in use, and big comps are read in small steps
+- Groups and macros open with an arrow to show the tools inside, with or without keyframes
+- Moving or trimming the Timeline bar of a group or macro also moves or trims the tools inside; each of them can still be trimmed by itself
+- Reset trim is in every right-click menu; on a group or macro it resets everything inside
 - Timeline bars snap to the comp's first and last frame
 - Press N while dragging to flip snapping for that drag only
 - Undo and redo now include trims, also with Ctrl+Z in Resolve
 - Other tools can read which keys are selected in the panel, and the keys stay selected when such a tool edits them
 - Fixed: a trim made as the last change could be missing after saving and reopening the project
+- Fixed: Timeline bars of macros and groups could be missing
+- Fixed: a Timeline bar trimmed on one side only got longer when moved
+- Fixed: Timeline bars of textures and 3D tools could keep their old length after a trim
 - Fixed: Resolve could drop behind other open windows when the panel started
 - Fixed: the window that explains how to allow scripts in Resolve could not be moved or closed
 
