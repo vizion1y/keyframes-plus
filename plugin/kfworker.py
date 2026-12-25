@@ -204,6 +204,7 @@ class S:
     trims = {}            # comp -> trim steps for undo / redo, see trim_sync (kept across comp switches)
     t_trims = 0.0
     par = None            # tool name -> the group or macro it sits in, None = not read yet
+    flags_look = []       # key types written by the running commit, looked at again at its end: (curve, object, entries)
     kids_wait = None
     kids_run = None
     kids_due = False
@@ -3003,6 +3004,51 @@ def flag_entries(final):
     return d
 
 
+def put(sp, d, before=None):
+    # A merge write that is sure to arrive. Fusion drops the first one on a curve that a redo brought back (deleted and
+    # made again in a step that was undone and redone, see rebuild_spline): no error, nothing changes, the next one
+    # works (measured, Resolve 21.1.1). So look, and write again when nothing changed. Key types don't show here, see
+    # flags_arrived. before: the keys as they are, when the caller has just read them.
+    if before is None:
+        before = sp.GetKeyFrames() or {}
+    sp.SetKeyFrames(d, False)
+    if (sp.GetKeyFrames() or {}) == before:
+        sp.SetKeyFrames(d, False)
+
+
+def flags_arrived(c, todo):
+    # the same for writes that only change key types, all curves of an edit in one look. todo: [(name, sp, entries)]
+    if not todo:
+        return
+    lines = lua_wait(c, "types", LOCK_LUA + TYPES_LUA % ",".join(json.dumps(n) for n in dict.fromkeys(x[0] for x in todo)))
+    got = {}
+    for ln in lines or []:
+        p = ln.split("\t")
+        if p[0] == "C":
+            got[p[1]] = []
+        elif p[0] == "F" and len(p) >= 4:
+            got[p[1]].append((float(p[2]), _types(p[3].split(","))))
+    for n, sp, d in todo:
+        if n not in got:
+            continue      # not read: leave it
+        # a dropped write loses all of it; one that arrived is not repeated, it would disturb the keys next to it
+        if not any(_types(e["Flags"]) == f for t, e in d.items() for x, f in got[n] if abs(x - t) < EPS):
+            sp.SetKeyFrames(d, False)
+
+
+TYPES_LUA = r"""
+for _, n in ipairs({%s}) do
+  local s = comp:FindTool(n)
+  if s then out[#out + 1] = "C\t" .. n end
+  for _, x in ipairs(s and keyflags(s, n) or {}) do
+    local fl = {}
+    for k, v in pairs(x[2]) do if v then fl[#fl + 1] = k end end
+    out[#out + 1] = "F\t" .. n .. "\t" .. string.format("%%.17g", x[1]) .. "\t" .. table.concat(fl, ",")
+  end
+end
+"""
+
+
 def write_flags(sp, final, at=None):
     # at: frame -> the time Fusion actually holds for that key (moves can leave it a hair off)
     d = flag_entries(final)
@@ -3010,6 +3056,7 @@ def write_flags(sp, final, at=None):
         d = dict((at.get(t, t), e) for t, e in d.items())
     if d:
         sp.SetKeyFrames(d, False)
+    return d
 
 
 def cur_times(sp):
@@ -3064,7 +3111,8 @@ def rebuild_spline(c, sp, name, final):
 
 def commit_spline(c, it):
     # it: {s, orig: [[uid, t, v, lt, lv, rt, rv, flags]...], final: [[uid|None, t, ...]...]}
-    sp = S.splines.get(it["s"]) or c.FindTool(it["s"])
+    # looked up again: an undo or redo just before can have replaced the curve by another one of the same name
+    sp = c.FindTool(it["s"])
     if sp is None:
         raise RuntimeError("spline %s not found" % it["s"])
     S.splines[it["s"]] = sp
@@ -3134,10 +3182,12 @@ def commit_spline(c, it):
             nsp = rebuild_spline(c, sp, it["s"], final)
         else:
             if d:
-                sp.SetKeyFrames(d, False)
+                put(sp, d, cur)
             # key types: only where they change (every write to an existing key disturbs its neighbours)
-            write_flags(sp, [k for k in final if k[0] is None or k[0] not in orig
-                             or set(k[7] or []) != set(orig[k[0]][7] or [])], at)
+            fd = write_flags(sp, [k for k in final if k[0] is None or k[0] not in orig
+                                  or set(k[7] or []) != set(orig[k[0]][7] or [])], at)
+            if fd and not d:
+                S.flags_look.append((it["s"], sp, fd))
             nsp = sp
     S.flags[it["s"]] = dict((str(float(k[1])), list(k[7])) for k in final if k[7])
     S.sent.pop(it["s"], None)
@@ -3496,7 +3546,7 @@ def path_apply(c, real, want):
             if k is not None and not k["xy"]:
                 d[k["t"]] = {1: v}
         if d:
-            sp.SetKeyFrames(d, False)
+            put(sp, d)
 
 
 def path_driven(c, real):
@@ -3521,7 +3571,7 @@ def path_driven(c, real):
 def path_commit(c, real, its):
     # one path curve, both of its rows (items "<curve>#xy" and "<curve>"), from orig to final by key ids. Fusion
     # holds orig now (restored). Everything is checked before the first change, so a refused edit changes nothing.
-    sp = S.splines.get(real) or c.FindTool(real)
+    sp = c.FindTool(real)      # looked up again, see commit_spline
     if sp is None:
         raise RuntimeError("spline %s not found" % real)
     cur = path_read(c, real)
@@ -3610,12 +3660,14 @@ def path_commit(c, real, its):
         if (hdiff(o, k) and not moved) or (lost and not xy):
             e = key_entry(k)
             e[1] = v
-            sp.SetKeyFrames({h["t"]: e}, False)
+            put(sp, {h["t"]: e})
             hw.append((h["t"], k))
         elif not xy and abs(float(o[2]) - float(k[2])) > 1e-12:
-            sp.SetKeyFrames({h["t"]: {1: v}}, False)
+            put(sp, {h["t"]: {1: v}})
         if not xy and (added or (lost and _types(k[7]))):
-            sp.SetKeyFrames({h["t"]: {1: v, "Flags": dict((f, True) for f in k[7] if not str(f).startswith("__"))}}, False)
+            d = {h["t"]: {1: v, "Flags": dict((f, True) for f in k[7] if not str(f).startswith("__"))}}
+            sp.SetKeyFrames(d, False)
+            S.flags_look.append((attr(sp, "TOOLS_Name") or real, sp, d))
     # after a swap Fusion drops the first handle write on the pasted curve (measured, Resolve 21.1.1: flattening two
     # path keys left the first one unchanged). Read the handles back and write the ones that did not take again.
     if hw and (gone or xyt or drop_rest):
@@ -3639,7 +3691,7 @@ def path_commit(c, real, its):
             for tool_, iid in driven:
                 tool_.SetInput(iid, tool_.GetInput(iid, t), t)
         else:
-            sp.SetKeyFrames({t: key_entry(k)}, False)
+            put(sp, {t: key_entry(k)})
             fl = [f for f in (k[7] or []) if not str(f).startswith("__")]
             if fl:
                 sp.SetKeyFrames({t: {1: float(k[2]), "Flags": dict((f, True) for f in fl)}}, False)
@@ -3712,6 +3764,7 @@ def commit(c, m):
         before = None
     c.StartUndo(m.get("name") or "Keyframes+")
     step = None
+    S.flags_look = []
     try:
         step = trim_step(c, trims)
         for tr in trims:
@@ -3726,6 +3779,7 @@ def commit(c, m):
                     path_commit(c, r, [x for x in items if real_of(x["s"]) == r])
             else:
                 commit_spline(c, it)
+        flags_arrived(c, S.flags_look)
     except Exception as e:
         # a half-done step (e.g. a curve deleted but not re-created) must not stay: close it and undo it
         c.EndUndo(True)
@@ -3974,6 +4028,7 @@ def handle(m):
             c.Redo(1)
         trim_sync(c)
         S.sent = {}
+        S.splines = dict.fromkeys(S.splines)     # the names stay, the objects are looked up again: they may be other curves now
         S.flags_pending |= set(S.splines)
         S.count_sig = None
         S.tl_sig = None
