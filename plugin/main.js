@@ -282,6 +282,7 @@ const onCard = () => { try { return !/disabled|unavailable/.test(app.getGPUFeatu
 // has drawn the last one, so it is never behind by more than one
 let hooked = null, placing = 0, placeNext = null, toldAt = 0;
 function place() {
+    if (W.minimized(rmain)) return;
     const s = W.size(host), v = W.origin(host), o = W.origin(hwnd);
     if (s && v && o && s.w && s.h) put({ x: v.x - o.x, y: v.y - o.y, w: s.w, h: s.h });
 }
@@ -289,8 +290,12 @@ function put(r) {
     const k = [r.x, r.y, r.w, r.h].join();
     if (k === placed) { placeNext = null; return; }
     if (placing && Date.now() - placing < 250) { placeNext = r; return; }
+    if (r.x + r.w > cover.w || r.y + r.h > cover.h) {   // Resolve's window can have become bigger than any display
+        const c = biggest();
+        if (r.x + r.w > c.w || r.y + r.h > c.h) return;   // while Windows minimizes or restores Resolve: not a real place
+        cover = c; W.grow(hwnd, c.w, c.h);
+    }
     placed = k; placing = Date.now(); placeNext = null;
-    if (r.x + r.w > cover.w || r.y + r.h > cover.h) { cover = { w: Math.max(cover.w, r.x + r.w), h: Math.max(cover.h, r.y + r.h) }; W.grow(hwnd, cover.w, cover.h); }
     send('kf:place', r);
 }
 ipcMain.on('kf:placed', () => {

@@ -2635,6 +2635,8 @@ local getDC, releaseDC = fn(USER, "GetDCEx", "void*(*)(uintptr_t, void*, uint32_
 local fillRect = fn(USER, "FillRect", "int(*)(void*, const int*, void*)")
 local grey = fn("gdi32.dll", "CreateSolidBrush", "void*(*)(uint32_t)")(0x262626)
 local flushDC = fn("gdi32.dll", "GdiFlush", "int(*)(void)")
+local minimized = fn(USER, "IsIconic", "int(*)(uintptr_t)")
+local tell = fn(USER, "PostMessageW", "int(*)(uintptr_t, uint32_t, uintptr_t, intptr_t)")
 local regionBox = fn(USER, "GetWindowRgnBox", "int(*)(uintptr_t, int*)")
 local setRegion = fn(USER, "SetWindowRgn", "int(*)(uintptr_t, void*, int)")
 local mapPoints = fn(USER, "MapWindowPoints", "int(*)(uintptr_t, uintptr_t, int*, unsigned)")
@@ -2707,7 +2709,18 @@ end
 local corner, shows, strip = ffi.new("int[4]"), ffi.new("int[4]"), ffi.new("int[4]")
 local function cut(s, h, before, after)      -- the sheet shows where the view is; before and after get every strip it doesn't show any more
   if windowRect(h, corner) == 0 then return end
-  mapPoints(0, ancestor(h, 1), corner, 2)
+  local root = ancestor(h, 1)
+  if minimized(root) ~= 0 then return end
+  mapPoints(0, root, corner, 2)
+  -- minimizing, restoring and maximizing Resolve pushes everything in its window a few pixels up and to the left; Qt puts
+  -- its own windows back, the sheet has to be put back here
+  if windowRect(s, shows) ~= 0 then
+    mapPoints(0, root, shows, 2)
+    if shows[0] ~= 0 or shows[1] ~= 0 then
+      movePos(s, 0, 0, 0, 0, 0, 0x15)                          -- NOSIZE, NOZORDER, NOACTIVATE
+      if childOf(s, 5) ~= 0 then tell(childOf(s, 5), message, 0, 0) end
+    end
+  end
   if regionBox(s, shows) ~= 2 or shows[0] ~= corner[0] or shows[1] ~= corner[1] or shows[2] ~= corner[2] or shows[3] ~= corner[3] then      -- 2: one rectangle
     local x0, y0, x1, y1, left = shows[0], shows[1], shows[2], shows[3], {}
     if before then
