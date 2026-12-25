@@ -12,8 +12,8 @@ const POP = { win: null, x: 0, y: 0, down: false };
 const popHas = (el) => !!POP.win && el.ownerDocument === POP.win.document;
 // the element that has the keyboard, in whichever of the two windows is active
 const activeEl = () => (POP.win && POP.win.document.hasFocus() ? POP.win.document : document).activeElement;
-// where an element starts from the left, in the panel's coordinates
-const leftOf = (el) => el.getBoundingClientRect().left - (popHas(el) ? POP.x : 0);
+// where an element starts from the left, measured like a mouse event's clientX: in the panel's own window
+const leftOf = (el) => el.getBoundingClientRect().left + (popHas(el) ? OX - POP.x : 0);
 
 if (window.kf.inside) (() => {
   document.documentElement.classList.add('inside');
@@ -62,7 +62,7 @@ if (window.kf.inside) (() => {
   }
   for (const P of [MouseEvent.prototype, pw.MouseEvent.prototype]) for (const [k, off] of [['clientX', 'x'], ['clientY', 'y']]) {
     const get = Object.getOwnPropertyDescriptor(P, k).get;
-    Object.defineProperty(P, k, { configurable: true, enumerable: true, get() { const v = get.call(this); return this.view === pw ? v - POP[off] : v; } });
+    Object.defineProperty(P, k, { configurable: true, enumerable: true, get() { const v = get.call(this); return this.view === pw ? v - POP[off] + (off === 'x' ? OX : OY) : v; } });
   }
   pw.addEventListener('mousedown', () => { POP.down = true; }, true);
   pw.addEventListener('mouseup', () => { POP.down = false; }, true);

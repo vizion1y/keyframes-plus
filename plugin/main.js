@@ -241,42 +241,56 @@ function matchScale() {
 // Every comp has its own Keyframes view. The panel moves to the one that shows; the helper in Resolve (kfworker.py,
 // INSIDE_JOB) names it. While a view is closed or on another page the panel just stays in it: Windows hides and shows
 // it together with the view.
-let host = 0n;                        // the view it sits in
+let host = 0n, sheet = 0n;            // the view it shows for, and the sheet over it that holds its window (see inside.js)
 const views = new Set();              // the views named so far
 let msg = 0, helper = false, helperAt = 0, helperTries = 0;
 let placed = '';
 const shown = () => !!win && !win.isDestroyed() && (floating() ? win.isVisible()
-    : !!host && W.visible(host) && W.parent(hwnd) === host && !W.minimized(rmain));
+    : !!host && W.visible(host) && W.visible(hwnd) && W.parent(hwnd) === sheet && !W.minimized(rmain));
+let cover = { w: 0, h: 0 };           // the window's size: at least as far as the view reaches
 function biggest() {
-    let w = 1920, h = 1080;
+    let { w = 1920, h = 1080 } = W.size(rmain) || {};
     for (const d of screen.getAllDisplays()) { w = Math.max(w, Math.ceil(d.size.width * d.scaleFactor)); h = Math.max(h, Math.ceil(d.size.height * d.scaleFactor)); }
     return { w, h };
 }
 function enterView(v) {
     if (!win || !loaded || floating() || closedUntilHidden || !W.alive(v)) return;
-    const was = shown();
+    const was = shown(), at = W.sheet(v);
+    if (!at) return;
     if (!W.inView(hwnd) && win.isVisible()) win.hide();
     if (!W.inView(hwnd)) { win.setMinimumSize(1, 1); win.setAlwaysOnTop(false); }
-    const s = biggest();
-    if (!W.attach(hwnd, v, s.w, s.h)) return;
+    cover = biggest();
+    if (!onCard()) W.behind(v, false);
+    if (W.parent(hwnd) !== at) { if (!W.attach(hwnd, at, cover.w, cover.h)) return; } else W.grow(hwnd, cover.w, cover.h);
     ownedBy.delete(hwnd);
+    if (hooked !== win) { hooked = win; win.hookWindowMessage(msg, () => { if (host && !floating()) place(); }); }
     win.showInactive();   // Electron has to do it: it doesn't draw the page of a window that something else made visible
-    host = v; views.add(v); placed = '';
+    host = v; sheet = at; views.add(v); placed = '';
     matchScale(); place();
-    if (!was) nowShown();
+    follow();
+    if (!was && shown()) nowShown();
 }
 function leaveView() {
-    host = 0n; placed = '';
-    if (win && !win.isDestroyed() && W && W.inView(hwnd)) { win.hide(); W.detach(hwnd); }
+    if (host && !onCard()) W.behind(host, true);
+    host = sheet = 0n; placed = '';
+    if (win && !win.isDestroyed() && W && W.inView(hwnd)) { win.hide(); W.detach(hwnd); follow(); }
 }
-// the view got another size (a splitter, Resolve's window): only the page inside the window follows
+const follow = () => { if (helper && rmain) W.call(rmain, msg, 0x400000000n, 1000); };   // the panel came or left: the sheet shows or goes
+const onCard = () => { try { return !/disabled|unavailable/.test(app.getGPUFeatureStatus().gpu_compositing); } catch (e) { return true; } };
+// the view got another place or size (a splitter, Resolve's window): only the page inside the window follows. The view
+// itself sends word the moment it happens (kfworker.py, guard); watch() looks too. The page gets the next place once it
+// has drawn the last one, so it is never behind by more than one
+let hooked = null, placing = 0, placeAgain = false;
 function place() {
-    const s = W.size(host); if (!s || !s.w || !s.h) return;
-    const k = s.w + 'x' + s.h;
+    const s = W.size(host), v = W.origin(host), o = W.origin(hwnd); if (!s || !v || !o || !s.w || !s.h) return;
+    const x = v.x - o.x, y = v.y - o.y, k = [x, y, s.w, s.h].join();
     if (k === placed) return;
-    placed = k;
-    send('kf:place', { x: 0, y: 0, w: s.w, h: s.h });
+    if (placing && Date.now() - placing < 250) { placeAgain = true; return; }
+    placed = k; placing = Date.now(); placeAgain = false;
+    if (x + s.w > cover.w || y + s.h > cover.h) { cover = { w: Math.max(cover.w, x + s.w), h: Math.max(cover.h, y + s.h) }; W.grow(hwnd, cover.w, cover.h); }
+    send('kf:place', { x, y, w: s.w, h: s.h });
 }
+ipcMain.on('kf:placed', () => { placing = 0; if (placeAgain && host && !floating()) place(); });
 // Qt can leave the view behind when only something around it moved (kfworker.py, settle): the helper puts it right. Asked
 // often while the view has just come up, a few times a second after that
 let settling = false, settleAt = 0, shownAt = 0;

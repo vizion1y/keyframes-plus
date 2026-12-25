@@ -2625,6 +2625,14 @@ local movePos = fn(USER, "SetWindowPos", "int(*)(uintptr_t, uintptr_t, int, int,
 local repaint = fn(WIDGETS, "?repaint@QWidget@@QEAAXHHHH@Z", "void(*)(void*, int, int, int, int)")
 local appTest = fn(CORE, "?testAttribute@QCoreApplication@@SA_NW4ApplicationAttribute@Qt@@@Z", "bool(*)(int)")
 local appSet = fn(CORE, "?setAttribute@QCoreApplication@@SAXW4ApplicationAttribute@Qt@@_N@Z", "void(*)(int, bool)")
+local childOf = fn(USER, "GetWindow", "uintptr_t(*)(uintptr_t, unsigned)")
+local ancestor = fn(USER, "GetAncestor", "uintptr_t(*)(uintptr_t, unsigned)")
+local findWindow = fn(USER, "FindWindowExA", "uintptr_t(*)(uintptr_t, uintptr_t, const char*, const char*)")
+local setProp = fn(USER, "SetPropA", "int(*)(uintptr_t, const char*, void*)")
+local rectRegion = fn("gdi32.dll", "CreateRectRgn", "void*(*)(int, int, int, int)")
+local setRegion = fn(USER, "SetWindowRgn", "int(*)(uintptr_t, void*, int)")
+local mapPoints = fn(USER, "MapWindowPoints", "int(*)(uintptr_t, uintptr_t, int*, unsigned)")
+local createWindow = fn(USER, "CreateWindowExA", "uintptr_t(*)(uint32_t, const char*, const char*, uint32_t, int, int, int, int, uintptr_t, uintptr_t, void*, void*)")
 local getLong = fn(USER, "GetWindowLongPtrW", "intptr_t(*)(uintptr_t, int)")
 local setLong = fn(USER, "SetWindowLongPtrW", "intptr_t(*)(uintptr_t, int, intptr_t)")
 local MetaFn, voidp, voidpp, voidppp = ffi.typeof("const void*(*)(const void*)"), ffi.typeof("void*"), ffi.typeof("void**"), ffi.typeof("void***")
@@ -2650,37 +2658,88 @@ local function code(write)      -- native code from a list of bytes
   return mem
 end
 
--- in front of a view's window procedure: on WM_DESTROY its child window (the panel) is hidden and handed to the desktop;
--- when it was moved, resized or shown, our message asks for a look at its place once Qt is done (see settle). It doesn't
+-- The panel's window sits on a sheet: a window as big as Resolve's, above the views, cut out to where the view that shows
+-- is. It is never seen itself (it draws nothing, clicks go through it). When a splitter moves an edge of the view only the
+-- cut changes: the panel's picture stands still, like the rest of Resolve. As a child of the view it would jump along with
+-- the view's left and top edge until the page is drawn again. The view goes on drawing Fusion's own keyframes behind it,
+-- so those are there at once when the panel isn't.
+ffi.cdef [[ typedef struct { uint32_t style; void* proc; int a, b; void* instance; void* icon; void* cursor; void* brush; const char* menu; const char* name; } KF_CLASS; ]]
+local SHEET = "KeyframesPlus.Sheet"      -- the class, and what a view calls its sheet
+local instance = ffi.C.GetModuleHandleA(nil)
+local GetWindow, ShowWindow, SetParent = address(USER, "GetWindow"), address(USER, "ShowWindow"), address(USER, "SetParent")
+do
+  local c = ffi.new("KF_CLASS")
+  c.proc = code(function(add, add32, add64, call)
+    add(0x81, 0xFA) add32(0x84) add(0x74, 0x16)             -- cmp edx, WM_NCHITTEST / je hit
+    add(0x83, 0xFA, 0x14) add(0x74, 0x19)                   -- cmp edx, WM_ERASEBKGND / je erase
+    add(0x83, 0xFA, 0x02) add(0x74, 0x1A)                   -- cmp edx, WM_DESTROY / je gone
+    add(0x48, 0xB8) add64(address(USER, "DefWindowProcA")) add(0xFF, 0xE0)
+    add(0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF, 0xC3)     -- hit: return HTTRANSPARENT
+    add(0xB8) add32(1) add(0xC3)                            -- erase: return 1
+    -- gone: Resolve closes. The panel's window is hidden and handed to the desktop
+    add(0x48, 0x83, 0xEC, 0x28)                             -- sub rsp, 28h
+    add(0xBA) add32(5) call(GetWindow)                      -- GetWindow(sheet, GW_CHILD)
+    add(0x48, 0x89, 0x44, 0x24, 0x20)                       -- mov [rsp+20h], rax
+    add(0x48, 0x85, 0xC0, 0x74, 0x24)                       -- test rax, rax / jz over
+    add(0x48, 0x89, 0xC1, 0x31, 0xD2) call(ShowWindow)      -- ShowWindow(panel, SW_HIDE)
+    add(0x48, 0x8B, 0x4C, 0x24, 0x20, 0x31, 0xD2) call(SetParent)      -- SetParent(panel, NULL)
+    add(0x31, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3)           -- over: return 0
+  end)
+  c.instance, c.name = instance, SHEET
+  fn(USER, "RegisterClassA", "unsigned short(*)(const KF_CLASS*)")(c)      -- fails if an earlier helper did it: the same one
+end
+local sheets = {}
+local function sheetOf(h) return findWindow(ancestor(h, 1), 0, SHEET, nil) end
+local function sheet(h)      -- gives a view its sheet
+  local s = sheetOf(h)
+  if s == 0 then s = createWindow(4, SHEET, "", 0x44000000, 0, 0, 32000, 32000, ancestor(h, 1), 0, instance, nil) end      -- NOPARENTNOTIFY; CHILD, CLIPSIBLINGS
+  setProp(h, SHEET, ffi.cast("void*", s))
+  sheets[tonumber(s)] = true
+  local style = tonumber(getLong(h, -16))
+  if childOf(s, 5) == 0 and bit.band(style, 0x04000000) ~= 0 then setLong(h, -16, bit.band(style, bit.bnot(0x04000000))) end      -- CLIPSIBLINGS: it draws under the sheet too
+end
+local corner = ffi.new("int[4]")
+local function cut(s, h)      -- the sheet shows where the view is
+  if windowRect(h, corner) == 0 then return end
+  mapPoints(0, ancestor(h, 1), corner, 2)
+  setRegion(s, rectRegion(corner[0], corner[1], corner[2], corner[3]), 0)
+  if childOf(s, 3) ~= 0 then movePos(s, 0, 0, 0, 0, 0, 0x13) end                      -- to the top: NOSIZE, NOMOVE, NOACTIVATE
+  if bit.band(tonumber(getLong(s, -16)), 0x10000000) == 0 then showWindow(s, 8) end      -- SHOWNA
+end
+
+-- in front of a view's window procedure: when the view was moved, resized or shown, the sheet is cut anew, the panel's
+-- window gets our message to look at the view, and so does the main window for a look at the view's place once Qt is done
+-- (see settle). On WM_DESTROY the main window gets it too (see follow). It doesn't
 -- come up or go away yet when Qt says so, a moment before the page around it: another message does that (see paint).
 -- The byte that lets it through is the same one for every helper of this Resolve session, or they would stop each other.
-local GetWindow, ShowWindow, SetParent = address(USER, "GetWindow"), address(USER, "ShowWindow"), address(USER, "SetParent")
-local PostMessage = address(USER, "PostMessageW")
+local PostMessage, GetProp, Visible, SetRegion = address(USER, "PostMessageW"), address(USER, "GetPropA"), address(USER, "IsWindowVisible"), address(USER, "SetWindowRgn")
+local WindowRect, Ancestor, MapPoints, RectRegion = address(USER, "GetWindowRect"), address(USER, "GetAncestor"), address(USER, "MapWindowPoints"), address("gdi32.dll", "CreateRectRgn")
+local prop = ffi.cast("char*", ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04)) ffi.copy(prop, SHEET)
 local open = fn(USER, "GetPropA", "uint8_t*(*)(uintptr_t, const char*)")(hwnd, "KeyframesPlus.Open")
 if open == nil then
   open = ffi.cast("uint8_t*", ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04))
   if open == nil then error("no memory", 0) end
-  fn(USER, "SetPropA", "int(*)(uintptr_t, const char*, void*)")(hwnd, "KeyframesPlus.Open", open)
+  setProp(hwnd, "KeyframesPlus.Open", open)
 end
-local PLACE, PAINT = 2 ^ 32, 2 ^ 33
+local PLACE, PAINT, FOLLOW = 2 ^ 32, 2 ^ 33, 2 ^ 34
 local guards = {}      -- one per window procedure; all of Qt's windows share the same one
 local function guard(old)
   local k = tostring(old)
   if not guards[k] then
     guards[k] = code(function(add, add32, add64, call, b)
       local function save()
-        add(0x48, 0x83, 0xEC, 0x58)                         -- sub rsp, 58h
-        add(0x48, 0x89, 0x4C, 0x24, 0x28)                   -- mov [rsp+28h], rcx
-        add(0x48, 0x89, 0x54, 0x24, 0x30)                   -- mov [rsp+30h], rdx
-        add(0x4C, 0x89, 0x44, 0x24, 0x38)                   -- mov [rsp+38h], r8
-        add(0x4C, 0x89, 0x4C, 0x24, 0x40)                   -- mov [rsp+40h], r9
+        add(0x48, 0x81, 0xEC) add32(0x88)                   -- sub rsp, 88h
+        add(0x48, 0x89, 0x4C, 0x24, 0x48)                   -- mov [rsp+48h], rcx
+        add(0x48, 0x89, 0x54, 0x24, 0x50)                   -- mov [rsp+50h], rdx
+        add(0x4C, 0x89, 0x44, 0x24, 0x58)                   -- mov [rsp+58h], r8
+        add(0x4C, 0x89, 0x4C, 0x24, 0x60)                   -- mov [rsp+60h], r9
       end
       local function goOn()
-        add(0x48, 0x8B, 0x4C, 0x24, 0x28)
-        add(0x48, 0x8B, 0x54, 0x24, 0x30)
-        add(0x4C, 0x8B, 0x44, 0x24, 0x38)
-        add(0x4C, 0x8B, 0x4C, 0x24, 0x40)
-        add(0x48, 0x83, 0xC4, 0x58)                         -- add rsp, 58h
+        add(0x48, 0x8B, 0x4C, 0x24, 0x48)
+        add(0x48, 0x8B, 0x54, 0x24, 0x50)
+        add(0x4C, 0x8B, 0x44, 0x24, 0x58)
+        add(0x4C, 0x8B, 0x4C, 0x24, 0x60)
+        add(0x48, 0x81, 0xC4) add32(0x88)                   -- add rsp, 88h
         add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)          -- jmp old
       end
       local function je()                                   -- je to where the returned function is called
@@ -2688,30 +2747,43 @@ local function guard(old)
         local at = #b
         return function() local d = #b - at b[at - 3], b[at - 2] = d % 256, math.floor(d / 256) end
       end
-      add(0x83, 0xFA, 0x02) local gone = je()               -- cmp edx, WM_DESTROY
-      add(0x83, 0xFA, 0x47) local moved = je()              -- cmp edx, WM_WINDOWPOSCHANGED
-      add(0x83, 0xFA, 0x46) local moving = je()             -- cmp edx, WM_WINDOWPOSCHANGING
-      add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)            -- jmp old
-      gone()
-      save()
-      add(0xBA) add32(5) call(GetWindow)                    -- GetWindow(view, GW_CHILD)
-      add(0x48, 0x89, 0x44, 0x24, 0x48)                     -- mov [rsp+48h], rax
-      add(0x48, 0x85, 0xC0)                                 -- test rax, rax
-      add(0x74, 36)                                         -- jz over
-      add(0x48, 0x89, 0xC1, 0x31, 0xD2) call(ShowWindow)    -- ShowWindow(child, SW_HIDE)
-      add(0x48, 0x8B, 0x4C, 0x24, 0x48, 0x31, 0xD2) call(SetParent)      -- SetParent(child, NULL)
-      -- over:
-      goOn()
       local function post(high)                             -- PostMessage(main, message, high * 2^32 + view, 0)
-        save()
         add(0x49, 0xB8) add32(0) add32(high)                -- mov r8, high * 2^32
-        add(0x49, 0x01, 0xC8)                               -- add r8, rcx
+        add(0x4C, 0x03, 0x44, 0x24, 0x48)                   -- add r8, [rsp+48h]
         add(0x48, 0xB9) add64(hwnd)                         -- mov rcx, main window
         add(0xBA) add32(message)
         add(0x45, 0x31, 0xC9) call(PostMessage)
         goOn()
       end
-      moved() post(1)                                       -- PLACE
+      local function view() add(0x48, 0x8B, 0x4C, 0x24, 0x48) end      -- mov rcx, [rsp+48h]
+      add(0x83, 0xFA, 0x02) local gone = je()               -- cmp edx, WM_DESTROY
+      add(0x83, 0xFA, 0x47) local moved = je()              -- cmp edx, WM_WINDOWPOSCHANGED
+      add(0x83, 0xFA, 0x46) local moving = je()             -- cmp edx, WM_WINDOWPOSCHANGING
+      add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)            -- jmp old
+      gone() save() post(2)                                 -- PAINT
+      moved()
+      save()
+      view() call(Visible)                                  -- IsWindowVisible(view)
+      add(0x85, 0xC0) local hidden = je()                   -- test eax, eax
+      view() add(0x48, 0xBA) add64(prop) call(GetProp)      -- GetProp(view, SHEET)
+      add(0x48, 0x89, 0x44, 0x24, 0x68)                     -- mov [rsp+68h], rax
+      add(0x48, 0x85, 0xC0) local noSheet = je()            -- test rax, rax
+      view() add(0x48, 0x8D, 0x54, 0x24, 0x70) call(WindowRect)      -- GetWindowRect(view, rsp+70h)
+      view() add(0xBA) add32(1) call(Ancestor)              -- GetAncestor(view, GA_PARENT)
+      add(0x31, 0xC9, 0x48, 0x89, 0xC2)                     -- xor ecx, ecx / mov rdx, rax
+      add(0x4C, 0x8D, 0x44, 0x24, 0x70)                     -- lea r8, [rsp+70h]
+      add(0x41, 0xB9) add32(2) call(MapPoints)              -- MapWindowPoints(NULL, parent, rsp+70h, 2)
+      add(0x8B, 0x4C, 0x24, 0x70, 0x8B, 0x54, 0x24, 0x74)   -- mov ecx, [rsp+70h] / mov edx, [rsp+74h]
+      add(0x44, 0x8B, 0x44, 0x24, 0x78, 0x44, 0x8B, 0x4C, 0x24, 0x7C)      -- mov r8d, [rsp+78h] / mov r9d, [rsp+7Ch]
+      call(RectRegion)
+      add(0x48, 0x8B, 0x4C, 0x24, 0x68)                     -- mov rcx, [rsp+68h]
+      add(0x48, 0x89, 0xC2, 0x45, 0x31, 0xC0) call(SetRegion)      -- SetWindowRgn(sheet, region, FALSE)
+      add(0x48, 0x8B, 0x4C, 0x24, 0x68, 0xBA) add32(5) call(GetWindow)      -- GetWindow(sheet, GW_CHILD)
+      add(0x48, 0x85, 0xC0) local noPanel = je()
+      add(0x48, 0x89, 0xC1, 0xBA) add32(message)            -- mov rcx, rax / mov edx, message
+      add(0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9) call(PostMessage)      -- PostMessage(panel, message, 0, 0)
+      hidden() noSheet() noPanel()
+      post(1)                                               -- PLACE
       moving()
       add(0x41, 0xF6, 0x41, 0x20, 0xC0)                     -- test byte [r9+20h], SWP_SHOWWINDOW | SWP_HIDEWINDOW
       add(0x74, 0x0F)                                       -- jz on
@@ -2722,6 +2794,7 @@ local function guard(old)
       add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)            -- jmp old
       -- not yet:
       add(0x41, 0x81, 0x61, 0x20, 0x3F, 0xFF, 0xFF, 0xFF)   -- and dword [r9+20h], ~(SWP_SHOWWINDOW | SWP_HIDEWINDOW)
+      save()
       post(2)                                               -- PAINT
     end)
   end
@@ -2732,6 +2805,18 @@ local function meta(o) return ffi.cast(MetaFn, ffi.cast(voidppp, o)[0][0])(o) en
 local function winidOf(w) return ffi.cast(uptrpp, ffi.cast(charp, w) + 40)[0][0] end
 local keyframes      -- the class of the Keyframes view, once one was seen
 local handles = {}   -- of all Keyframes views, from the last look
+local function on(h) return bit.band(tonumber(getLong(h, -16)), 0x10000000) ~= 0 end      -- WS_VISIBLE
+-- the sheet of a view that shows is cut out for it, one without such a view (or without the panel on it) is hidden
+local function follow()
+  local views = {}
+  for _, x in ipairs(handles) do
+    local s = on(x) and tonumber(sheetOf(x)) or 0
+    if s ~= 0 and childOf(s, 5) ~= 0 then views[s] = views[s] or x end
+  end
+  for s in pairs(sheets) do
+    if views[s] then cut(s, views[s]) elseif on(s) then showWindow(s, 0) end
+  end
+end
 local function find()
   list[0] = nil
   allWidgets(list)
@@ -2770,9 +2855,11 @@ local function find()
     local mine = false
     for _, g in pairs(guards) do if now == ffi.cast(intptr, g) then mine = true end end
     if h ~= 0 and not mine then setLong(h, -4, ffi.cast(intptr, guard(now))) end
+    if h ~= 0 then sheet(h) end
     handles[#handles + 1] = tonumber(h)
     if seen and answer == 0 then answer = tonumber(h) end
   end
+  follow()
   return answer
 end
 
@@ -2815,19 +2902,24 @@ end
 -- A view that comes up or goes away: the page around it is drawn first, then the view follows, so both change together.
 -- Drawn right now, because Qt would only do it after Fusion has rebuilt its menus (0.3 s): it draws at once when Windows
 -- asks the view to draw itself, but the panel covers the view and Windows never asks.
-local function on(h) return bit.band(tonumber(getLong(h, -16)), 0x10000000) ~= 0 end      -- WS_VISIBLE
 local function paint(h)
   local w = widgetOf(h)
-  if w == nil or on(h) == isVisible(w) then return 0 end
+  if w == nil then follow() return 0 end                    -- it is gone
+  if on(h) == isVisible(w) then return 0 end
   pcall(repaint, windowOf(w), 0, 0, 1, 1)                   -- one pixel, now: all that waits is drawn along with it
   open[0] = 1
   for _, want in ipairs{ true, false } do                   -- another comp: its view first, then the old one goes
     for _, x in ipairs(handles) do
       w = widgetOf(x)
-      if w ~= nil and isVisible(w) == want and on(x) ~= want then showWindow(x, want and 8 or 0) end      -- SHOWNA, HIDE
+      if w ~= nil and isVisible(w) == want and on(x) ~= want then
+        local s = want and sheetOf(x) or 0
+        if s ~= 0 and childOf(s, 5) ~= 0 then cut(s, x) end      -- the panel first, or Fusion's own view flashes up
+        showWindow(x, want and 8 or 0)                           -- SHOWNA, HIDE
+      end
     end
   end
   open[0] = 0
+  follow()
   return 1
 end
 
@@ -2838,7 +2930,8 @@ local told = false
 local function ask()
   local n = tonumber(wanted[0])
   local ok, r
-  if n >= PAINT then ok, r = pcall(paint, n - PAINT)
+  if n >= FOLLOW then ok, r = pcall(follow) if ok then r = 0 end
+  elseif n >= PAINT then ok, r = pcall(paint, n - PAINT)
   elseif n >= PLACE then ok, r = pcall(settle, n - PLACE)
   elseif n >= 2 then return handles[n - 1] or 0
   else ok, r = pcall(find) end
@@ -2854,7 +2947,7 @@ end
 -- in front of the main window's procedure: our message with wParam 0 is answered with a number (is it here?), with 1
 -- ask() looks for the views and answers with the visible one, with 2, 3, ... it goes through all views of that look (0 =
 -- no more), with PLACE + a view it checks that view's place (0 and 1 = right, 3 = can't, others = put right), with PAINT + a view that comes
--- up or goes away that happens. Every other message goes on untouched.
+-- up or goes away that happens, with FOLLOW the sheets are looked at again (the panel came or left). Every other message goes on untouched.
 local L = ffi.cast(voidp, ffi.cast("uintptr_t", state))
 local settop, pushvalue = address(LUA, "lua_settop"), address(LUA, "lua_pushvalue")
 local pcallAt, tointeger = address(LUA, "lua_pcall"), address(LUA, "lua_tointeger")

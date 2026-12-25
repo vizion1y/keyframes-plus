@@ -1,7 +1,7 @@
 // Keyframes panel (by vizion1y) - Windows calls that put the panel's window inside Fusion's Keyframes view.
 // The view gets a window handle of its own from a small helper in Resolve (kfworker.py, INSIDE_JOB); the panel's window
-// then becomes its child window. It is made as big as a display and sits at the view's corner: the view cuts it off, so
-// moving a splitter never resizes the window, only the page inside it.
+// then sits on a sheet the helper laid over the views (see INSIDE_JOB): as big as Resolve's window, and cut out to where the
+// view is. So moving a splitter never moves or resizes the window, only the cut and the page inside it.
 'use strict';
 const koffi = require('koffi');
 const user = koffi.load('user32.dll'), kernel = koffi.load('kernel32.dll');
@@ -20,6 +20,7 @@ const u = {
     GetCursorPos: f('GetCursorPos', 'bool', [koffi.out(koffi.pointer(POINT))]), WindowFromPoint: f('WindowFromPoint', H, [POINT]),
     SetFocus: f('SetFocus', H, [H]), Foreground: f('GetForegroundWindow', H, []), SetForeground: f('SetForegroundWindow', 'bool', [H]),
     GetGUIThreadInfo: f('GetGUIThreadInfo', 'bool', ['uint32', koffi.inout(koffi.pointer(GTI))]), KeyState: f('GetAsyncKeyState', 'int16', ['int']),
+    FindWindowEx: f('FindWindowExA', H, [H, H, 'str', 'str']),
     GetWindow: f('GetWindow', H, [H, 'uint32']), Register: f('RegisterWindowMessageA', 'uint32', ['str']),
     Post: f('PostMessageW', 'bool', [H, 'uint32', H, 'intptr_t']),
     Send: f('SendMessageTimeoutW', 'intptr_t', [H, 'uint32', H, 'intptr_t', 'uint32', 'uint32', koffi.out(koffi.pointer('uintptr_t'))]),
@@ -40,6 +41,11 @@ const W = {
     size: (h) => { const r = rectOf(u.GetClientRect, h); return r && { w: r.right, h: r.bottom }; },
     rect: (h) => rectOf(u.GetWindowRect, h),
     origin: (h) => { const p = { x: 0, y: 0 }; return u.ClientToScreen(h, p) ? p : null; },
+    sheet: (v) => big(u.FindWindowEx(big(u.GetAncestor(v, 1)), 0, 'KeyframesPlus.Sheet', null)),
+    // the view draws Fusion's own keyframes behind the panel, or it leaves the panel's place out (needed only when the
+    // panel is drawn without the graphics card: then both would draw on the same surface)
+    behind(v, on) { u.SetLong(v, GWL_STYLE, Number(on ? style(v, GWL_STYLE) & ~0x04000000n : style(v, GWL_STYLE) | 0x04000000n)); },
+    grow(h, w, hh) { u.SetPos(h, 0, 0, 0, w, hh, 0x2 | 0x4 | 0x10); },
     // into the view: child window styles, no messages to the parents about clicks (they would wait for each other)
     attach(h, host, w, hh) {
         if (W.parent(h) !== host) {

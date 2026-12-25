@@ -377,8 +377,8 @@ window.kf.onPlace((r) => {
     b.left = r.x + 'px'; b.top = r.y + 'px'; b.width = r.w + 'px'; b.height = r.h + 'px';
     OX = r.x; OY = r.y;
   }
-  if (same) return;
-  resize();   // same task: the new place and the redrawn panel show in one frame
+  if (!same) resize();   // same task: the new place and the redrawn panel show in one frame
+  window.kf.placed();
 });
 let panelShown = true;
 window.kf.onDockState((s) => {
