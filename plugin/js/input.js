@@ -346,6 +346,7 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (easeAct) { e.preventDefault(); if (e.key === 'Escape') cancelEase(); return; }   // nor while an ease slider is held
+  if (e.key === 'Escape' && [menu, cmenu].some((m) => m.classList.contains('open'))) { e.preventDefault(); closeMenu(); closeCtx(); return; }   // only the menu
   const rk = resolveKey(e);
   if (rk) { e.preventDefault(); if (!e.repeat) ask('passkey', { vk: rk.vk, ctrl: !!rk.ctrl, shift: !!rk.shift }); return; }
   const c = comboOf(e); if (!c) return;

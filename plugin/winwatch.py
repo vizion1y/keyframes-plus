@@ -89,7 +89,7 @@ def reader():
     if p:
         k32.WaitForSingleObject(p, 10000)
         k32.GetExitCodeProcess(p, ctypes.byref(code))
-    if code.value >= 0x80000000 and code.value != 259:
+    if 0x80000000 <= code.value < 0xFFFFFFFF:   # Windows' crash codes; PowerShell's Stop-Process leaves 0xFFFFFFFF
         again()
     os._exit(0)
 

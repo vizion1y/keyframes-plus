@@ -738,7 +738,3 @@ function endWorker() {
 // the window closes by itself when it is recreated: only a quit ends the panel
 app.on('window-all-closed', () => { if (quitting) app.quit(); });
 app.on('before-quit', () => { quitting = true; leaveView(); endWorker(); try { if (ww) ww.stdin.end(); } catch (e) {} });
-if (process.argv.includes('--test')) setInterval(() => {   // TEST ONLY: what this process knows, once a second, into a file
-    const o = { t: Date.now(), loaded, docked, hinting, closedUntilHidden, rmain, hwnd, popH, host, views: [...views], helper, helperTries, workerReady, workerErr, shown: shown(), wasShown, hasFocus, popAt, popShown: !!pop && !pop.isDestroyed() && pop.isVisible(), popIgnore, capRects, placed, scaleOf, noInside, watchSlow, dockSlow };
-    try { fs.writeFileSync(path.join(app.getPath('userData'), 'status.json'), JSON.stringify(o, (_k, x) => (typeof x === 'bigint' ? Number(x) : x))); } catch (e) {}
-}, 1000);
