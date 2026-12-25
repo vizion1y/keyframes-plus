@@ -14,6 +14,7 @@
 - Undo and redo now include trims, also with Ctrl+Z in Resolve
 - Other tools can read which keys are selected in the panel, and the keys stay selected when such a tool edits them
 - Fixed: a trim made as the last change could be missing after saving and reopening the project
+- Fixed: the first change after an undo and redo could be ignored
 - Fixed: Timeline bars of macros and groups could be missing
 - Fixed: a Timeline bar trimmed on one side only got longer when moved
 - Fixed: Timeline bars of textures and 3D tools could keep their old length after a trim
