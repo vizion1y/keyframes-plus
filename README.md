@@ -35,6 +35,9 @@ The installer option "Open Keyframes+ automatically whenever Resolve starts" (on
 start the panel, so it opens with the Keyframes view without going through the Workflow Integrations menu. It closes
 together with Resolve. "Start with Resolve" in the panel's settings turns it on or off.
 
+While Keyframes+ runs, the Keyframes button above the Fusion page reads "Keyframes+". This only happens in an English
+Resolve, and Resolve shows its own name again after a restart without Keyframes+.
+
 Without the installer: extract the release zip into
 `C:\ProgramData\Blackmagic Design\DaVinci Resolve\Support\Workflow Integration Plugins\` and restart Resolve.
 
