@@ -48,6 +48,8 @@ Settings: `%APPDATA%\vizion1y-keyframes`. Log: `%LOCALAPPDATA%\vizion1y-keyframe
 Shortcuts can be changed in Settings. They are stored in `%APPDATA%\vizion1y-keyframes\shortcuts.json`: copy that
 file to share your shortcuts, or replace it with someone else's. The panel picks up the new file while it runs.
 
+Other tools can read which keys are selected, see [docs/selection-file.md](docs/selection-file.md).
+
 Report bugs in [Issues](../../issues) and attach the log.
 
 ## Building

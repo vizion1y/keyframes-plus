@@ -33,7 +33,7 @@ function applyTick(r) {
     M.time = r.time; tRecv = performance.now(); follow(); dirty = true;
   }
   if (r.sel) M.sel = r.sel;
-  if (r.struct) M.tools = r.struct;
+  if (r.struct) { const was = M.tools; M.tools = r.struct; followCurves(was); }
   if (r.range && JSON.stringify(r.range) !== JSON.stringify(M.range)) { M.range = r.range; regCache = null; dirty = true; }
   if (r.markers && JSON.stringify(r.markers) !== JSON.stringify(M.markers)) { M.markers = r.markers; dirty = true; }
   let tlChanged = false;
@@ -216,6 +216,19 @@ function renameCurves(map) {
   rowSel = new Set([...rowSel].map((k) => k.startsWith('ctrl:') && map[k.slice(5)] ? 'ctrl:' + map[k.slice(5)] : k));
   if (focusS && map[focusS]) focusS = map[focusS];
 }
+// the same for a curve replaced outside the panel (another tool, undo / redo in Fusion): a control whose curve is gone
+// and that now has one under a new name keeps its keys and their selection; keys that no longer exist are dropped after
+// the new curve is read. Usually found by the input the curve drives, else (a whole path was replaced) by its row.
+function followCurves(was) {
+  const list = (tools) => { const l = []; for (const t of tools) for (const r of t.rows || []) if (r.s) l.push([r.s, 'i|' + r.own + '|' + r.oid + '|' + (r.path || ''), 'r|' + t.name + '|' + r.label + '|' + r.sub + '|' + (r.path || '')]); return l; };
+  const before = list(was), now = list(M.tools), had = new Set(before.map((x) => x[0])), has = new Set(now.map((x) => x[0]));
+  if (before.every((x) => has.has(x[0]))) return;
+  const at = new Map();
+  for (const [s, input, row] of now) if (!had.has(s)) for (const k of [input, row]) at.set(k, at.has(k) && at.get(k) !== s ? null : s);   // null: not clear which
+  const map = {};
+  for (const [s, input, row] of before) if (!has.has(s)) { const n = at.get(input) || at.get(row); if (n) map[s] = n; }
+  if (Object.keys(map).length) renameCurves(map);
+}
 // ---- after every edit: check that Fusion really has what the panel wrote (its scripting has quirks that can
 // silently undo a write). Only real differences count: missing / extra keys, wrong frame, clearly different
 // value or key type. Handle lengths are ignored, Fusion may limit them.
@@ -381,3 +394,29 @@ function transformFrom(orig, selOrig, fn, keepEase) {
 function moveFrom(orig, selOrig, dt) { return transformFrom(orig, selOrig, (k) => { k.t += dt; return k; }, true); }
 
 function snapshot(names) { const o = {}; for (const s of names) o[s] = (M.keys[s] || []).map((k) => Object.assign({}, k, { f: (k.f || []).slice() })); return o; }
+
+// ---------------- the key selection, for other tools ----------------
+// The selected keys are kept in selection.json in the settings folder (main.js writes it), so another tool can work on
+// them. Written only when they change, and never in the middle of an edit: the times are the ones Fusion has.
+let shareT = null, shared = '';
+function shareSelSoon() { if (!shareT) shareT = setTimeout(shareSel, playing ? 200 : 50); }
+function shareSel() {
+  shareT = null;
+  if (act || easeAct || writing || committing || pend.size) { shareSelSoon(); return; }
+  const by = new Map();
+  for (const [s, ts] of selectedBySpline()) {
+    const real = isPathXY(s) ? pathTwin(s) : s, xy = real !== s;   // "#xy" is only the panel's name for a path's Position keys
+    if (!by.has(real)) by.set(real, { keys: [], positionKeys: [] });
+    const c = by.get(real); c.keys.push(...ts); if (xy) c.positionKeys.push(...ts);
+  }
+  const curves = [], asc = (a, b) => a - b;
+  if (by.size) for (const t of M.tools) for (const r of t.rows || []) {
+    const c = by.get(r.s); if (!c) continue;
+    by.delete(r.s);
+    curves.push({ curve: r.s, tool: r.own, input: r.oid, keys: c.keys.sort(asc), positionKeys: c.positionKeys.sort(asc) });
+  }
+  const comp = M.comp || '', i = comp.lastIndexOf('|'), clip = comp.slice(i + 1), name = comp.slice(0, Math.max(0, i));
+  const o = { comp: M.comp ? { clip: clip === 'None' ? null : clip, name: name === 'None' ? '' : name } : null, visible: panelShown, curves };
+  const k = JSON.stringify(o);
+  if (k !== shared) { shared = k; window.kf.shareSelection(o); }
+}
