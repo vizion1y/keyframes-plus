@@ -10,7 +10,9 @@ function resize() {
   dpr = window.devicePixelRatio || 1;
   const r = cv.getBoundingClientRect();
   W = Math.max(1, Math.floor(r.width)); H = Math.max(1, Math.floor(r.height));
-  cv.width = W * dpr; cv.height = H * dpr;   // this clears the canvas: draw again right away, not a frame later
+  // the bitmap has some room and is cut off (object-fit): a new one for every step of a splitter makes pictures late
+  const room = dpr === 1 ? 256 : 1, w = Math.ceil(Math.floor(W * dpr) / room) * room, h = Math.ceil(Math.floor(H * dpr) / room) * room;
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; cv.style.objectFit = room > 1 ? 'none' : 'fill'; }   // this clears the canvas: draw again right away, not a frame later
   buildRows(); drawQueued = false; draw();
 }
 

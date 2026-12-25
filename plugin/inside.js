@@ -10,6 +10,9 @@ const POINT = koffi.struct('KFI_POINT', { x: 'int', y: 'int' });
 const GTI = koffi.struct('KFI_GTI', { cbSize: 'uint32', flags: 'uint32', active: 'uintptr_t', focus: 'uintptr_t', capture: 'uintptr_t', menuOwner: 'uintptr_t', moveSize: 'uintptr_t', caret: 'uintptr_t', rcCaret: RECT });
 const f = (name, ret, args) => user.func('__stdcall', name, ret, args);
 const H = 'uintptr_t';
+const kernel = koffi.load('kernel32.dll');
+const setEvent = kernel.func('__stdcall', 'SetEvent', 'bool', [H]);
+const drawnEvent = kernel.func('__stdcall', 'CreateEventA', H, ['intptr_t', 'bool', 'bool', 'str'])(0, false, false, 'Local\\KeyframesPlus.Drawn');
 const u = {
     SetParent: f('SetParent', H, [H, H]), GetAncestor: f('GetAncestor', H, [H, 'uint32']), IsChild: f('IsChild', 'bool', [H, H]),
     GetLong: f('GetWindowLongPtrW', 'intptr_t', [H, 'int']), SetLong: f('SetWindowLongPtrW', 'intptr_t', [H, 'int', 'intptr_t']),
@@ -71,6 +74,8 @@ const W = {
     // the view moved on the screen and the window with it. Windows doesn't tell a child window that; without it Chromium
     // opens dropdown lists where the window was before
     moved(h) { u.Post(h, 0x3, 0, 0); },   // WM_MOVE: Chromium only takes it as a sign to look where the window is
+    // the panel's picture for a new place is on its way to the screen: Resolve waits for that (kfworker.py, flushed)
+    drawn: () => { if (drawnEvent) setEvent(drawnEvent); },
     // a window of ours that belongs to Resolve's: it stays above it and is minimized with it
     own(h, main) { u.SetLong(h, GWLP_OWNER, Number(main)); },
     above(h, x) { if (x && x !== h) u.SetPos(h, Number(big(u.GetWindow(x, 3))), 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x200); },   // right above x (3: the window above that)

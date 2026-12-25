@@ -378,7 +378,7 @@ window.kf.onPlace((r) => {
     OX = r.x; OY = r.y;
   }
   if (!same) resize();   // same task: the new place and the redrawn panel show in one frame
-  window.kf.placed();
+  requestAnimationFrame(() => setTimeout(() => window.kf.placed(), 5));   // Resolve waits for this word before it shows its own picture; 5 ms: this one is on its way then (kfworker.py, flushed)
 });
 let panelShown = true;
 window.kf.onDockState((s) => {

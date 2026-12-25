@@ -2637,6 +2637,7 @@ local fillRect = fn(USER, "FillRect", "int(*)(void*, const int*, void*)")
 local grey = fn("gdi32.dll", "CreateSolidBrush", "void*(*)(uint32_t)")(0x262626)
 local flushDC = fn("gdi32.dll", "GdiFlush", "int(*)(void)")
 local minimized = fn(USER, "IsIconic", "int(*)(uintptr_t)")
+local keyState = fn(USER, "GetAsyncKeyState", "int16_t(*)(int)")
 local tell = fn(USER, "PostMessageW", "int(*)(uintptr_t, uint32_t, uintptr_t, intptr_t)")
 local regionBox = fn(USER, "GetWindowRgnBox", "int(*)(uintptr_t, int*)")
 local setRegion = fn(USER, "SetWindowRgn", "int(*)(uintptr_t, void*, int)")
@@ -2743,7 +2744,6 @@ end
 -- come up or go away yet when Qt says so, a moment before the page around it: another message does that (see paint).
 -- The byte that lets it through is the same one for every helper of this Resolve session, or they would stop each other.
 local PostMessage, GetProp, Visible, SetRegion = address(USER, "PostMessageW"), address(USER, "GetPropA"), address(USER, "IsWindowVisible"), address(USER, "SetWindowRgn")
-local RectRegion, GetRegion, Combine, DeleteObject = address("gdi32.dll", "CreateRectRgn"), address(USER, "GetWindowRgn"), address("gdi32.dll", "CombineRgn"), address("gdi32.dll", "DeleteObject")
 local prop = ffi.cast("char*", ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04)) ffi.copy(prop, SHEET)
 local open = ffi.cast("uint8_t*", getProp(hwnd, "KeyframesPlus.Open"))
 if open == nil then
@@ -2752,6 +2752,94 @@ if open == nil then
   setProp(hwnd, "KeyframesPlus.Open", open)
 end
 local PLACE, PAINT, FOLLOW = 2 ^ 32, 2 ^ 33, 2 ^ 34
+-- When a view gets another place, that is only written down first (moves: the panel's window, x y, width height, the sheet,
+-- when, the view; the last one says if flushed() is there). The panel hears of it when Qt has drawn the page and is about to
+-- show it: flushed() stands in front of the function that does this. It waits until the panel has handed in its picture for
+-- the new place (the panel sets an event then: inside.js, drawn), cuts the sheet and lets Qt go on. Windows brings the cut
+-- and what Qt draws to the screen together, so the panel's edge is always where Resolve's is. The panel's picture takes a
+-- shorter way and comes a moment before that. It must not come at the same time: what Qt draws holds it up by several
+-- pictures then. A few misses in a row (late) and nobody waits for the panel any more, until settle() finds the mouse
+-- button up.
+local ResetEvent, Wait = address("kernel32.dll", "ResetEvent"), address("kernel32.dll", "WaitForSingleObject")
+local Ticks = address("kernel32.dll", "GetTickCount")
+local ticks = ffi.cast("uint32_t(*)(void)", Ticks)
+local drawn = fn("kernel32.dll", "CreateEventA", "void*(*)(void*, int, int, const char*)")(nil, 0, 0, "Local\\KeyframesPlus.Drawn")
+local moves = ffi.cast("uintptr_t*", prop + 128)
+local late = ffi.cast("uint32_t*", prop + 64)
+local storeOf = fn(WIDGETS, "?backingStore@QWidget@@QEBAPEAVQBackingStore@@XZ", "void*(*)(const void*)")
+local platformStore = fn(GUI, "?handle@QBackingStore@@QEBAPEAVQPlatformBackingStore@@XZ", "void*(*)(const void*)")
+local flushSlot      -- where flush() is in the function table of a backing store: the one before composeAndFlush()
+do
+  local ok, f = pcall(address, GUI, "?composeAndFlush@QPlatformBackingStore@@UEAAXPEAVQWindow@@AEBVQRegion@@AEBVQPoint@@PEAVQPlatformTextureList@@_N@Z")
+  local ok2, t = pcall(address, GUI, "??_7QPlatformBackingStore@@6B@")
+  if ok and ok2 then for i = 1, 12 do if ffi.cast(voidpp, t)[i] == f then flushSlot = i - 1 end end end
+end
+local RegionBox, SameRect, RegionOf = address(USER, "GetWindowRgnBox"), address(USER, "EqualRect"), address("gdi32.dll", "CreateRectRgnIndirect")
+local function flushed(old)
+  return code(function(add, add32, add64, call, b)
+    add(0x48, 0xB8) add64(moves) add(0x48, 0x83, 0x38, 0x00)      -- mov rax, moves / cmp qword [rax], 0
+    add(0x75, 0x0C)                                         -- jne moved
+    add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)              -- jmp old
+    -- moved:
+    add(0x48, 0x81, 0xEC) add32(0x88)                       -- sub rsp, 88h
+    add(0x48, 0x89, 0x4C, 0x24, 0x48, 0x48, 0x89, 0x54, 0x24, 0x50)      -- mov [rsp+48h], rcx / mov [rsp+50h], rdx
+    add(0x4C, 0x89, 0x44, 0x24, 0x58, 0x4C, 0x89, 0x4C, 0x24, 0x60)      -- mov [rsp+58h], r8 / mov [rsp+60h], r9
+    add(0x48, 0xB9) add64(drawn) call(ResetEvent)
+    add(0x48, 0xB8) add64(moves)
+    add(0x48, 0x8B, 0x08, 0x4C, 0x8B, 0x40, 0x08, 0x4C, 0x8B, 0x48, 0x10)      -- mov rcx, [rax] / mov r8, [rax+8] / mov r9, [rax+10h]
+    add(0x48, 0x83, 0x20, 0x00)                             -- and qword [rax], 0
+    add(0xBA) add32(message) call(PostMessage)              -- PostMessage(panel, message, x y, width height)
+    -- [rsp+68h]: the cut as it is, [rsp+78h]: the new place
+    add(0x48, 0xB8) add64(moves)
+    add(0x48, 0x8B, 0x48, 0x08, 0x48, 0x89, 0x4C, 0x24, 0x78)      -- mov rcx, [rax+8] / mov [rsp+78h], rcx     x, y
+    add(0x8B, 0x50, 0x10, 0x01, 0xCA, 0x89, 0x94, 0x24) add32(0x80)      -- mov edx, [rax+10h] / add edx, ecx / mov [rsp+80h], edx     right
+    add(0x48, 0xC1, 0xE9, 0x20, 0x03, 0x48, 0x14, 0x89, 0x8C, 0x24) add32(0x84)      -- shr rcx, 20h / add ecx, [rax+14h] / mov [rsp+84h], ecx     bottom
+    add(0x48, 0x8B, 0x48, 0x18, 0x48, 0x8D, 0x54, 0x24, 0x68) call(RegionBox)      -- GetWindowRgnBox(sheet, [rsp+68h])
+    add(0x48, 0xB8) add64(late) add(0x83, 0x38, 0x03, 0x73, 49)      -- mov rax, late / cmp dword [rax], 3 / jae over
+    add(0x48, 0xB9) add64(drawn) add(0xBA) add32(40) call(Wait)      -- WaitForSingleObject(drawn, 40 ms)
+    add(0x48, 0xB9) add64(late)                             -- mov rcx, late
+    add(0x31, 0xD2, 0x85, 0xC0, 0x74, 0x04, 0x8B, 0x11, 0xFF, 0xC2, 0x89, 0x11)      -- 0 when it came, else one more
+    -- over:
+    add(0x48, 0x8D, 0x4C, 0x24, 0x78, 0x48, 0x8D, 0x54, 0x24, 0x68) call(SameRect)      -- EqualRect(new, cut)
+    add(0x85, 0xC0, 0x75, 0)                                -- jne same
+    local from = #b
+    add(0x48, 0x8D, 0x4C, 0x24, 0x78) call(RegionOf)        -- CreateRectRgnIndirect(new)
+    add(0x48, 0x89, 0xC2, 0x48, 0xB9) add64(moves) add(0x48, 0x8B, 0x49, 0x18, 0x45, 0x31, 0xC0) call(SetRegion)      -- SetWindowRgn(sheet, region, FALSE)
+    b[from] = #b - from                                     -- same:
+    add(0x48, 0xB9) add64(moves) add(0x49, 0xB8) add32(0) add32(1) add(0x4C, 0x03, 0x41, 0x28)      -- mov r8, PLACE / add r8, [rcx+28h]
+    add(0x48, 0xB9) add64(hwnd) add(0xBA) add32(message) add(0x45, 0x31, 0xC9) call(PostMessage)      -- PostMessage(main, message, PLACE + view, 0)
+    add(0x48, 0x8B, 0x4C, 0x24, 0x48, 0x48, 0x8B, 0x54, 0x24, 0x50)
+    add(0x4C, 0x8B, 0x44, 0x24, 0x58, 0x4C, 0x8B, 0x4C, 0x24, 0x60)
+    add(0x48, 0x81, 0xC4) add32(0x88)                       -- add rsp, 88h
+    add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)              -- jmp old
+  end)
+end
+-- a window's own backing store gets a copy of its function table with flushed() in it; the table itself stays as it is
+local tables, prop0 = {}, open      -- the copy for each original; the same mark for every helper
+local function watchFlush(w)
+  if not flushSlot then return false end
+  local store = storeOf(windowOf(w))
+  local p = store ~= nil and platformStore(store) or nil
+  if p == nil then return false end
+  local at = ffi.cast(voidppp, p)
+  local now = at[0]
+  for _, t in pairs(tables) do if now == t then return true end end
+  -- the original, also when an earlier helper of this Resolve session stands there (kept behind its copy)
+  local own = now
+  if now[41] == ffi.cast(voidp, prop0) then own = ffi.cast(voidpp, now[40]) end
+  local k = tostring(own)
+  if not tables[k] then
+    local mem = ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04)
+    if mem == nil then return false end
+    local t = ffi.cast(voidpp, mem) + 1
+    for i = -1, 23 do t[i] = own[i] end                     -- -1: the type
+    t[40], t[41] = own, ffi.cast(voidp, prop0)
+    for i = flushSlot, flushSlot + 1 do t[i] = flushed(own[i]) end
+    tables[k] = t
+  end
+  at[0] = tables[k]
+  return true
+end
 local guards = {}      -- one per window procedure; all of Qt's windows share the same one
 local function guard(old)
   local k = tostring(old)
@@ -2805,35 +2893,31 @@ local function guard(old)
       moved()
       save()
       local none = sheetAndPanel()
+      add(0x48, 0xB9) add64(moves) add(0x48, 0x83, 0x39, 0x00)      -- mov rcx, moves / cmp qword [rcx], 0
+      add(0x75, 0x1A)                                       -- jne: it hears it from flushed()
       add(0x48, 0x89, 0xC1, 0xBA) add32(message)            -- mov rcx, rax / mov edx, message
       add(0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9) call(PostMessage)      -- PostMessage(panel, message, 0, 0)
       none()
       post(1)                                               -- PLACE
-      -- About to get another place or size: the panel hears it first, because it takes about as long to draw itself there as
-      -- Resolve takes for the rest of the page, so both show in the same frame. Until then the sheet shows the old place and
-      -- the new one; settle() cuts it.
+      -- About to get another place or size: written down for flushed(). Until then the screen stays as it is.
       moving()
       add(0x41, 0xF6, 0x41, 0x20, 0x03)                     -- test byte [r9+20h], SWP_NOSIZE | SWP_NOMOVE
       add(0x0F, 0x85) add32(0)                              -- jnz staying
       local from = #b
       save()
       none = sheetAndPanel()
-      add(0x48, 0x89, 0xC1, 0xBA) add32(message)            -- mov rcx, rax / mov edx, message
-      add(0x48, 0x8B, 0x44, 0x24, 0x60)                     -- mov rax, [rsp+60h]     (WINDOWPOS)
-      add(0x4C, 0x8B, 0x40, 0x10, 0x4C, 0x8B, 0x48, 0x18)   -- mov r8, [rax+10h]  (x, y) / mov r9, [rax+18h]  (width, height)
-      call(PostMessage)                                     -- PostMessage(panel, message, x y, width height)
-      add(0x48, 0x8B, 0x44, 0x24, 0x60)                     -- mov rax, [rsp+60h]
-      add(0x8B, 0x48, 0x10, 0x8B, 0x50, 0x14)               -- mov ecx, [rax+10h] / mov edx, [rax+14h]
-      add(0x44, 0x8B, 0x40, 0x18, 0x41, 0x01, 0xC8)         -- mov r8d, [rax+18h] / add r8d, ecx
-      add(0x44, 0x8B, 0x48, 0x1C, 0x41, 0x01, 0xD1)         -- mov r9d, [rax+1Ch] / add r9d, edx
-      call(RectRegion) add(0x48, 0x89, 0x44, 0x24, 0x70)    -- mov [rsp+70h], rax     the new place
-      add(0x31, 0xC9, 0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9)
-      call(RectRegion) add(0x48, 0x89, 0x44, 0x24, 0x78)    -- mov [rsp+78h], rax     the old one
-      add(0x48, 0x8B, 0x4C, 0x24, 0x68, 0x48, 0x89, 0xC2) call(GetRegion)      -- GetWindowRgn(sheet, old)
-      add(0x48, 0x8B, 0x4C, 0x24, 0x70, 0x48, 0x89, 0xCA)   -- mov rcx, [rsp+70h] / mov rdx, rcx
-      add(0x4C, 0x8B, 0x44, 0x24, 0x78, 0x41, 0xB9) add32(2) call(Combine)     -- CombineRgn(new, new, old, RGN_OR)
-      add(0x48, 0x8B, 0x4C, 0x24, 0x78) call(DeleteObject)
-      add(0x48, 0x8B, 0x4C, 0x24, 0x68, 0x48, 0x8B, 0x54, 0x24, 0x70, 0x45, 0x31, 0xC0) call(SetRegion)      -- SetWindowRgn(sheet, new, FALSE)
+      add(0x48, 0xB9) add64(moves) add(0x48, 0x8B, 0x54, 0x24, 0x60)      -- mov rcx, moves / mov rdx, [rsp+60h]     (WINDOWPOS)
+      add(0x4C, 0x8B, 0x42, 0x10, 0x4C, 0x89, 0x41, 0x08)   -- x, y
+      add(0x4C, 0x8B, 0x42, 0x18, 0x4C, 0x89, 0x41, 0x10)   -- width, height
+      add(0x4C, 0x8B, 0x44, 0x24, 0x68, 0x4C, 0x89, 0x41, 0x18)      -- the sheet
+      add(0x48, 0x89, 0x01)                                 -- mov [rcx], rax         the panel's window
+      add(0x4C, 0x8B, 0x44, 0x24, 0x48, 0x4C, 0x89, 0x41, 0x28)      -- the view
+      add(0x81, 0x4A, 0x20) add32(0x108)                    -- or dword [rdx+20h], SWP_NOREDRAW | SWP_NOCOPYBITS: the screen stays as it is until Qt draws
+      call(Ticks) add(0x48, 0xB9) add64(moves) add(0x89, 0x41, 0x20)      -- mov rcx, moves / mov [rcx+20h], eax     GetTickCount()
+      add(0x48, 0x83, 0x79, 0x30, 0x00, 0x75, 0x23)         -- cmp qword [rcx+30h], 0 / jne on
+      add(0x4C, 0x8B, 0x41, 0x08, 0x4C, 0x8B, 0x49, 0x10)   -- mov r8, [rcx+8] / mov r9, [rcx+10h]     no flushed(): right now
+      add(0x48, 0x8B, 0x01, 0x48, 0x83, 0x21, 0x00, 0x48, 0x89, 0xC1)      -- mov rax, [rcx] / and qword [rcx], 0 / mov rcx, rax
+      add(0xBA) add32(message) call(PostMessage)      -- PostMessage(panel, message, x y, width height)
       none()
       restore()
       -- staying:
@@ -2937,6 +3021,14 @@ local function settle(h)
     if rc[0] == is[0] + base[0] and rc[1] == is[1] + base[1] then return 0 end
     movePos(h, 0, is[0], is[1], 0, 0, 0x15)                 -- NOSIZE, NOZORDER, NOACTIVATE
     return 5
+  end
+  if late[0] ~= 0 and keyState(1) >= 0 then late[0] = 0 end
+  moves[6] = watchFlush(w) and 1 or 0
+  if moves[0] ~= 0 then                                     -- not drawn yet: flushed() asks again
+    local age = ticks() - tonumber(moves[4])
+    if age >= 0 and age < 60 then return 0 end
+    tell(moves[0], message, moves[1], ffi.cast(intptr, moves[2]))      -- it doesn't draw now: the panel hears it from here
+    moves[0] = 0
   end
   toGlobal(w, spot, zero)
   local r = ffi.cast(intpp, ffi.cast(charp, w) + 40)[0]

@@ -298,11 +298,11 @@ function place() {
 }
 function put(r) {
     const k = [r.x, r.y, r.w, r.h].join();
-    if (k === placed) { placeNext = null; return; }
+    if (k === placed) { placeNext = null; if (!placing) W.drawn(); return; }
     if (placing && Date.now() - placing < 250) { placeNext = r; return; }
     if (r.x + r.w > cover.w || r.y + r.h > cover.h) {   // Resolve's window can have become bigger than any display
         const c = biggest();
-        if (r.x + r.w > c.w || r.y + r.h > c.h) return;   // while Windows minimizes or restores Resolve: not a real place
+        if (r.x + r.w > c.w || r.y + r.h > c.h) { W.drawn(); return; }   // while Windows minimizes or restores Resolve: not a real place
         cover = c; W.grow(hwnd, c.w, c.h);
     }
     placed = k; placing = Date.now(); placeNext = null;
@@ -310,7 +310,7 @@ function put(r) {
 }
 ipcMain.on('kf:placed', () => {
     placing = 0;
-    if (placeNext && host && !floating()) put(placeNext);
+    if (placeNext && host && !floating()) put(placeNext); else if (W) W.drawn();
 });
 // word from the view: with a place it is about to go there, without one it is there
 function told(a, b) {
