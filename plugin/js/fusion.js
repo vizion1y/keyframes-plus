@@ -21,6 +21,8 @@ function applyTick(r) {
     baseStatus('tick', 'Fusion: ' + r.err); return;
   }
   if (scriptHint || scriptOffSince) { scriptHint = false; scriptOffSince = 0; setStatus(shownStatus()); }
+  // Resolve is busy or switching comps: the worker leaves Fusion alone for a moment, everything stays as it is shown
+  if (r.hold && r.comp === undefined) return;
   let dirty = !!M.err;
   if (r.comp === null) { if (M.comp !== null) { M.comp = null; M.tools = []; M.keys = {}; M.flags = {}; sel.clear(); resetCompState(); buildRows(); } baseStatus('tick', 'No Fusion comp open'); redraw(); return; }
   if (r.comp !== M.comp) { M.comp = r.comp; M.keys = {}; M.flags = {}; sel.clear(); fitted = false;
@@ -107,7 +109,7 @@ async function loop() {
   tlNow = false;     // set again while the tick is on its way: the next one asks
   try {
     const r = await ask('tick', { visible: visibleSplines(), timeline: isTL() || tlOnce, search: !!searchQ.trim(), tlNow: askTl, rows: isTL() ? visibleTools() : [], hidden: !panelShown, busy: !!(act || easeAct || writing || committing) });
-    if (!r.ok) tlNow = tlNow || askTl;
+    if (!r.ok || r.hold) tlNow = tlNow || askTl;
     else if (settled && lastTrimLocal === trimAt) lastTrimLocal = -Infinity;
     applyTick(r);
     if (r.ok) {
