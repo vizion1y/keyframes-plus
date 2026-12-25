@@ -33,7 +33,7 @@ app.on('second-instance', async (_e, argv) => {
     if (!win) return;
     // not connected (e.g. External scripting is off): there is no view to dock onto, so show it floating with its hint
     const scriptingOff = !workerReady && /returned nothing/.test(workerErr || '');
-    if (!docked || scriptingOff) { if (scriptingOff) applyUndocked(); showPanel(true); win.focus(); return; }
+    if (!docked || scriptingOff) { if (scriptingOff) showHint(); showPanel(true); win.focus(); return; }
     // docked: make sure Fusion's Keyframes view is open, the panel then docks onto it
     const r = await askT('dock', { pids: [process.pid] }, 3000);
     if (r.ok && !r.visible) await ask('showview', { view: 'Keyframes', show: true });
@@ -128,7 +128,7 @@ ipcMain.handle('kf:ask', (_e, cmd, extra) => ask(cmd, extra));
 
 // ---------------- window + docking ----------------
 let win = null;
-let docked = true, fgMiss = 0, lastB = '', undockedBounds = null;
+let docked = true, hinting = false, fgMiss = 0, lastB = '', undockedBounds = null;
 let corr = { x: 0, y: 0, w: 0, h: 0 };   // measured offset between requested and visible window rectangle
 const addCorr = (b) => ({ x: Math.round(b.x + corr.x), y: Math.round(b.y + corr.y), width: Math.round(b.width + corr.w), height: Math.round(b.height + corr.h) });
 let ownedTo = null;           // Resolve hwnd we are owned by
@@ -145,11 +145,15 @@ async function ensureOwned(rh) {
     if (r.ok && r.owned) { ownedTo = r.rh; win.setAlwaysOnTop(false); }
     else { ownedTo = null; win.setAlwaysOnTop(true, 'floating'); }
 }
+// Not connected to Resolve there is no view to dock onto: the docked panel then shows floating with the reason in the
+// middle ('hinting'). It moves, resizes and closes like the undocked panel, but the Dock setting stays as it is and the
+// panel docks as soon as Resolve answers.
+const floating = () => !docked || hinting;
 function applyMode() {
     if (!win) return;
-    win.setResizable(!docked);
+    win.setResizable(floating());
     // docked it must follow the native view down to any size (the header then gets cut off on the right)
-    win.setMinimumSize(docked ? 1 : 300, docked ? 1 : 120);
+    win.setMinimumSize(floating() ? 300 : 1, floating() ? 120 : 1);
     if (ownedTo) win.setAlwaysOnTop(false);
 }
 
@@ -162,6 +166,18 @@ function applyUndocked() {
     showPanel(true);
     lastB = '';
 }
+const sendHint = () => { if (win && !win.isDestroyed()) win.webContents.send('kf:hint', hinting); };
+function showHint() {
+    if (hinting && shown()) return;   // already there: it stays where the user dragged it
+    if (docked && !hinting) { hinting = true; applyMode(); sendHint(); }
+    applyUndocked();
+}
+function endHint() {
+    if (!hinting) return;
+    hinting = false; lastB = ''; applyMode(); sendHint();
+}
+// X on the hint: closed for this Resolve session, unless the panel is opened again from Resolve's menu
+ipcMain.handle('kf:hintClose', () => { scriptHintShown = true; endHint(); hidePanel(true); });
 
 // floating window position survives restarts
 const floatFile = () => path.join(app.getPath('userData'), 'kf-float.json');
@@ -174,6 +190,7 @@ let sawViewHidden = false;
 let viewWasOn = null, viewPage = '', viewOpened = false;
 ipcMain.handle('kf:setDock', async (_e, on, openView) => {
     docked = !!on;
+    if (!docked) endHint();
     applyMode();
     if (!docked) {
         sawViewHidden = false;
@@ -183,7 +200,7 @@ ipcMain.handle('kf:setDock', async (_e, on, openView) => {
         saveFloat();
         lastB = ''; winB = null;
         if (openView) await ask('showview', { view: 'Keyframes', show: true });   // dock button: bring the view back
-        else hidePanel(true);   // X on the floating window: closed until the Keyframes view is opened again
+        else if (!hinting) hidePanel(true);   // X on the floating window: closed until the Keyframes view is opened again
     }
     return docked;
 });
@@ -266,7 +283,7 @@ ipcMain.handle('kf:openRelease', (_e, url) => {
 let resizeT = null;
 ipcMain.handle('kf:resize', (_e, dir) => {
     clearInterval(resizeT); resizeT = null;
-    if (!dir || !win || docked) { saveFloat(); return; }
+    if (!dir || !win || !floating()) { saveFloat(); return; }
     const b0 = win.getBounds(), p0 = screen.getCursorScreenPoint();
     resizeT = setInterval(() => {
         if (!win) return;
@@ -281,7 +298,7 @@ ipcMain.handle('kf:resize', (_e, dir) => {
 // standalone: 'Close panel' keeps the panel closed until it is opened from Workspace > Workflow Integrations
 // (second-instance) or Resolve starts again; opening the Keyframes view does not bring it back
 let closedUntilHidden = false;
-ipcMain.handle('kf:close', () => { if (STANDALONE) { closedUntilHidden = true; hidePanel(true); } else app.quit(); });
+ipcMain.handle('kf:close', () => { if (STANDALONE) { closedUntilHidden = true; endHint(); hidePanel(true); } else app.quit(); });
 // focus follows the mouse: Resolve only shows its tooltips (and takes its shortcuts) while it is the active window
 let busy = false, releasing = false, hoverFocus = false;
 ipcMain.handle('kf:busy', (_e, b) => { busy = !!b; });
@@ -368,7 +385,7 @@ function sendContent() {
     win.webContents.send('kf:place', r);
 }
 function place(b) {
-    if (!win || !docked) return;   // undocked meanwhile (a dock answer can arrive after the switch): never cover the display
+    if (!win || floating()) return;   // undocked meanwhile (a dock answer can arrive after the switch): never cover the display
     const k = JSON.stringify(b);
     if (k === lastB) return;
     lastB = k; lastMove = Date.now();
@@ -382,7 +399,7 @@ function place(b) {
 let capRects = [], capDrag = false;
 ipcMain.handle('kf:capture', (_e, rects, drag) => { capRects = Array.isArray(rects) ? rects : []; capDrag = !!drag; });
 function cursorInPanel() {
-    if (!docked) return true;
+    if (floating()) return true;
     if (!content) return false;
     const p = screen.getCursorScreenPoint(), b = content;
     if (p.x >= b.x && p.x < b.x + b.width && p.y >= b.y && p.y < b.y + b.height) return true;
@@ -401,7 +418,7 @@ function setIgnore(on) {
     if (on) try { win.webContents.send('kf:mouseOut'); } catch (e) {}
 }
 // outside the panel the mouse belongs to Resolve; while a drag that started in the panel goes on, it stays ours
-setInterval(() => { if (shown()) setIgnore(docked ? !(cursorInPanel() || capDrag) : false); }, 15);
+setInterval(() => { if (shown()) setIgnore(!(cursorInPanel() || capDrag)); }, 15);
 // Following a drag. Fusion reports the view rectangle late and unevenly while Resolve is busy re-laying out
 // (measured: ~30 updates/s, stalls of 100-350 ms, 20-80 px behind). A splitter edge (or the whole view, when the
 // Resolve window is dragged) moves 1:1 with the mouse, so while the button is held the panel takes the dragged
@@ -608,6 +625,7 @@ async function dockLoop() {
             const asked = Date.now();
             const r = await askT('dock', { pids: [process.pid] }, 5000);
             if (!win || !docked) throw 0;
+            if (hinting) { if (!r.ok) throw 0; endHint(); }   // the hint stays until Resolve answers, then the panel docks
             if (openedAt >= asked) throw 0;   // the view opened meanwhile: this answer can be from before that
             if (r.ok && r.rpid) resolvePid = r.rpid;
             if (r.ok && r.rh) winWatch(r.rh);
@@ -697,15 +715,15 @@ app.whenReady().then(() => {
     // the panel only ever shows its own page: no navigation (e.g. a file dropped onto it) and no new windows
     win.webContents.on('will-navigate', (e) => e.preventDefault());
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    win.webContents.on('did-finish-load', () => { zoomSf = 0; matchResolveScale(); });
+    win.webContents.on('did-finish-load', () => { zoomSf = 0; matchResolveScale(); sendHint(); });
     // a display change (resolution, scaling, taskbar, monitor added / removed) changes the overlay's area: place again
     const displaysChanged = () => { zoomSf = 0; lastB = ''; winB = null; matchResolveScale(); if (act) place(act); };
     screen.on('display-metrics-changed', displaysChanged);
     screen.on('display-added', displaysChanged); screen.on('display-removed', displaysChanged);
     win.once('ready-to-show', () => {
         if (STANDALONE) { watchResolve(); return; }
-        // until the first dock answer arrives show it undocked, so an error is visible
-        applyUndocked();
+        // until the first dock answer arrives show it floating, so an error is visible
+        showHint();
         dockLoopOn = true;   // claimed now, so the Resolve watcher cannot start a second loop while the worker starts
         startWorker().then(async () => {
             setupFor = worker;
@@ -775,14 +793,14 @@ async function watchResolve() {
                 setupFor = worker; connectedOnce = true;
                 // a hint shown for a Resolve that was still starting: hidden again, the dock loop shows the panel
                 // where it belongs (on the Keyframes view)
-                if (scriptHintShown && docked) hidePanel(true);
+                if (hinting) { endHint(); hidePanel(true); }
                 const h = myHwnd(); if (h) await askT('plain', { hwnd: h }, 5000);
                 ownedTo = null; await ensureOwned(); applyMode();
                 if (!dockLoopOn) { dockLoopOn = true; dockLoop(); }
             } else if (!scriptHintShown && !connectedOnce && /returned nothing/.test(workerErr || '') && Date.now() - resolveSince > SCRIPT_OFF_MS && win && !shown()) {
                 // started with Resolve and External scripting off: nothing could ever dock, so the user would never see
                 // why. Show the panel floating once per Resolve session; it explains the setting in the middle.
-                scriptHintShown = true; applyUndocked();
+                scriptHintShown = true; showHint();
             }
         } else if (up === false && (resolveUp || ++notSeen > 1)) {
             // Resolve was closed, or never ran (e.g. started by the installer): nothing stays behind

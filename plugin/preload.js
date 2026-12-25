@@ -12,6 +12,8 @@ contextBridge.exposeInMainWorld('kf', {
     autoSet: (on) => ipcRenderer.invoke('kf:autoSet', on),
     onDockState: (fn) => ipcRenderer.on('kf:dockState', (_e, s) => fn(s)),
     onPlace: (fn) => ipcRenderer.on('kf:place', (_e, r) => fn(r)),
+    onHint: (fn) => ipcRenderer.on('kf:hint', (_e, on) => fn(on)),
+    hintClose: () => ipcRenderer.invoke('kf:hintClose'),
     onMouseOut: (fn) => ipcRenderer.on('kf:mouseOut', () => fn()),
     capture: (rects, drag) => ipcRenderer.invoke('kf:capture', rects, drag),
     version: () => ipcRenderer.invoke('kf:version'),

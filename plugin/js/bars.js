@@ -320,10 +320,12 @@ function syncDockBtn() { const b = $('dockBtn'); b.innerHTML = UI.dock ? UNDOCK_
 window.addEventListener('focus', () => document.body.classList.add('focused'));
 window.addEventListener('blur', () => document.body.classList.remove('focused'));
 if (document.hasFocus()) document.body.classList.add('focused');
-function applyDock(openView) { window.kf.setDock(UI.dock, openView !== false); document.body.classList.toggle('undocked', !UI.dock); syncDockBtn(); }
+let hinting = false;   // docked but not connected: floating with the reason in the middle (see main.js)
+function applyDock(openView) { window.kf.setDock(UI.dock, openView !== false); document.body.classList.toggle('undocked', !UI.dock || hinting); syncDockBtn(); }
 $('dockBtn').onclick = () => { UI.dock = !UI.dock; save('ui', UI); syncMenu(); applyDock(); };
 // X on the floating window: close it; it comes back docked the next time Fusion's Keyframes view is opened
-$('floatX').onclick = () => { UI.dock = true; save('ui', UI); syncMenu(); applyDock(false); };
+$('floatX').onclick = () => { if (hinting) { window.kf.hintClose(); return; } UI.dock = true; save('ui', UI); syncMenu(); applyDock(false); };
+window.kf.onHint((on) => { hinting = on; document.body.classList.toggle('hint', on); document.body.classList.toggle('undocked', !UI.dock || on); });
 // the main process docks us again when Fusion's Keyframes view is opened while floating
 window.kf.onDocked(() => { fitted = false; UI.dock = true; save('ui', UI); syncMenu(); document.body.classList.remove('undocked'); syncDockBtn(); });
 // resizing the floating window (a transparent frameless window has no native resize border); the main process
