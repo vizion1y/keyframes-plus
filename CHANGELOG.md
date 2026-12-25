@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.4 (unreleased)
+## 1.0.4 (2026-12-25)
 
 - Keyframes+ now sits inside Fusion's Keyframes view instead of lying on top of it. It opens, closes, moves and changes its size together with the Fusion page
 - Dragging a splitter or resizing Resolve's window: the panel keeps up instead of trailing behind
