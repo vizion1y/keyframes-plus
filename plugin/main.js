@@ -688,7 +688,7 @@ async function dockLoop() {
 app.whenReady().then(() => {
     watchKeys();
     win = new BrowserWindow({
-        width: 900, height: 420, frame: false, show: false, transparent: true, backgroundColor: '#00000000', title: 'Keyframes',
+        width: 900, height: 420, frame: false, show: false, transparent: true, backgroundColor: '#00000000', title: 'Keyframes+',
         minWidth: 300, minHeight: 120, skipTaskbar: true, hasShadow: false, roundedCorners: false, thickFrame: false,
         webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, backgroundThrottling: false },
     });
