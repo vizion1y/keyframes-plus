@@ -253,19 +253,29 @@ function biggest() {
     for (const d of screen.getAllDisplays()) { w = Math.max(w, Math.ceil(d.size.width * d.scaleFactor)); h = Math.max(h, Math.ceil(d.size.height * d.scaleFactor)); }
     return { w, h };
 }
-function enterView(v) {
-    if (!win || !loaded || floating() || closedUntilHidden || !W.alive(v)) return;
+let entering = false;
+async function enterView(v) {
+    if (entering || !win || !loaded || floating() || closedUntilHidden || !W.alive(v)) return;
     const was = shown(), at = W.sheet(v);
     if (!at) return;
     if (!W.inView(hwnd) && win.isVisible()) win.hide();
     if (!W.inView(hwnd)) { win.setMinimumSize(1, 1); win.setAlwaysOnTop(false); }
     cover = biggest();
     if (!onCard()) W.behind(v, false);
+    const fresh = !W.inView(hwnd);
     if (W.parent(hwnd) !== at) { if (!W.attach(hwnd, at, cover.w, cover.h)) return; } else W.grow(hwnd, cover.w, cover.h);
     ownedBy.delete(hwnd);
     if (hooked !== win) { hooked = win; win.hookWindowMessage(msg, told); }
-    win.showInactive();   // Electron has to do it: it doesn't draw the page of a window that something else made visible
     host = v; sheet = at; views.add(v); placed = '';
+    if (fresh) {
+        // the sheet has to show first: Windows says nothing when a window in a hidden one is shown, and without its word
+        // Electron doesn't draw the page (it doesn't either when something else made the window visible)
+        entering = true;
+        try { await follow(); } finally { entering = false; }
+        if (sheet !== at || !win || win.isDestroyed()) return;       // closed or undocked meanwhile
+        if (!W.visible(at)) { leaveView(); return; }                 // the view went away again, or Resolve is busy: next time
+    }
+    win.showInactive();
     matchScale(); place();
     follow();
     if (!was && shown()) nowShown();
@@ -275,7 +285,7 @@ function leaveView() {
     host = sheet = 0n; placed = '';
     if (win && !win.isDestroyed() && W && W.inView(hwnd)) { win.hide(); W.detach(hwnd); follow(); }
 }
-const follow = () => { if (helper && rmain) W.call(rmain, msg, 0x400000000n, 1000); };   // the panel came or left: the sheet shows or goes
+const follow = async () => { if (helper && rmain) await W.call(rmain, msg, 0x400000000n, 1000); };   // the panel came or left: the sheet shows or goes
 const onCard = () => { try { return !/disabled|unavailable/.test(app.getGPUFeatureStatus().gpu_compositing); } catch (e) { return true; } };
 // the view got another place or size (a splitter, Resolve's window): only the page inside the window follows. The view
 // itself sends word the moment it happens (kfworker.py, guard); watch() looks too. The page gets the next place once it
