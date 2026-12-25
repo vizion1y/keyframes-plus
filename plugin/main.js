@@ -22,7 +22,7 @@ try {
     app.setPath('userData', ud);
 } catch (e) {}
 let W = null, noInside = '';
-if (+process.env.KF_HANGS >= 3) noInside = 'the panel stopped answering three times';
+if (+process.env.KF_HANGS >= 3) noInside = 'it hung or crashed three times';
 else try { W = require('./inside.js'); } catch (e) { noInside = 'inside.js: ' + e.message; }
 if (!app.requestSingleInstanceLock()) { app.exit(0); }   // one panel only (menu + autostart)
 // opening it from Resolve's menu while the panel already runs: that copy quits, this one comes back
@@ -40,7 +40,10 @@ app.on('second-instance', async (_e, argv) => {
 function fallBack(why) {
     try { fs.appendFileSync(path.join(app.getPath('userData'), 'inside.log'), new Date().toISOString() + ' on top of the view instead: ' + why + '\n'); } catch (e) {}
     leaveView();
-    app.relaunch({ args: [path.join(__dirname, 'main-overlay.js'), ...process.argv.slice(2)] });
+    const over = path.join(__dirname, 'main-overlay.js'), args = process.argv.slice(1);
+    const i = args.findIndex((a) => !a.startsWith('--') && [__dirname, __filename].includes(path.resolve(a)));
+    if (i < 0) args.unshift(over); else args[i] = over;
+    app.relaunch({ args });
     app.quit();
 }
 
@@ -204,7 +207,7 @@ function createWindow() {
         scaleOf = 0; matchScale(); own(popH);
     });
     win.webContents.on('did-finish-load', () => { loaded = true; scaleOf = 0; matchScale(); send('kf:hint', hinting); });
-    win.on('moved', () => saveFloat());
+    win.on('moved', () => setTimeout(saveFloat));
     // its window can be destroyed from outside: with the view it sits in, if the helper in Resolve could not let go of it
     // first. The page starts again then.
     win.on('closed', () => {
@@ -254,14 +257,14 @@ function enterView(v) {
     const s = biggest();
     if (!W.attach(hwnd, v, s.w, s.h)) return;
     ownedBy.delete(hwnd);
-    if (!win.isVisible() && W.visible(v)) win.showInactive();
+    win.showInactive();   // Electron has to do it: it doesn't draw the page of a window that something else made visible
     host = v; views.add(v); placed = '';
     matchScale(); place();
     if (!was) nowShown();
 }
 function leaveView() {
     host = 0n; placed = '';
-    if (win && !win.isDestroyed() && W && W.inView(hwnd)) W.detach(hwnd);
+    if (win && !win.isDestroyed() && W && W.inView(hwnd)) { win.hide(); W.detach(hwnd); }
 }
 // the view got another size (a splitter, Resolve's window): only the page inside the window follows
 function place() {
@@ -275,15 +278,20 @@ let seeking = false, seekUntil = 0, seekNext = 0, seekStep = 0;
 async function seek() {
     if (seeking || !helper || !rmain) return;
     seeking = true;
-    try { const v = await W.call(rmain, msg, 1, 1000); if (v !== null && v > 0n) enterView(v); } finally { seeking = false; }
+    try {
+        const v = await W.call(rmain, msg, 1, 1000);
+        if (v !== null && v > 0n) enterView(v);
+        if (v !== null && v >= 0n) for (let i = 2, x; i < 200 && (x = await W.call(rmain, msg, i, 1000)); i++) views.add(x);   // the hidden ones too: watch() sees them come up
+    } finally { seeking = false; }
 }
 function seekFor(ms) { seekUntil = Date.now() + ms; seekNext = 0; seekStep = 20; }
-// is the helper in Resolve? Puts it there once the Fusion page shows and has settled
-async function setUp() {
+// is the helper in Resolve? If not it is put there, but only once the Fusion page has settled
+async function setUp(settled) {
     if (helper || Date.now() < helperAt) return;
     if (!msg) { const n = await askT('insidename', {}, 3000); if (!n.ok) return; msg = W.message(n.name); }
     const there = async () => (await W.call(rmain, msg, 0, 1000)) === 0x4B46n;
     if (!(helper = await there())) {
+        if (!settled) return;
         const r = await askT('inside', {}, 12000);
         helper = await there();
         if (!helper) {
@@ -375,7 +383,7 @@ function placePop() {
     if (!pop.isVisible() && ownedBy.has(popH)) pop.showInactive();
     const r = W.rect(popH), s = floating() ? W.size(hwnd) : W.size(host); if (!r || !s) return;
     const at = { x: p.x - r.left, y: p.y - r.top, w: s.w, h: s.h }, ka = JSON.stringify(at);
-    if (ka !== popAt) { popAt = ka; send('kf:pop', at); }
+    if (ka !== popAt) { popAt = ka; send('kf:pop', at); if (!floating()) W.moved(hwnd); }
 }
 ipcMain.handle('kf:capture', (_e, rects, drag) => {
     const was = capRects.length;
@@ -405,7 +413,7 @@ ipcMain.handle('kf:popFocus', (_e, on) => {
 // ---------------- keyboard ----------------
 // Inside the view the panel is a part of Resolve's window, so Windows never tells it that it was activated or left. It
 // takes the keyboard on a click, and gives it back on a click anywhere else in Resolve. 'kf:focused' tells the page.
-let hasFocus = false, focusHold = 0, busy = false, hoverFocus = false, wasDown = false;
+let hasFocus = false, focusHold = 0, busy = false, hoverFocus = false, down = false, anyDown = false;
 const inPanel = () => floating() ? !!win && win.isFocused() : !!host && W.foreground() === rmain && W.has(hwnd, W.focused());
 function takeFocus(always) {
     if (!win) return;
@@ -423,18 +431,22 @@ ipcMain.handle('kf:grab', () => takeFocus(false));
 ipcMain.handle('kf:busy', (_e, b) => { busy = !!b; });
 ipcMain.handle('kf:hoverFocus', (_e, on) => { hoverFocus = !!on; });
 ipcMain.handle('kf:focus', async (_e, on) => { if (on) takeFocus(false); else await releaseFocus(); });
+// a mouse button went down (seen here or by winwatch.py: only one of the two notices a very short click): anywhere else
+// in Resolve it takes the keyboard from the panel
+function pressedNow() {
+    if (floating() || !inPanel()) return;
+    const x = W.under();
+    if (x && !W.has(hwnd, x) && !(popH && W.has(popH, x)) && W.root(x) === rmain) W.focus(rmain);
+}
 function watchFocus() {
     const mine = inPanel(), p = pop && !pop.isDestroyed() && pop.isFocused();
-    const down = W.held(), pressed = W.pressed();
-    if (mine && !floating() && (pressed && !wasDown)) {
-        // a press outside the panel (a drag that started in it and left it is not one)
-        const x = W.under();
-        if (x && !W.has(hwnd, x) && !(popH && W.has(popH, x)) && W.root(x) === rmain) W.focus(rmain);
-    } else if (mine && hoverFocus && !busy && !down) {
+    const b = W.buttons(), pressed = b.hit && !anyDown;
+    down = b.left; anyDown = b.any;
+    if (mine && pressed) pressedNow();
+    else if (mine && hoverFocus && !busy && !anyDown) {
         const x = W.under();
         if (x && !W.has(hwnd, x) && !(popH && W.has(popH, x))) releaseFocus();
     }
-    wasDown = down;
     const f = mine || !!p || Date.now() < focusHold;
     if (p) focusHold = 0;
     if (f !== hasFocus) { hasFocus = f; send('kf:focused', f); }
@@ -470,8 +482,8 @@ function watch() {
             }
             placePop(); watchFocus(); popMouse();
             const on = shown();
-            ms = capRects.length || W.held() ? 8 : hasFocus || now < seekUntil ? 15 : 30;
-            if (idleFor(3000) && !capRects.length) { ms = on ? 100 : 200; watchSlow = true; }
+            ms = capRects.length || down ? 8 : hasFocus || now < seekUntil ? 15 : 30;
+            if (idleFor(3000) && !capRects.length && !hasFocus) { ms = on ? 100 : 200; watchSlow = true; }
         }
     } catch (e) {}
     watchT = setTimeout(watch, ms);
@@ -489,7 +501,7 @@ function winWatch(rh) {
             let buf = '';
             ww.stdout.on('data', (d) => {
                 buf += d; let i;
-                while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); try { const m = JSON.parse(l); if (m.act) { activityKnown = true; noteActivity(); } } catch (e) {} }
+                while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); try { const m = JSON.parse(l); if (m.press) pressedNow(); if (m.act) { activityKnown = true; noteActivity(); } } catch (e) {} }
             });
             ww.stdin.on('error', () => {});
             ww.on('exit', () => { ww = null; wwHwnd = null; activityKnown = false; });
@@ -509,21 +521,21 @@ function onViewOpen() {
     if (watchT) { clearTimeout(watchT); watch(); }
 }
 // docked: the Keyframes view was closed on the Fusion page and is open again -> the panel zooms to the render range
-let viewWasOn = null, viewPage = '', viewOpened = false, onSince = 0;
+let viewWasOn = null, viewPage = '', viewOpened = false, fusionSince = 0;
 async function dockLoop() {
     dockT = null;
     try {
         const r = await askT('dock', { pids: [process.pid], light: true }, 5000);
         if (!win) throw 0;
         if (r.ok && r.rpid) resolvePid = r.rpid;
-        if (r.ok && r.rh) { rmain = BigInt(r.rh); winWatch(r.rh); own(popH); if (floating()) { own(hwnd); win.setAlwaysOnTop(false); } }
+        if (r.ok && r.rh) { if (rmain !== BigInt(r.rh)) { rmain = BigInt(r.rh); helper = false; views.clear(); } winWatch(r.rh); own(popH); if (floating()) { own(hwnd); win.setAlwaysOnTop(false); } }
+        fusionSince = r.ok && r.page === 'fusion' && !r.minimized ? fusionSince || Date.now() : 0;
+        if (fusionSince && !helper) await setUp(Date.now() - fusionSince > 1500);
         if (docked) {
             if (hinting) { if (!r.ok) throw 0; endHint(); }   // the hint stays until Resolve answers, then the panel docks
             const on = !!(r.ok && r.visible && (r.page || 'fusion') === 'fusion' && !r.minimized);
             if (r.ok && !shown()) { viewWasOn = on ? viewWasOn : false; if (r.page) viewPage = r.page; }
-            onSince = on ? onSince || Date.now() : 0;
             if (closedUntilHidden) { setWatch(''); hidePanel(); wasShown = false; send('kf:dockState', { docked, shown: false }); throw 0; }
-            if (on && !helper && Date.now() - onSince > 1500) await setUp();
             if (on && helper && !shown() && Date.now() >= seekUntil) seekFor(500);
             setWatch(shown() ? '' : 'wait');
             send('kf:dockState', { docked, visible: on, shown: shown(), err: r.ok ? null : r.err });
@@ -617,7 +629,7 @@ function watchKeys() {
 }
 // The panel's key selection for other tools on this PC (js/fusion.js shareSel): selection.json in the settings folder.
 // It exists only while the panel runs: removed on start and on quit. After a crash 'pid' is no longer running.
-const selFile = () => path.join(app.getPath('userData'), 'selection.json');
+const selFile = () => path.join(app.getPath('appData'), 'vizion1y-keyframes', 'selection.json');   // where other tools look for it, whichever version runs
 const dropSel = () => { try { fs.rmSync(selFile(), { force: true }); } catch (e) {} };
 let selText = null, selBusy = false, selEnd = false;
 if (app.hasSingleInstanceLock()) dropSel();   // not a second copy that is about to quit
@@ -726,3 +738,7 @@ function endWorker() {
 // the window closes by itself when it is recreated: only a quit ends the panel
 app.on('window-all-closed', () => { if (quitting) app.quit(); });
 app.on('before-quit', () => { quitting = true; leaveView(); endWorker(); try { if (ww) ww.stdin.end(); } catch (e) {} });
+if (process.argv.includes('--test')) setInterval(() => {   // TEST ONLY: what this process knows, once a second, into a file
+    const o = { t: Date.now(), loaded, docked, hinting, closedUntilHidden, rmain, hwnd, popH, host, views: [...views], helper, helperTries, workerReady, workerErr, shown: shown(), wasShown, hasFocus, popAt, popShown: !!pop && !pop.isDestroyed() && pop.isVisible(), popIgnore, capRects, placed, scaleOf, noInside, watchSlow, dockSlow };
+    try { fs.writeFileSync(path.join(app.getPath('userData'), 'status.json'), JSON.stringify(o, (_k, x) => (typeof x === 'bigint' ? Number(x) : x))); } catch (e) {}
+}, 1000);

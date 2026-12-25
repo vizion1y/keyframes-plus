@@ -6,7 +6,8 @@
 # another window coming to the front, Resolve minimized or restored. Without any of those nothing in Fusion changes
 # except while it plays, so the panel stops asking Fusion all the time.
 # And it guards the panel's process: the panel's window is a child of Resolve's, so Resolve's interface can wait for it.
-# If it stops answering, its process is ended (Resolve then goes on with its own view) and started again.
+# If it stops answering, its process is ended (Resolve then goes on with its own view) and started again; if it crashed it
+# is only started again. After the third time in a row main.js puts it on top of the view instead of inside.
 import sys, os, json, time, threading, subprocess, ctypes
 from ctypes import wintypes
 
@@ -77,10 +78,36 @@ def reader():
                 pids.add(pid_of(h))
             hwnd[0] = h
             guarded[0] = m.get("guard") or guarded[0]
+            if guarded[0] and not proc[0]:
+                proc[0] = k32.OpenProcess(0x101001, False, guarded[0]["pid"])   # terminate, query, wait
         except Exception:
             pass
-    if not ended[0]:
-        os._exit(0)   # main.js went away
+    if ended[0]:
+        return
+    ended[0] = True   # main.js went away: on purpose, or it crashed
+    p, code = proc[0], wintypes.DWORD(0)
+    if p:
+        k32.WaitForSingleObject(p, 10000)
+        k32.GetExitCodeProcess(p, ctypes.byref(code))
+    if code.value >= 0x80000000 and code.value != 259:
+        again()
+    os._exit(0)
+
+
+k32 = ctypes.windll.kernel32
+k32.OpenProcess.restype = wintypes.HANDLE
+for f in (k32.WaitForSingleObject, k32.TerminateProcess):
+    f.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+proc = [None]      # the panel's process: may be waited for, asked for its exit code and ended
+t_start = time.perf_counter()
+
+
+def again():
+    n = 0 if time.perf_counter() - t_start > 600 else int(os.environ.get("KF_HANGS") or 0)
+    if n < 3:
+        time.sleep(1)
+        subprocess.Popen(guarded[0]["cmd"], env=dict(os.environ, KF_HANGS=str(n + 1)), creationflags=0x08000008, close_fds=True)   # detached, no console window
 
 
 def answers(h, ms):
@@ -103,28 +130,38 @@ def guard():
             continue
         if u.IsWindow(wintypes.HWND(g["hwnd"])) and pid_of(g["hwnd"]) == g["pid"]:
             ended[0] = True
-            k = ctypes.windll.kernel32
-            k.OpenProcess.restype = wintypes.HANDLE
-            p = k.OpenProcess(0x100001, False, g["pid"])   # terminate, wait
-            if p:
-                k.TerminateProcess(wintypes.HANDLE(p), 1)
-                k.WaitForSingleObject(wintypes.HANDLE(p), 5000)
-            time.sleep(1)
-            env = dict(os.environ, KF_HANGS=str(int(os.environ.get("KF_HANGS") or 0) + 1))
-            subprocess.Popen(g["cmd"], env=env, creationflags=0x08000008, close_fds=True)   # detached, no console window
+            if proc[0]:
+                k32.TerminateProcess(proc[0], 1)
+                k32.WaitForSingleObject(proc[0], 5000)
+            again()
         os._exit(0)
 
 
 threading.Thread(target=reader, daemon=True).start()
 threading.Thread(target=guard, daemon=True).start()
 
+
+def say(o):
+    try:
+        sys.stdout.write(json.dumps(o) + "\n")
+        sys.stdout.flush()
+    except OSError:       # the panel is gone: reader() does the rest
+        time.sleep(60)
+        os._exit(0)
+
+
 last = None
 last_down = None
-fine = False
+fine = was_held = False
 t_act = 0.0
 while True:
-    down = bool(u.GetAsyncKeyState(1) & 0x8000)
+    b = [u.GetAsyncKeyState(k) for k in (1, 2, 4)]
+    down = bool(b[0] & 0x8000)
     h = hwnd[0]
+    held = any(k & 0x8000 for k in b)
+    if h and not was_held and any(k & 0x8001 for k in b):   # a mouse button was pressed
+        say({"press": True})
+    was_held = held
     if h:
         rc = wintypes.RECT()
         if u.GetWindowRect(wintypes.HWND(h), ctypes.byref(rc)):
@@ -135,12 +172,10 @@ while True:
             r = (rc.left / sc, rc.top / sc, (rc.right - rc.left) / sc, (rc.bottom - rc.top) / sc)
             if r != last or down != last_down:   # the button state counts too: holding still mid-drag is not the end
                 last, last_down = r, down
-                sys.stdout.write(json.dumps({"x": r[0], "y": r[1], "w": r[2], "h": r[3], "down": down}) + "\n")
-                sys.stdout.flush()
+                say({"x": r[0], "y": r[1], "w": r[2], "h": r[3], "down": down})
         if activity(h, down) and time.perf_counter() - t_act > 0.3:
             t_act = time.perf_counter()
-            sys.stdout.write('{"act": true}\n')
-            sys.stdout.flush()
+            say({"act": True})
     if down != fine:
         fine = down   # 1 ms timer resolution only while the mouse is held
         (wm.timeBeginPeriod if fine else wm.timeEndPeriod)(1)

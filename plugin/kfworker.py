@@ -2576,7 +2576,7 @@ def button_tick(c, r):
 # the view. Windows can only put it there if the view has a window handle of its own, which Resolve's views don't have.
 # INSIDE_JOB is a small helper that lives on Resolve's interface thread from then on, in a Lua state of its own. Asked by
 # a window message (from inside.js) it looks for the Keyframes views (every comp has one), has Qt give each a handle and
-# answers with the handle of the one that is visible. Nothing runs in Resolve in between.
+# answers with the handle of the one that is visible, or with all of them. Nothing runs in Resolve in between.
 # - Put there once per Resolve session, when the Fusion page is showing and Resolve is idle, the same way as the button
 #   text above. A second panel start finds it there and uses it again.
 # - Everything is looked up first (Qt 5.15, the classes, every function). If anything is missing nothing is touched and
@@ -2679,6 +2679,7 @@ end
 local function meta(o) return ffi.cast(MetaFn, ffi.cast(voidppp, o)[0][0])(o) end
 local function winidOf(w) return ffi.cast(uptrpp, ffi.cast(charp, w) + 40)[0][0] end
 local keyframes      -- the class of the Keyframes view, once one was seen
+local handles = {}   -- of all Keyframes views, from the last look
 local function find()
   list[0] = nil
   allWidgets(list)
@@ -2693,6 +2694,7 @@ local function find()
   end
   dispose(list[0])
   local answer = 0
+  handles = {}
   for _, w in ipairs(views) do
     local h, seen = winidOf(w), isVisible(w)
     if h == 0 then
@@ -2716,13 +2718,19 @@ local function find()
     local mine = false
     for _, g in pairs(guards) do if now == ffi.cast(intptr, g) then mine = true end end
     if h ~= 0 and not mine then setLong(h, -4, ffi.cast(intptr, guard(now))) end
+    handles[#handles + 1] = tonumber(h)
     if seen and answer == 0 then answer = tonumber(h) end
   end
   return answer
 end
 
+local page = ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04)      -- first byte: ask() is running; at 8: what was asked for
+if page == nil then error("no memory", 0) end
+local wanted = ffi.cast("int64_t*", page) + 1
 local told = false
 local function ask()
+  local n = tonumber(wanted[0])
+  if n >= 2 then return handles[n - 1] or 0 end
   local ok, r = pcall(find)
   if ok then return r end
   if not told then
@@ -2733,11 +2741,10 @@ local function ask()
   return -1
 end
 
--- in front of the main window's procedure: our message with wParam 0 is answered with a number (is it here?), with any
--- other wParam ask() runs and its result is the answer. Every other message goes on untouched.
+-- in front of the main window's procedure: our message with wParam 0 is answered with a number (is it here?), with 1
+-- ask() looks for the views and answers with the visible one, with 2, 3, ... it goes through all views of that look (0 =
+-- no more). Every other message goes on untouched.
 local L = ffi.cast(voidp, ffi.cast("uintptr_t", state))
-local flag = ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04)      -- set while ask() runs
-if flag == nil then error("no memory", 0) end
 local settop, pushvalue = address(LUA, "lua_settop"), address(LUA, "lua_pushvalue")
 local pcallAt, tointeger = address(LUA, "lua_pcall"), address(LUA, "lua_tointeger")
 local old = getLong(hwnd, -4)
@@ -2752,18 +2759,19 @@ local proc = code(function(add, add32, add64, call, b)
   add(0xB8) add32(0x4B46) add(0xC3)                         -- return 4B46h
   -- work:
   add(0x48, 0x83, 0xEC, 0x28)                               -- sub rsp, 28h
-  add(0x48, 0xB8) add64(flag)                               -- mov rax, flag
+  add(0x48, 0xB8) add64(page)                               -- mov rax, page
   add(0x80, 0x38, 0x00)                                     -- cmp byte [rax], 0
   add(0x74, 0x07)                                           -- je go
   add(0x31, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3)             -- return 0
   -- go:
   add(0xC6, 0x00, 0x01)                                     -- mov byte [rax], 1
+  add(0x4C, 0x89, 0x40, 0x08)                               -- mov [rax+8], r8
   local function withL() add(0x48, 0xB9) add64(L) end       -- mov rcx, L
   withL() add(0xBA) add32(1) call(settop)                   -- keep only ask()
   withL() add(0xBA) add32(1) call(pushvalue)
   withL() add(0x31, 0xD2, 0x41, 0xB8) add32(1) add(0x45, 0x31, 0xC9) call(pcallAt)
   withL() add(0xBA, 0xFF, 0xFF, 0xFF, 0xFF) call(tointeger)
-  add(0x48, 0xB9) add64(flag) add(0xC6, 0x01, 0x00)         -- mov byte [flag], 0
+  add(0x48, 0xB9) add64(page) add(0xC6, 0x01, 0x00)         -- mov byte [page], 0
   add(0x48, 0x83, 0xC4, 0x28, 0xC3)                         -- return its result
 end)
 setLong(hwnd, -4, ffi.cast(intptr, proc))

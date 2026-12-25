@@ -1,4 +1,5 @@
-// Keyframes panel - Workflow Integration plugin (by vizion1y)
+// Keyframes panel - the panel as a window that lies on top of Fusion's Keyframes view (by vizion1y)
+// main.js starts this when it can't put the panel inside the view.
 // UI in Electron, all Fusion access through a Python worker (external scripting).
 const { app, BrowserWindow, ipcMain, screen, net, shell } = require('electron');
 const path = require('path');
@@ -9,19 +10,13 @@ const { spawn, execFile } = require('child_process');
 // Resolve's menu. It stays hidden until Resolve answers and closes together with Resolve.
 const STANDALONE = process.argv.includes('--standalone');
 let resolveUp = !STANDALONE;
-// one settings folder for both ways of starting: electron.exe main.js (standalone) ignores package.json and
-// would use the generic "Electron" folder, so settings and the single-instance lock would be split. Settings stored
-// there by older versions are copied over once.
+// its own settings folder; the first start takes over what the installed Keyframes+ has
+const APP_NAME = 'vizion1y-keyframes-inside';
 try {
-    const ud = path.join(app.getPath('appData'), 'vizion1y-keyframes');
+    const ud = path.join(app.getPath('appData'), APP_NAME), old = path.join(app.getPath('appData'), 'vizion1y-keyframes');
     if (!fs.existsSync(ud)) {
-        const old = path.join(app.getPath('appData'), 'Electron');
         fs.mkdirSync(ud, { recursive: true });
-        if (fs.existsSync(path.join(old, 'kf-float.json'))) {
-            for (const n of ['Local Storage', 'kf-float.json']) {
-                try { fs.cpSync(path.join(old, n), path.join(ud, n), { recursive: true }); } catch (e) {}
-            }
-        }
+        for (const n of ['Local Storage', 'kf-float.json', 'shortcuts.json']) try { fs.cpSync(path.join(old, n), path.join(ud, n), { recursive: true }); } catch (e) {}
     }
     app.setPath('userData', ud);
 } catch (e) {}
@@ -225,22 +220,18 @@ ipcMain.handle('kf:setDock', async (_e, on, openView) => {
 // start with Resolve = a copy of autostart.scriptlib in Fusion's Scripts folder: Resolve runs it when it starts and it
 // opens the panel. Either way the panel closes together with Resolve.
 const autoSrc = path.join(__dirname, 'autostart.scriptlib');
-const autoFile = path.join(process.env.PROGRAMDATA || 'C:\\ProgramData', 'Blackmagic Design', 'DaVinci Resolve', 'Fusion', 'Scripts', 'keyframes-plus.scriptlib');
-// versions up to 1.0.2 used a shortcut in the Windows Startup folder and kept running between Resolve sessions
-const startupLnk = path.join(process.env.APPDATA || '', 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', 'Keyframes.lnk');
+const autoFile = path.join(process.env.PROGRAMDATA || 'C:\\ProgramData', 'Blackmagic Design', 'DaVinci Resolve', 'Fusion', 'Scripts', 'keyframes-plus-inside.scriptlib');
+const autoText = () => fs.readFileSync(autoSrc, 'utf8').replace(/%PLUGIN%/g, () => __dirname);
 const autoOn = () => { try { return fs.existsSync(autoFile); } catch (e) { return false; } };
 function setAuto(on) {
     try {
-        if (on) { fs.mkdirSync(path.dirname(autoFile), { recursive: true }); fs.copyFileSync(autoSrc, autoFile); }
+        if (on) { fs.mkdirSync(path.dirname(autoFile), { recursive: true }); fs.writeFileSync(autoFile, autoText()); }
         else fs.rmSync(autoFile, { force: true });
-        fs.rmSync(startupLnk, { force: true });
     } catch (e) {}
     return autoOn();
 }
-// the old shortcut becomes the new file (removed only once that is written); a copy from another version is refreshed
-try {
-    if (fs.existsSync(startupLnk) || (autoOn() && !fs.readFileSync(autoFile).equals(fs.readFileSync(autoSrc)))) setAuto(true);
-} catch (e) {}
+// a copy from another version is refreshed
+try { if (autoOn() && fs.readFileSync(autoFile, 'utf8') !== autoText()) setAuto(true); } catch (e) {}
 ipcMain.handle('kf:autoGet', () => autoOn());
 ipcMain.handle('kf:autoSet', (_e, on) => setAuto(!!on));
 // Resolve's "Use gray background for user interface" (Preferences > User > UI Settings), stored in config.user.xml.
@@ -296,7 +287,7 @@ function watchKeys() {
 }
 // The panel's key selection for other tools on this PC (js/fusion.js shareSel): selection.json in the settings folder.
 // It exists only while the panel runs: removed on start and on quit. After a crash 'pid' is no longer running.
-const selFile = () => path.join(app.getPath('userData'), 'selection.json');
+const selFile = () => path.join(app.getPath('appData'), 'vizion1y-keyframes', 'selection.json');   // where other tools look for it, whichever version runs
 const dropSel = () => { try { fs.rmSync(selFile(), { force: true }); } catch (e) {} };
 let selText = null, selBusy = false, selEnd = false;
 if (app.hasSingleInstanceLock()) dropSel();   // not a second copy that is about to quit
@@ -594,7 +585,7 @@ function winWatch(rh) {
             let buf = '';
             ww.stdout.on('data', (d) => {
                 buf += d; let i;
-                while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); try { const m = JSON.parse(l); if (m.act) { activityKnown = true; noteActivity(); } else onWinRect(m); } catch (e) {} }
+                while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); try { const m = JSON.parse(l); if (m.act) { activityKnown = true; noteActivity(); } else if (!m.press) onWinRect(m); } catch (e) {} }
             });
             ww.stdin.on('error', () => {});
             ww.on('exit', () => { ww = null; wwHwnd = null; winPos = null; activityKnown = false; });

@@ -13,7 +13,7 @@ const H = 'uintptr_t';
 const u = {
     SetParent: f('SetParent', H, [H, H]), GetAncestor: f('GetAncestor', H, [H, 'uint32']), IsChild: f('IsChild', 'bool', [H, H]),
     GetLong: f('GetWindowLongPtrW', 'intptr_t', [H, 'int']), SetLong: f('SetWindowLongPtrW', 'intptr_t', [H, 'int', 'intptr_t']),
-    SetPos: f('SetWindowPos', 'bool', [H, 'intptr_t', 'int', 'int', 'int', 'int', 'uint32']), ShowWindow: f('ShowWindow', 'bool', [H, 'int']),
+    SetPos: f('SetWindowPos', 'bool', [H, 'intptr_t', 'int', 'int', 'int', 'int', 'uint32']), 
     IsWindow: f('IsWindow', 'bool', [H]), IsVisible: f('IsWindowVisible', 'bool', [H]), IsIconic: f('IsIconic', 'bool', [H]),
     GetClientRect: f('GetClientRect', 'bool', [H, koffi.out(koffi.pointer(RECT))]), GetWindowRect: f('GetWindowRect', 'bool', [H, koffi.out(koffi.pointer(RECT))]),
     ClientToScreen: f('ClientToScreen', 'bool', [H, koffi.inout(koffi.pointer(POINT))]),
@@ -21,6 +21,7 @@ const u = {
     SetFocus: f('SetFocus', H, [H]), Foreground: f('GetForegroundWindow', H, []), SetForeground: f('SetForegroundWindow', 'bool', [H]),
     GetGUIThreadInfo: f('GetGUIThreadInfo', 'bool', ['uint32', koffi.inout(koffi.pointer(GTI))]), KeyState: f('GetAsyncKeyState', 'int16', ['int']),
     GetWindow: f('GetWindow', H, [H, 'uint32']), Register: f('RegisterWindowMessageA', 'uint32', ['str']),
+    Post: f('PostMessageW', 'bool', [H, 'uint32', H, 'intptr_t']),
     Send: f('SendMessageTimeoutW', 'intptr_t', [H, 'uint32', H, 'intptr_t', 'uint32', 'uint32', koffi.out(koffi.pointer('uintptr_t'))]),
 };
 const GWL_STYLE = -16, GWL_EXSTYLE = -20, GWLP_OWNER = -8;
@@ -47,12 +48,11 @@ const W = {
             u.SetLong(h, GWL_EXSTYLE, Number((style(h, GWL_EXSTYLE) & ~0x00040188n) | 0x4n));      // WS_EX_NOPARENTNOTIFY; no APPWINDOW, TOPMOST, TOOLWINDOW
             u.SetParent(h, host);
         }
-        u.SetPos(h, 0, 0, 0, w, hh, 0x20 | 0x10 | 0x40);   // FRAMECHANGED, NOACTIVATE, SHOWWINDOW
+        u.SetPos(h, 0, 0, 0, w, hh, 0x20 | 0x10);   // FRAMECHANGED, NOACTIVATE
         return W.parent(h) === host;
     },
-    // out of the view, hidden, a window of its own again
+    // out of the view (hidden before), a window of its own again
     detach(h) {
-        u.ShowWindow(h, 0);
         const was = before.get(h);
         if (was === undefined) return;
         before.delete(h);
@@ -62,6 +62,9 @@ const W = {
         u.SetPos(h, 0, 0, 0, 0, 0, 0x20 | 0x10 | 0x1 | 0x2 | 0x4);
     },
     inView: (h) => before.has(h),
+    // the view moved on the screen and the window with it. Windows doesn't tell a child window that; without it Chromium
+    // opens dropdown lists where the window was before
+    moved(h) { u.Post(h, 0x3, 0, 0); },   // WM_MOVE: Chromium only takes it as a sign to look where the window is
     // a window of ours that belongs to Resolve's: it stays above it and is minimized with it
     own(h, main) { u.SetLong(h, GWLP_OWNER, Number(main)); },
     raise(h) { u.SetPos(h, 0, 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x200); },
@@ -71,12 +74,15 @@ const W = {
     has: (h, x) => !!x && (x === h || u.IsChild(h, x)),
     focus(h) { return big(u.SetFocus(h)); },
     activate(h) { return u.SetForeground(h); },
-    // mouse: the window under the cursor; a button that is down or was pressed since the last look
+    // mouse: the window under the cursor; the left button, any button, and one that was pressed since the last look (asked
+    // together: asking clears what was pressed)
     under() { const p = {}; return u.GetCursorPos(p) ? big(u.WindowFromPoint(p)) : 0n; },
-    held: () => (u.KeyState(1) & 0x8000) !== 0,
-    pressed: () => [1, 2, 4].some((k) => (u.KeyState(k) & 0x8001) !== 0),
-    // the helper in Resolve: 0 = is it there, 1 = the handle of the visible Keyframes view (0 = none). Not on this
-    // thread, which has to stay free to answer Resolve meanwhile
+    buttons() {
+        const [l, r, m] = [1, 2, 4].map((k) => u.KeyState(k)), all = l | r | m;
+        return { left: (l & 0x8000) !== 0, any: (all & 0x8000) !== 0, hit: (all & 0x8001) !== 0 };
+    },
+    // the helper in Resolve: 0 = is it there, 1 = the handle of the visible Keyframes view (0 = none), 2, 3, ... = the
+    // views it found then (0 = no more). Not on this thread, which has to stay free to answer Resolve meanwhile
     message: (name) => u.Register(name),
     call(main, msg, what, ms) {
         return new Promise((res) => {
