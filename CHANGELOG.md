@@ -17,6 +17,7 @@
 - Fixed: Timeline bars of macros and groups could be missing
 - Fixed: a Timeline bar trimmed on one side only got longer when moved
 - Fixed: Timeline bars of textures and 3D tools could keep their old length after a trim
+- Fixed: Resolve could crash when a script switched to another project while the panel was running
 - Fixed: Resolve could drop behind other open windows when the panel started
 - Fixed: the window that explains how to allow scripts in Resolve could not be moved or closed
 
