@@ -22,7 +22,10 @@ if (window.kf.inside) (() => {
   // main.js watches that, and its word counts for both windows together
   const listen = window.addEventListener;
   for (const t of ['focus', 'blur']) listen.call(window, t, (e) => { if (e.isTrusted && e.target === window) e.stopImmediatePropagation(); }, true);
-  window.kf.onFocused((on) => window.dispatchEvent(new Event(on ? 'focus' : 'blur')));
+  window.kf.onFocused((on) => {
+    if (!on && document.activeElement) document.activeElement.blur();      // a name or an expression being typed is done, as when a window loses the keyboard
+    window.dispatchEvent(new Event(on ? 'focus' : 'blur'));
+  });
   listen.call(window, 'mousedown', () => window.kf.grab(), true);
 
   const pw = window.open('about:blank', 'kfpop'); if (!pw) return;
@@ -40,12 +43,11 @@ if (window.kf.inside) (() => {
   };
   const classes = () => {
     root.className = document.documentElement.className; root.classList.add('placed'); root.classList.remove('inside');
-    root.style.cssText = document.documentElement.style.cssText;
     body.className = document.body.className;
   };
   styles(); classes();
   new MutationObserver(styles).observe(document.head, { childList: true, subtree: true, characterData: true });
-  for (const el of [document.documentElement, document.body]) new MutationObserver(classes).observe(el, { attributes: true, attributeFilter: ['class', 'style'] });
+  for (const el of [document.documentElement, document.body]) new MutationObserver(classes).observe(el, { attributes: true, attributeFilter: ['class'] });
   for (const id of POPUPS) body.append(document.getElementById(id));
 
   window.kf.onPop((r) => {

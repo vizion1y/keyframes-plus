@@ -83,7 +83,7 @@ setInterval(async () => {
 const searchEl = $('search'), searchBox = $('searchbox');
 // the lens expands into a text field; it folds back when empty and left
 // the search field sits above the name column (like After Effects); it follows the column's width
-function openSearch() { searchEl.focus(); searchEl.select(); }
+function openSearch() { if (POP.win) closeSettings(); searchEl.focus(); searchEl.select(); }
 function foldSearch() {}
 function placeSearch() {
   const top = cv.offsetTop + Math.round((V.RH - 20) / 2), w = Math.max(60, V.LW - 12);

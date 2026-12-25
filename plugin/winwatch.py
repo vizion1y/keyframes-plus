@@ -26,6 +26,7 @@ hwnd = [0]
 pids = set()   # the panel's processes and Resolve's
 guarded = [None]   # {hwnd, pid, cmd, msg}
 ended = [False]
+quitting = [False]
 
 
 class LII(ctypes.Structure):
@@ -72,6 +73,9 @@ def reader():
     for line in sys.stdin:
         try:
             m = json.loads(line)
+            if m.get("quit"):      # closed on purpose: however it ends, it isn't started again
+                quitting[0] = True
+                continue
             h = int(m.get("hwnd") or 0)
             pids.update(m.get("pids") or [])
             if h:
@@ -90,7 +94,7 @@ def reader():
         k32.WaitForSingleObject(p, 10000)
         k32.GetExitCodeProcess(p, ctypes.byref(code))
         uncover()
-    if 0x80000000 <= code.value < 0xFFFFFFFF:   # Windows' crash codes; PowerShell's Stop-Process leaves 0xFFFFFFFF
+    if not quitting[0] and 0x80000000 <= code.value < 0xFFFFFFFF:   # Windows' crash codes; PowerShell's Stop-Process leaves 0xFFFFFFFF
         again()
     os._exit(0)
 
@@ -134,13 +138,17 @@ def guard():
         # while Resolve itself is busy (a project loads) the panel may be waiting for it
         if now - since < (3 if answers(hwnd[0], 300) else 12):
             continue
+        if answers(g["hwnd"], 1000):      # Resolve was busy until now, and the panel with it
+            since = 0
+            continue
         if u.IsWindow(wintypes.HWND(g["hwnd"])) and pid_of(g["hwnd"]) == g["pid"]:
             ended[0] = True
             if proc[0]:
                 k32.TerminateProcess(proc[0], 1)
                 k32.WaitForSingleObject(proc[0], 5000)
                 uncover()
-            again()
+            if not quitting[0]:
+                again()
         os._exit(0)
 
 
@@ -163,15 +171,16 @@ fine = was_held = False
 t_act = 0.0
 while True:
     b = [u.GetAsyncKeyState(k) for k in (1, 2, 4)]
-    down = bool(b[0] & 0x8000)
     h = hwnd[0]
+    down = bool(b[0] & 0x8000)
     held = any(k & 0x8000 for k in b)
     if h and not was_held and any(k & 0x8001 for k in b):   # a mouse button was pressed
         say({"press": True})
     was_held = held
     if h:
         rc = wintypes.RECT()
-        if u.GetWindowRect(wintypes.HWND(h), ctypes.byref(rc)):
+        # where Resolve's window is, for the panel that lies on top of it (main-overlay.js)
+        if not guarded[0] and u.GetWindowRect(wintypes.HWND(h), ctypes.byref(rc)):
             try:
                 sc = (u.GetDpiForWindow(wintypes.HWND(h)) or 96) / 96.0
             except Exception:
@@ -183,7 +192,7 @@ while True:
         if activity(h, down) and time.perf_counter() - t_act > 0.3:
             t_act = time.perf_counter()
             say({"act": True})
-    if down != fine:
-        fine = down   # 1 ms timer resolution only while the mouse is held
+    if (down and not guarded[0]) != fine:
+        fine = not fine   # 1 ms timer resolution only while the mouse is held
         (wm.timeBeginPeriod if fine else wm.timeEndPeriod)(1)
-    time.sleep(0.004 if down else 0.025)
+    time.sleep(0.004 if fine else 0.025)

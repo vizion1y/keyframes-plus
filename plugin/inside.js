@@ -16,7 +16,7 @@ const drawnEvent = kernel.func('__stdcall', 'CreateEventA', H, ['intptr_t', 'boo
 const u = {
     SetParent: f('SetParent', H, [H, H]), GetAncestor: f('GetAncestor', H, [H, 'uint32']), IsChild: f('IsChild', 'bool', [H, H]),
     GetLong: f('GetWindowLongPtrW', 'intptr_t', [H, 'int']), SetLong: f('SetWindowLongPtrW', 'intptr_t', [H, 'int', 'intptr_t']),
-    SetPos: f('SetWindowPos', 'bool', [H, 'intptr_t', 'int', 'int', 'int', 'int', 'uint32']), 
+    SetPos: f('SetWindowPos', 'bool', [H, 'intptr_t', 'int', 'int', 'int', 'int', 'uint32']),
     IsWindow: f('IsWindow', 'bool', [H]), IsVisible: f('IsWindowVisible', 'bool', [H]), IsIconic: f('IsIconic', 'bool', [H]),
     GetClientRect: f('GetClientRect', 'bool', [H, koffi.out(koffi.pointer(RECT))]), GetWindowRect: f('GetWindowRect', 'bool', [H, koffi.out(koffi.pointer(RECT))]),
     ClientToScreen: f('ClientToScreen', 'bool', [H, koffi.inout(koffi.pointer(POINT))]),
@@ -76,8 +76,6 @@ const W = {
     moved(h) { u.Post(h, 0x3, 0, 0); },   // WM_MOVE: Chromium only takes it as a sign to look where the window is
     // the panel's picture for a new place is on its way to the screen: Resolve waits for that (kfworker.py, flushed)
     drawn: () => { if (drawnEvent) setEvent(drawnEvent); },
-    // a window of ours that belongs to Resolve's: it stays above it and is minimized with it
-    own(h, main) { u.SetLong(h, GWLP_OWNER, Number(main)); },
     above(h, x) { if (x && x !== h) u.SetPos(h, Number(big(u.GetWindow(x, 3))), 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x200); },   // right above x (3: the window above that)
     raise(h) { u.SetPos(h, 0, 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x200); },
     // keyboard

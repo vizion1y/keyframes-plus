@@ -2,7 +2,7 @@
 // UI in Electron, all Fusion access through a Python worker (external scripting).
 // This version puts the panel's window inside Fusion's Keyframes view (inside.js). If that can't be done in this Resolve
 // it starts main-overlay.js instead: the panel as it was before, a window that lies on top of the view.
-const { app, BrowserWindow, ipcMain, screen, net, shell } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, screen, net, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { spawn, execFile } = require('child_process');
@@ -34,7 +34,7 @@ if (!app.requestSingleInstanceLock()) { app.exit(0); }   // one panel only (menu
 // opening it from Resolve's menu while the panel already runs: that copy quits, this one comes back
 app.on('second-instance', async (_e, argv) => {
     closedUntilHidden = false;
-    if (argv.includes('--autostart')) return;   // Resolve was restarted before this copy noticed: it just carries on
+    if (argv.includes('--autostart')) { newResolve = true; return; }   // Resolve was restarted before this copy noticed: it just carries on
     if (!win) return;
     // not connected (e.g. External scripting is off): there is no view to go into, so show it floating with its hint
     const scriptingOff = !workerReady && /returned nothing/.test(workerErr || '');
@@ -212,20 +212,35 @@ function createWindow() {
         w.setIgnoreMouseEvents(true);
         w.webContents.on('will-navigate', (e) => e.preventDefault());
         w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+        w.on('close', closeAsked);
         w.on('closed', () => { if (pop === w) { pop = null; popH = 0n; capRects = []; } });
         scaleOf = 0; matchScale(); own(popH);
     });
     win.webContents.on('did-finish-load', () => { loaded = true; scaleOf = 0; matchScale(); send('kf:hint', hinting); });
     win.on('moved', () => setTimeout(saveFloat));
-    // its window can be destroyed from outside: with the view it sits in, if the helper in Resolve could not let go of it
-    // first. The page starts again then.
+    win.on('close', closeAsked);
+    // the page crashed: a new window (after the third time the other way, without the panel inside the view)
+    win.webContents.on('render-process-gone', (_e, d) => {
+        if (win !== me || quitting) return;
+        note('the page is gone: ' + d.reason);
+        if (Date.now() - crashAt > 600000) crashes = 0;
+        crashAt = Date.now();
+        if (++crashes > 3) fallBack('its page crashed three times'); else me.destroy();
+    });
+    // its window can be destroyed from outside: with Resolve's window, if the sheet could not let go of it first. The page
+    // starts again then.
     win.on('closed', () => {
         if (win !== me) return;
-        win = null; host = 0n;
+        win = null; host = sheet = 0n;
+        capDrag = false; clearInterval(resizeT); resizeT = null;
         if (pop && !pop.isDestroyed()) pop.destroy();
         if (!quitting && resolveUp) setTimeout(() => { if (!win && !quitting) { createWindow(); win.webContents.once('did-finish-load', () => { if (floating()) applyFloating(); else seekFor(1000); }); } }, 50);
     });
 }
+let crashes = 0, crashAt = 0;
+// Alt+F4 on the panel or on a popup: the same as 'Close panel'. The windows themselves stay
+function closeAsked(e) { if (!quitting) { e.preventDefault(); closePanel(); } }
+function closePanel() { if (STANDALONE) { closedUntilHidden = true; endHint(); hidePanel(); } else app.quit(); }
 // activation changes make Windows paint a white caption bar into a frameless window (see ncfix.js)
 function noCaption(w) { try { require('./ncfix.js').install(w); } catch (e) {} }
 
@@ -236,7 +251,7 @@ const displayAt = (p) => { try { return screen.getDisplayNearestPoint(screen.scr
 const corner = () => W.origin(!floating() && host ? host : hwnd) || { x: 0, y: 0 };      // the panel's corner on the screen
 function matchScale() {
     if (!win || win.isDestroyed()) return;
-    const sf = displayAt(corner()).scaleFactor || 1;
+    const sf = (floating() ? screen.getDisplayMatching(win.getBounds()) : displayAt(corner())).scaleFactor || 1;
     if (sf === scaleOf) return;
     scaleOf = sf;
     for (const w of [win, pop]) if (w && !w.isDestroyed()) try { w.webContents.setZoomFactor(1 / sf); } catch (e) {}
@@ -244,9 +259,9 @@ function matchScale() {
 }
 
 // ---------------- inside the view ----------------
-// Every comp has its own Keyframes view. The panel moves to the one that shows; the helper in Resolve (kfworker.py,
-// INSIDE_JOB) names it. While a view is closed or on another page the panel just stays in it: Windows hides and shows
-// it together with the view.
+// Every comp has its own Keyframes view. The panel shows for the one that is on screen; the helper in Resolve (kfworker.py,
+// INSIDE_JOB) names it. The panel's window sits on the helper's sheet over the views and stays there while no view shows:
+// the helper hides and shows the sheet together with the view.
 let host = 0n, sheet = 0n;            // the view it shows for, and the sheet over it that holds its window (see inside.js)
 const views = new Set();              // the views named so far
 let msg = 0, helper = false, helperAt = 0, helperTries = 0;
@@ -287,6 +302,7 @@ async function enterView(v) {
     if (!was && shown()) nowShown();
 }
 function leaveView() {
+    if (host && inPanel()) W.focus(rmain);      // the keyboard goes back to Resolve
     if (host && !onCard()) W.behind(host, true);
     host = sheet = 0n; placed = '';
     if (win && !win.isDestroyed() && W && W.inView(hwnd)) { win.hide(); W.detach(hwnd); follow(); }
@@ -349,6 +365,7 @@ async function seek() {
     seeking = true;
     try {
         const v = await W.call(rmain, msg, 1, 1000);
+        if (v === -2n) { fallBack("Windows' numbers for its windows are too big"); return; }
         if (v !== null && v > 0n) enterView(v);
         if (v !== null && v >= 0n) for (let i = 2, x; i < 200 && (x = await W.call(rmain, msg, i, 1000)); i++) views.add(x);   // the hidden ones too: watch() sees them come up
     } finally { seeking = false; }
@@ -358,14 +375,17 @@ function seekFor(ms) { seekUntil = Date.now() + ms; seekNext = 0; seekStep = 20;
 async function setUp(settled) {
     if (helper || Date.now() < helperAt) return;
     if (!msg) { const n = await askT('insidename', {}, 3000); if (!n.ok) return; msg = W.message(n.name); }
-    const there = async () => (await W.call(rmain, msg, 0, 1000)) === 0x4B46n;
-    if (!(helper = await there())) {
+    const there = async () => { const n = await W.call(rmain, msg, 0, 1000); return n === null ? null : n === 0x4B46n; };      // null: no answer, Resolve is busy
+    const is = await there();
+    if (is === null) return;
+    if (!(helper = is)) {
         if (!settled) return;
         const r = await askT('inside', {}, 12000);
-        helper = await there();
+        helper = !!await there();
         if (!helper) {
             helperAt = Date.now() + 1500;
-            if ((r.ok && !/^(busy|no answer|no version)$/.test(r.state)) || ++helperTries >= 8) fallBack(r.state || r.err || 'no answer');
+            if (r.ok ? r.state === 'busy' : /busy/.test(r.err || '')) return;      // e.g. a dialog is open: as long as it takes
+            if ((r.ok && !/^(no answer|no version)$/.test(r.state)) || ++helperTries >= 8) fallBack(r.state || r.err || 'no answer');
             return;
         }
     }
@@ -422,7 +442,7 @@ ipcMain.handle('kf:setDock', async (_e, on, openView) => {
     }
     return docked;
 });
-ipcMain.handle('kf:close', () => { if (STANDALONE) { closedUntilHidden = true; endHint(); hidePanel(); } else app.quit(); });
+ipcMain.handle('kf:close', closePanel);
 let resizeT = null;
 ipcMain.handle('kf:resize', (_e, dir) => {
     clearInterval(resizeT); resizeT = null;
@@ -528,7 +548,7 @@ function watchFocus() {
 }
 
 // ---------------- what Windows says, a few dozen times a second ----------------
-let watchT = null, watchSlow = false, wasShown = false;
+let watchT = null, watchSlow = false, wasShown = false, lost = false;      // lost: the view is gone since the last dock answer
 function nowShown() {
     wasShown = true; shownAt = Date.now(); settleAt = 0;
     if (viewWasOn === false && viewPage === 'fusion') viewOpened = true;
@@ -553,13 +573,14 @@ function watch() {
                     on = shown();
                 }
                 if (on && !wasShown) nowShown();
-                else if (!on && wasShown) { wasShown = false; seekFor(3000); send('kf:dockState', { docked, visible: false, shown: false, err: null }); if (dockT) { clearTimeout(dockT); dockT = null; dockLoop(); } }
-                if (on) { if (now - toldAt > 60) place(); matchScale(); settleView(now); } else if (now < seekUntil && now >= seekNext) { seekStep = Math.min(400, seekStep * 1.5); seekNext = now + seekStep; seek(); }
+                else if (!on && wasShown) { wasShown = false; lost = true; send('kf:dockState', { docked, visible: false, shown: false, err: null }); if (dockT) { clearTimeout(dockT); dockT = null; dockLoop(); } }
+                if (on) { if (now - toldAt > 60) place(); settleView(now); } else if (now < seekUntil && now >= seekNext) { seekStep = Math.min(400, seekStep * 1.5); seekNext = now + seekStep; seek(); }
             }
+            if (shown()) matchScale();
             placePop(); watchFocus(); popMouse();
             const on = shown();
-            ms = capRects.length || down ? 8 : hasFocus || now < seekUntil ? 15 : 30;
-            if (idleFor(3000) && !capRects.length && !hasFocus) { ms = on ? 100 : 200; watchSlow = true; }
+            ms = capRects.length || (on && down) ? 8 : hasFocus || now < seekUntil ? 15 : 30;
+            if (idleFor(3000) && !capRects.length) { ms = on ? 100 : 200; watchSlow = true; }
         }
     } catch (e) {}
     watchT = setTimeout(watch, ms);
@@ -597,7 +618,7 @@ function onViewOpen() {
     if (watchT) { clearTimeout(watchT); watch(); }
 }
 // docked: the Keyframes view was closed on the Fusion page and is open again -> the panel zooms to the render range
-let viewWasOn = null, viewPage = '', viewOpened = false, fusionSince = 0;
+let viewWasOn = null, viewPage = '', viewOpened = false, viewMissing = false, fusionSince = 0;
 async function dockLoop() {
     dockT = null;
     try {
@@ -605,14 +626,18 @@ async function dockLoop() {
         if (!win) throw 0;
         if (r.ok && r.rpid) resolvePid = r.rpid;
         if (r.ok && r.rh) { if (rmain !== BigInt(r.rh)) { rmain = BigInt(r.rh); helper = false; views.clear(); } winWatch(r.rh); own(popH); if (floating()) { own(hwnd); win.setAlwaysOnTop(false); } }
-        fusionSince = r.ok && r.page === 'fusion' && !r.minimized ? fusionSince || Date.now() : 0;
+        const onFusion = !!r.ok && r.page === 'fusion' && !r.minimized;
+        if (lost && r.ok) { lost = false; if (onFusion) seekFor(1000); }      // perhaps another comp: its view comes up now
+        fusionSince = onFusion ? fusionSince || Date.now() : 0;
         if (fusionSince && !helper) await setUp(Date.now() - fusionSince > 1500);
         if (docked) {
             if (hinting) { if (!r.ok) throw 0; endHint(); }   // the hint stays until Resolve answers, then the panel docks
             const on = !!(r.ok && r.visible && (r.page || 'fusion') === 'fusion' && !r.minimized);
             if (r.ok && !shown()) { viewWasOn = on ? viewWasOn : false; if (r.page) viewPage = r.page; }
             if (closedUntilHidden) { setWatch(''); hidePanel(); wasShown = false; send('kf:dockState', { docked, shown: false }); throw 0; }
-            if (on && helper && !shown() && Date.now() >= seekUntil) seekFor(500);
+            const missing = on && helper && !shown();
+            if (missing && !viewMissing) seekFor(500); else if (missing && Date.now() >= seekUntil) seekUntil = Date.now() + 500;      // it goes on, but not more often again
+            viewMissing = missing;
             setWatch(shown() ? '' : 'wait');
             send('kf:dockState', { docked, visible: on, shown: shown(), err: r.ok ? null : r.err });
         } else if (r.ok) {
@@ -737,6 +762,7 @@ ipcMain.handle('kf:openRelease', (_e, url) => {
 });
 
 app.whenReady().then(() => {
+    Menu.setApplicationMenu(null);      // or its keys would work: Ctrl+R, Ctrl+W ...
     if (!W) { fallBack(noInside); return; }
     watchKeys();
     createWindow();
@@ -758,15 +784,17 @@ app.whenReady().then(() => {
 let dockLoopOn = false;
 // true / false, or null when it cannot be told (then nothing changes). Once the worker has named Resolve's process,
 // that process id is checked directly; tasklist is only the way to find a Resolve that is starting.
-let resolvePid = 0;
+let resolvePid = 0, newResolve = false;   // newResolve: another Resolve has started since
 function resolveRunning() {
     if (resolvePid) {
         try { process.kill(resolvePid, 0); return Promise.resolve(true); }
         catch (e) {
-            if (e.code === 'ESRCH') { resolvePid = 0; return Promise.resolve(false); }   // that process is gone
-            return Promise.resolve(e.code === 'EPERM' ? true : null);                    // exists / can't tell
+            if (e.code !== 'ESRCH') return Promise.resolve(e.code === 'EPERM' ? true : null);   // exists / can't tell
+            resolvePid = 0;                                                                     // that process is gone
+            if (!newResolve) return Promise.resolve(false);
         }
     }
+    newResolve = false;
     return new Promise((res) => execFile('tasklist', ['/FI', 'IMAGENAME eq Resolve.exe', '/NH', '/FO', 'CSV'], { windowsHide: true },
         (err, out) => res(err ? null : /"Resolve\.exe"/i.test(out || ''))));
 }
@@ -817,4 +845,4 @@ function endWorker() {
 }
 // the window closes by itself when it is recreated: only a quit ends the panel
 app.on('window-all-closed', () => { if (quitting) app.quit(); });
-app.on('before-quit', () => { quitting = true; leaveView(); endWorker(); try { if (ww) ww.stdin.end(); } catch (e) {} });
+app.on('before-quit', () => { quitting = true; leaveView(); endWorker(); try { if (ww) ww.stdin.end('{"quit":true}\n'); } catch (e) {} });
