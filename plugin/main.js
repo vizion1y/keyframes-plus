@@ -213,7 +213,11 @@ function createWindow() {
         w.webContents.on('will-navigate', (e) => e.preventDefault());
         w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
         w.on('close', closeAsked);
-        w.on('closed', () => { if (pop === w) { pop = null; popH = 0n; capRects = []; } });
+        w.on('closed', () => {
+            if (pop !== w) return;
+            pop = null; popH = 0n; capRects = [];
+            if (win === me && !me.isDestroyed()) me.destroy();      // it went with Resolve's window, the menus in it too: both start again
+        });
         scaleOf = 0; matchScale(); own(popH);
     });
     win.webContents.on('did-finish-load', () => { loaded = true; scaleOf = 0; matchScale(); send('kf:hint', hinting); });
@@ -404,6 +408,7 @@ function applyFloating() {
 }
 function showFloating(activate) {
     if (!win) return;
+    if (rmain && !W.alive(rmain)) { if (workerReady) return; rmain = 0n; }      // Resolve closes: its window took this one along, the new one waits
     if (rmain) own(hwnd); else win.setAlwaysOnTop(true, 'floating');
     matchScale();
     if (!win.isVisible()) { if (activate) win.show(); else win.showInactive(); }
@@ -469,7 +474,8 @@ function placePop() {
     if (!on) { if (pop.isVisible()) pop.hide(); return; }
     const p = corner(), a = displayAt(p).workArea, k = JSON.stringify(a);
     if (k !== popWhere) { popWhere = k; popAt = ''; pop.setBounds(a); }
-    if (!pop.isVisible() && ownedBy.has(popH)) pop.showInactive();
+    if (pop.isAlwaysOnTop() !== win.isAlwaysOnTop()) pop.setAlwaysOnTop(win.isAlwaysOnTop(), 'floating');      // not connected: nothing owns the two
+    if (!pop.isVisible() && (!rmain || ownedBy.has(popH))) pop.showInactive();
     const r = W.rect(popH), s = floating() ? W.size(hwnd) : W.size(host); if (!r || !s) return;
     const at = { x: p.x - r.left, y: p.y - r.top, w: s.w, h: s.h }, ka = JSON.stringify(at);
     if (ka !== popAt) { popAt = ka; send('kf:pop', at); if (!floating()) W.moved(hwnd); }
@@ -518,9 +524,12 @@ function takeFocus(always) {
     if (!W.has(hwnd, W.focused())) W.focus(hwnd);
     if (!win.webContents.isFocused()) win.webContents.focus();
 }
+let releasing = false;
 async function releaseFocus() {
-    if (!inPanel()) return;
-    if (floating()) await ask('focusResolve'); else W.focus(rmain);
+    if (!inPanel() || releasing) return;
+    if (!floating()) { W.focus(rmain); return; }
+    releasing = true;      // the worker can be busy: one request at a time
+    try { await askT('focusResolve', {}, 3000); } finally { releasing = false; }
 }
 ipcMain.handle('kf:grab', () => takeFocus(false));
 ipcMain.handle('kf:busy', (_e, b) => { busy = !!b; });
@@ -580,6 +589,7 @@ function watch() {
             placePop(); watchFocus(); popMouse();
             const on = shown();
             ms = capRects.length || (on && down) ? 8 : hasFocus || now < seekUntil ? 15 : 30;
+            if (closedUntilHidden && !on) ms = 200;
             if (idleFor(3000) && !capRects.length) { ms = on ? 100 : 200; watchSlow = true; }
         }
     } catch (e) {}
@@ -826,6 +836,7 @@ async function watchResolve() {
         } else if (up === false && (resolveUp || ++notSeen > 1)) {
             // Resolve was closed, or never ran (e.g. started by the installer): nothing stays behind
             quitting = true;
+            hidePanel();
             const p = worker;
             endWorker();   // lets it clean up its temp files; stopped after 2 s if it hangs
             if (p && p.exitCode === null) await new Promise((r) => { p.once('exit', r); setTimeout(r, 2500); });

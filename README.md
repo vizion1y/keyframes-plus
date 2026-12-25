@@ -49,6 +49,9 @@ To update, run the new installer. To uninstall, use Windows Settings > Apps > **
 
 Settings: `%APPDATA%\vizion1y-keyframes`. Logs: `%LOCALAPPDATA%\vizion1y-keyframes\worker.log` and `%APPDATA%\vizion1y-keyframes\inside.log`.
 
+If the panel lies on top of the view instead of inside it, `inside.log` says why. If Resolve crashed while the panel was
+being put there, delete `%LOCALAPPDATA%\vizion1y-keyframes\inside.txt` to have it try again.
+
 Shortcuts can be changed in Settings. They are stored in `%APPDATA%\vizion1y-keyframes\shortcuts.json`: copy that
 file to share your shortcuts, or replace it with someone else's. The panel picks up the new file while it runs.
 

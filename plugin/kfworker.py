@@ -2544,22 +2544,25 @@ def button_tick(c, r):
                 b["since"] = None
                 return
             b["state"] = "done"   # whatever happens below: only this one try
-            v = resolve_version()
-            if not v:
-                return
+            marked = False
             try:
-                with open(BUTTON_MARK, encoding="utf-8") as fh:
-                    if fh.read().strip() == v:
-                        log.info("Keyframes button: left alone, Resolve %s did not survive the last rename", v)
-                        return
-            except FileNotFoundError:
-                pass
-            with open(BUTTON_MARK, "w", encoding="utf-8") as fh:
-                fh.write(v)
-            try:
+                v = resolve_version()
+                if not v or int(r["rh"]) >> 31:      # (Lua has no room for such a window number)
+                    return
+                try:
+                    with open(BUTTON_MARK, encoding="utf-8") as fh:
+                        if fh.read().strip() == v:
+                            log.info("Keyframes button: left alone, Resolve %s did not survive the last rename", v)
+                            return
+                except FileNotFoundError:
+                    pass
+                with open(BUTTON_MARK, "w", encoding="utf-8") as fh:
+                    fh.write(v)
+                marked = True
                 b["tok"] = lua_inside(c, "button", "local HWND = %d\nlocal JOB = [==[%s]==]\n" % (int(r["rh"]), BUTTON_JOB) + HAND_LUA)
             except Hold:              # Resolve is busy, nothing was sent: later
-                os.remove(BUTTON_MARK)
+                if marked:
+                    os.remove(BUTTON_MARK)
                 b.update(state="new", since=None)
                 raise
             b["t"] = t
@@ -2650,6 +2653,7 @@ local getDC, releaseDC = fn(USER, "GetDCEx", "void*(*)(uintptr_t, void*, uint32_
 local putBits = fn(GDI, "StretchDIBits", "int(*)(void*, int, int, int, int, int, int, int, int, const void*, const void*, uint32_t, uint32_t)")
 local storeOf = fn(WIDGETS, "?backingStore@QWidget@@QEBAPEAVQBackingStore@@XZ", "void*(*)(const void*)")
 local imageOf = fn(GUI, "?paintDevice@QBackingStore@@QEAAPEAVQPaintDevice@@XZ", "void*(*)(void*)")
+local storeSize = fn(GUI, "?size@QBackingStore@@QEBA?AVQSize@@XZ", "int*(*)(const void*, int*)")
 local bitsOf = fn(GUI, "?constBits@QImage@@QEBAPEBEXZ", "const char*(*)(const void*)")
 local depthOf, wideOf = fn(GUI, "?depth@QImage@@QEBAHXZ", "int(*)(const void*)"), fn(GUI, "?width@QImage@@QEBAHXZ", "int(*)(const void*)")
 local highOf, lineOf = fn(GUI, "?height@QImage@@QEBAHXZ", "int(*)(const void*)"), fn(GUI, "?bytesPerLine@QImage@@QEBAHXZ", "int(*)(const void*)")
@@ -2733,6 +2737,7 @@ local function sheet(h)      -- gives a view its sheet
   if childOf(s, 5) == 0 and bit.band(style, 0x04000000) ~= 0 then setLong(h, -16, bit.band(style, bit.bnot(0x04000000))) end      -- CLIPSIBLINGS: it draws under the sheet too
 end
 local corner, shows, strip = ffi.new("int[4]"), ffi.new("int[4]"), ffi.new("int[4]")
+local extent = ffi.new("int[2]")
 local bitmap, pixels = ffi.new("int[10]", { 40, 0, 0, 0x200001 }), ffi.new("void*[1]")      -- BITMAPINFOHEADER: one plane, 32 bits
 -- Windows makes what lies under the sheet black when the sheet goes or gets another cut, and when Resolve's window gets
 -- another size. Qt only draws it again some pictures of the screen later. This shows what Qt has drawn last, right now,
@@ -2741,8 +2746,9 @@ local bitmap, pixels = ffi.new("int[10]", { 40, 0, 0, 0x200001 }), ffi.new("void
 local function imageUnder(h)
   local w = widgetOf(h)
   local store = w ~= nil and storeOf(windowOf(w)) or nil
-  local image = store ~= nil and imageOf(store) or nil
-  if ffi.cast("uintptr_t", image) > 65536 and depthOf(image) == 32 then return image end      -- a new window's store may give a small number, not nil
+  if store == nil or storeSize(store, extent)[0] <= 0 then return end      -- nothing drawn yet: Qt mustn't be asked for the picture then
+  local image = imageOf(store)
+  if ffi.cast("uintptr_t", image) > 65536 and depthOf(image) == 32 then return image end
 end
 local function refill(h, x0, y0, x1, y1, holes)
   local image, root = imageUnder(h), ancestor(h, 1)
@@ -3051,7 +3057,7 @@ local count, looked = -1, 0
 local function find()
   -- the search takes 0.02 s of Resolve's time: with no widget more or less since the last one there is no new view
   local n, now = widgetCount(), ticks()
-  if keyframes ~= nil and n == count and now >= looked and now - looked < 3000 then
+  if n == count and now >= looked and now - looked < 3000 then
     local same, answer = true, 0
     for _, x in ipairs(handles) do
       local w = widgetOf(x)
@@ -3105,7 +3111,7 @@ local function find()
     local mine = false
     for _, g in pairs(guards) do if now == ffi.cast(intptr, g) then mine = true end end
     -- Windows' numbers for windows have 32 bits and are handed out with the sign: the messages have no room for that
-    if tonumber(h) >= 2 ^ 31 then return -2 end
+    if tonumber(h) >= 2 ^ 31 or tonumber(sheetOf(h)) >= 2 ^ 31 then return -2 end
     if h ~= 0 and not mine then
       -- the view's own procedure, also when an earlier helper of this Resolve session stands in front of it
       local own = getProp(h, "KeyframesPlus.Proc")
@@ -3168,7 +3174,10 @@ local function settle(h)
     cut(s, h)
   elseif s ~= 0 and on(s) then      -- the panel is gone without a word: nothing may lie over the view
     showWindow(s, 0)
-    refill(h, box[0], box[1], box[2] + 1, box[3] + 1)
+    if windowRect(h, rc) ~= 0 then
+      mapPoints(0, ancestor(h, 1), rc, 2)
+      refill(h, rc[0], rc[1], rc[2], rc[3])
+    end
   end
   if not t then return 1 end
   if not again then return 3 end
@@ -3317,7 +3326,7 @@ INSIDE_NAME = "KeyframesPlus.Inside.%08x" % (zlib.crc32(INSIDE_JOB.encode("utf-8
 INSIDE_MARK = os.path.join(DATA_DIR, "inside.txt")
 
 
-_inside = {"check": 0.0}      # when to look if Resolve is still fine and the mark can go; 0 = no mark
+_inside = {"check": None}      # when to look if Resolve is still fine and the mark can go; 0 = no mark, None = not looked yet
 
 
 def inside_install(c, h):
@@ -3333,14 +3342,19 @@ def inside_install(c, h):
             return "Resolve %s did not survive it last time" % v
     except (FileNotFoundError, IndexError):
         pass
+    if int(h) >> 31:              # Windows' numbers for windows are 32 bits with a sign: no room for that in Lua's
+        return "the number of Resolve's window is too big"
     if not button_idle(h):
         return "busy"
     with open(INSIDE_MARK, "w", encoding="utf-8") as fh:
         fh.write(mark + " " + me)
     try:
         tok = inside_send(c, h)
-    except BaseException:         # Hold: nothing was sent
+    except Hold:                  # nothing was sent
         os.remove(INSIDE_MARK)
+        raise
+    except Exception:
+        _inside["check"] = now() + 0.3
         raise
     t0, lines = now(), None
     while lines is None and now() - t0 < 6.0:
@@ -3354,6 +3368,12 @@ def inside_install(c, h):
 
 def inside_tick(h):
     """called with every dock answer: the mark goes as soon as Resolve is seen to go on"""
+    if _inside["check"] is None:      # one that an earlier worker left behind, with this same Resolve still there
+        try:
+            with open(INSIDE_MARK, encoding="utf-8") as fh:
+                _inside["check"] = now() + 0.3 if fh.read().rsplit(" ", 1)[-1] == str(_win.get("pid")) else 0.0
+        except OSError:
+            _inside["check"] = 0.0
     if _inside["check"] and now() > _inside["check"] and button_idle(h or 0):
         _inside["check"] = 0.0
         try:
@@ -3489,7 +3509,6 @@ def meta_apply(c, lines, t, res):
             scan_start(c, t, S.count_sig is not None)
     if S.meta_send or t - S.t_marks > 1.0:
         quiet = S.playing and not S.meta_send      # while Fusion plays every question to Resolve takes long: the page keeps its markers
-        S.meta_send = False
         S.t_marks = t
         if rng is not None:
             res["range"] = rng
@@ -3505,6 +3524,7 @@ def meta_apply(c, lines, t, res):
             pass
         ms.sort(key=lambda x: x["t"] if x["t"] is not None else 0)
         res["markers"] = ms
+        S.meta_send = False      # only now: a dialog can end this pass before (Hold)
 
 
 def tick(m, res):

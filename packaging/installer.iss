@@ -121,7 +121,8 @@ procedure StopPanel();
 var
   Code: Integer;
 begin
-  Exec('powershell.exe', PanelPs('$p | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }'), '', SW_HIDE, ewWaitUntilTerminated, Code);
+  { the panel first: winwatch.py then uncovers Fusion's own view before it goes too }
+  Exec('powershell.exe', PanelPs('$stop = { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; $p | Where-Object { $_.Name -eq ''electron.exe'' } | ForEach-Object $stop; Start-Sleep -Milliseconds 800; $p | ForEach-Object $stop'), '', SW_HIDE, ewWaitUntilTerminated, Code);
   Sleep(700);   { let Windows release koffi.node }
 end;
 
