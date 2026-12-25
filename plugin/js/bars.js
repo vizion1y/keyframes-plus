@@ -379,6 +379,7 @@ let panelShown = true;
 window.kf.onDockState((s) => {
   baseStatus('dock', s.err ? 'dock: ' + s.err : '');
   const was = panelShown; panelShown = s.shown !== false;
+  if (panelShown !== was) shareSelSoon();
   if (panelShown && !was) { tlNow = true; redraw(); }   // back on screen: catch up right away
   if (s.opened) { fitted = false; redraw(); }   // the Keyframes view was opened again: show the render range
 });

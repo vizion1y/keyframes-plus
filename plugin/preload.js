@@ -23,5 +23,6 @@ contextBridge.exposeInMainWorld('kf', {
     onGreyUi: (fn) => ipcRenderer.on('kf:greyUi', (_e, v) => fn(v)),
     keysRead: () => ipcRenderer.sendSync('kf:keysRead'),
     keysWrite: (text) => ipcRenderer.invoke('kf:keysWrite', text),
+    shareSelection: (o) => ipcRenderer.invoke('kf:shareSelection', o),
     onKeysChanged: (fn) => ipcRenderer.on('kf:keysChanged', (_e, t) => fn(t)),
 });

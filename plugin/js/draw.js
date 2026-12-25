@@ -4,7 +4,7 @@
 
 // ---------------- drawing ----------------
 let drawQueued = false;
-function redraw() { if (!drawQueued) { drawQueued = true; requestAnimationFrame(draw); } }
+function redraw() { shareSelSoon(); if (!drawQueued) { drawQueued = true; requestAnimationFrame(draw); } }
 
 function resize() {
   dpr = window.devicePixelRatio || 1;

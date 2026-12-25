@@ -276,6 +276,30 @@ function watchKeys() {
         });
     } catch (e) {}
 }
+// The panel's key selection for other tools on this PC (js/fusion.js shareSel): selection.json in the settings folder.
+// It exists only while the panel runs: removed on start and on quit. After a crash 'pid' is no longer running.
+const selFile = () => path.join(app.getPath('userData'), 'selection.json');
+const dropSel = () => { try { fs.rmSync(selFile(), { force: true }); } catch (e) {} };
+let selText = null, selBusy = false, selEnd = false;
+if (app.hasSingleInstanceLock()) dropSel();   // not a second copy that is about to quit
+ipcMain.handle('kf:shareSelection', (_e, o) => { selText = JSON.stringify(Object.assign({ format: 1, pid: process.pid, written: Date.now() }, o)); writeSel(); });
+async function writeSel() {
+    if (selBusy) return;
+    selBusy = true;
+    // written next to it and moved over, so a reader never sees half a file; while a reader has it open the move can fail
+    for (let tries = 0; selText !== null && !selEnd && tries < 40;) {
+        const text = selText, tmp = selFile() + '.tmp';
+        try {
+            await fs.promises.writeFile(tmp, text);
+            if (selEnd) break;
+            fs.renameSync(tmp, selFile());
+            if (selText === text) selText = null;
+            tries = 0;
+        } catch (e) { tries++; await new Promise((r) => setTimeout(r, 50)); }
+    }
+    selBusy = false;
+}
+app.on('will-quit', () => { selEnd = true; dropSel(); try { fs.rmSync(selFile() + '.tmp', { force: true }); } catch (e) {} });
 // opens a release page in the default browser; only pages of this repo
 ipcMain.handle('kf:openRelease', (_e, url) => {
     if (typeof url === 'string' && url.startsWith(`https://github.com/${REPO}/releases/`)) shell.openExternal(url);
