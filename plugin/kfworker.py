@@ -2616,6 +2616,11 @@ local version = fn(CORE, "qVersion", "const char*(*)(void)")
 if not ffi.string(version()):match("^5%.15%.") then return "other Qt" end
 if fn(USER, "SendMessageW", "intptr_t(*)(uintptr_t, uint32_t, uintptr_t, intptr_t)")(hwnd, message, 0, 0) == 0x4B46 then return "ready" end      -- it is here already
 local allWidgets = fn(WIDGETS, "?allWidgets@QApplication@@SA?AV?$QList@PEAVQWidget@@@@XZ", "void*(*)(void*)")
+local topLevels = fn(WIDGETS, "?topLevelWidgets@QApplication@@SA?AV?$QList@PEAVQWidget@@@@XZ", "void*(*)(void*)")
+local findChildren = fn(CORE, "?qt_qFindChildren_helper@@YAXPEBVQObject@@AEBVQString@@AEBUQMetaObject@@PEAV?$QList@PEAX@@V?$QFlags@W4FindChildOption@Qt@@@@@Z",
+  "void(*)(const void*, const void*, const void*, void**, int)")
+local empty = ffi.cast("void*", address(CORE, "?shared_null@QListData@@2UData@1@B"))      -- a QList without anything
+local noName = ffi.new("void*[1]", address(CORE, "?shared_null@QArrayData@@2QBU1@B"))      -- a null QString
 local dispose = fn(CORE, "?dispose@QListData@@SAXPEAUData@1@@Z", "void(*)(void*)")
 local className = fn(CORE, "?className@QMetaObject@@QEBAPEBDXZ", "const char*(*)(const void*)")
 local parentOf = fn(CORE, "?parent@QObject@@QEBAPEAV1@XZ", "void*(*)(const void*)")
@@ -2665,7 +2670,8 @@ local getLong = fn(USER, "GetWindowLongPtrW", "intptr_t(*)(uintptr_t, int)")
 local setLong = fn(USER, "SetWindowLongPtrW", "intptr_t(*)(uintptr_t, int, intptr_t)")
 local MetaFn, voidp, voidpp, voidppp = ffi.typeof("const void*(*)(const void*)"), ffi.typeof("void*"), ffi.typeof("void**"), ffi.typeof("void***")
 local charp, intp, intpp, uptrpp, intptr = ffi.typeof("char*"), ffi.typeof("int*"), ffi.typeof("int**"), ffi.typeof("uintptr_t**"), ffi.typeof("intptr_t")
-local zero, list = ffi.new("int[2]"), ffi.new("void*[1]")
+local widgetSet = ffi.cast(voidpp, address(WIDGETS, "?allWidgets@QWidgetPrivate@@2PEAV?$QSet@PEAVQWidget@@@@EA"))
+local zero, list, found = ffi.new("int[2]"), ffi.new("void*[1]"), ffi.new("void*[1]")
 local spot, base, box, is, rc = ffi.new("int[2]"), ffi.new("int[2]"), ffi.new("int[4]"), ffi.new("int[4]"), ffi.new("int[4]")
 
 local function code(write)      -- native code from a list of bytes
@@ -3032,19 +3038,48 @@ local function follow()
     end
   end
 end
+local function each(l, f)      -- goes through a QList of pointers and lets it go
+  local d, at = ffi.cast(intp, l[0]), ffi.cast(voidpp, ffi.cast(charp, l[0]) + 16)
+  for i = d[2], d[3] - 1 do f(at[i]) end
+  if l[0] ~= empty then dispose(l[0]) end
+end
+local function widgetCount()      -- how many widgets there are in Resolve, without going through them (QHashData::size)
+  if widgetSet[0] == nil then return 0 end
+  return ffi.cast(intp, ffi.cast(charp, ffi.cast(voidpp, widgetSet[0])[0]) + 20)[0]
+end
+local count, looked = -1, 0
 local function find()
-  list[0] = nil
-  allWidgets(list)
-  local d, at, views = ffi.cast(intp, list[0]), ffi.cast(voidpp, ffi.cast(charp, list[0]) + 16), {}
-  for i = d[2], d[3] - 1 do
-    local m = meta(at[i])
-    if m == keyframes or (keyframes == nil and ffi.string(className(m)) == "Fusion::KeyFrameWindow") then
-      keyframes = m
-      local p = parentOf(at[i])
-      if p ~= nil and ffi.string(className(meta(p))) == "Fusion::MultiView" then views[#views + 1] = p end
+  -- the search takes 0.02 s of Resolve's time: with no widget more or less since the last one there is no new view
+  local n, now = widgetCount(), ticks()
+  if keyframes ~= nil and n == count and now >= looked and now - looked < 3000 then
+    local same, answer = true, 0
+    for _, x in ipairs(handles) do
+      local w = widgetOf(x)
+      if w == nil or tonumber(sheetOf(x)) == 0 then same = false elseif answer == 0 and isVisible(w) then answer = x end
     end
+    if same then return answer end
   end
-  dispose(list[0])
+  looked = now
+  local views = {}
+  local function add(o)
+    local p = parentOf(o)
+    if p ~= nil and ffi.string(className(meta(p))) == "Fusion::MultiView" then views[#views + 1] = p end
+  end
+  if keyframes ~= nil then                                  -- Qt itself looks for more of this class
+    topLevels(list)
+    each(list, function(o)
+      if parentOf(o) ~= nil then return end                 -- it is among the children of another one
+      found[0] = empty
+      findChildren(o, noName, keyframes, found, 1)          -- FindChildrenRecursively
+      each(found, add)
+    end)
+  else                                                      -- once: all of Resolve's widgets by name (0.07 s)
+    allWidgets(list)
+    each(list, function(o)
+      local m = meta(o)
+      if m == keyframes or (keyframes == nil and ffi.string(className(m)) == "Fusion::KeyFrameWindow") then keyframes = m add(o) end
+    end)
+  end
   local answer = 0
   handles = {}
   for _, w in ipairs(views) do
@@ -3082,6 +3117,7 @@ local function find()
     if seen and answer == 0 then answer = tonumber(h) end
   end
   follow()
+  count = widgetCount()
   return answer
 end
 
