@@ -149,7 +149,7 @@ begin
   PanelWasRunning := PanelRunning();
   if PanelWasRunning then StopPanel();
   if PanelRunning() then
-    Result := 'The Keyframes panel could not be closed. Close DaVinci Resolve and run setup again.'
+    Result := 'Keyframes+ could not be closed. Close DaVinci Resolve and run setup again.'
   else
     Result := '';
 end;

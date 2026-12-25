@@ -675,7 +675,7 @@ for _, s in pairs(comp:GetToolList(false, "BezierSpline") or {}) do
   end
 end
 if #dead > 0 then
-  comp:StartUndo("Keyframes panel clean-up")
+  comp:StartUndo("Keyframes+ clean-up")
   for _, s in ipairs(dead) do s:Delete() end
   comp:EndUndo(false)
 end
@@ -1411,7 +1411,7 @@ def animate(c, tool_name, oid, t):
     # AddModifier keys the current frame with the value there: put the playhead on t for it
     t_saved = c.CurrentTime
     moved = abs(t_saved - float(t)) > 1e-9
-    c.StartUndo("Keyframes panel animate")
+    c.StartUndo("Keyframes+ animate")
     try:
         if moved:
             c.CurrentTime = float(t)
@@ -1435,7 +1435,7 @@ def unanimate(c, tool_name, oid, t):
     if tool is None:
         raise RuntimeError("tool not found")
     v = tool.GetInput(oid, float(t))
-    c.StartUndo("Keyframes panel unanimate")
+    c.StartUndo("Keyframes+ unanimate")
     try:
         o = getattr(tool, oid).GetConnectedOutput()
         sp = o.GetTool() if o else None
@@ -2186,7 +2186,7 @@ def trim_sync(c):
 
 def set_trims(c, writes):
     # live preview while dragging: no undo entry (the commit on release records the step)
-    c.StartUndo("Keyframes panel trim preview")
+    c.StartUndo("Keyframes+ trim preview")
     try:
         for m in writes:
             apply_trim(c, m)
@@ -2908,7 +2908,7 @@ def path_commit(c, real, its):
 
 def restore_silently(c, items, trims):
     # bring Fusion back to the state the commit starts from, without an undo entry
-    c.StartUndo("Keyframes panel preview")
+    c.StartUndo("Keyframes+ preview")
     try:
         pw = {}
         for it in items:
@@ -2968,7 +2968,7 @@ def commit(c, m):
         before = fingerprint(c, items, trims)
     except Exception:
         before = None
-    c.StartUndo(m.get("name") or "Keyframes")
+    c.StartUndo(m.get("name") or "Keyframes+")
     step = None
     try:
         step = trim_step(c, trims)
@@ -3123,7 +3123,7 @@ def handle(m):
     if cmd == "setkeys":
         # Fusion's undo does not restore scripted replace/delete cleanly, so the panel keeps its own
         # undo history; EndUndo(False) keeps the change but leaves no broken entry in Fusion's stack
-        c.StartUndo("Keyframes panel")
+        c.StartUndo("Keyframes+")
         try:
             pw = {}
             for w in m["writes"]:
