@@ -263,7 +263,7 @@ function enterView(v) {
     if (!onCard()) W.behind(v, false);
     if (W.parent(hwnd) !== at) { if (!W.attach(hwnd, at, cover.w, cover.h)) return; } else W.grow(hwnd, cover.w, cover.h);
     ownedBy.delete(hwnd);
-    if (hooked !== win) { hooked = win; win.hookWindowMessage(msg, () => { if (host && !floating()) place(); }); }
+    if (hooked !== win) { hooked = win; win.hookWindowMessage(msg, told); }
     win.showInactive();   // Electron has to do it: it doesn't draw the page of a window that something else made visible
     host = v; sheet = at; views.add(v); placed = '';
     matchScale(); place();
@@ -280,17 +280,29 @@ const onCard = () => { try { return !/disabled|unavailable/.test(app.getGPUFeatu
 // the view got another place or size (a splitter, Resolve's window): only the page inside the window follows. The view
 // itself sends word the moment it happens (kfworker.py, guard); watch() looks too. The page gets the next place once it
 // has drawn the last one, so it is never behind by more than one
-let hooked = null, placing = 0, placeAgain = false;
+let hooked = null, placing = 0, placeNext = null, toldAt = 0;
 function place() {
-    const s = W.size(host), v = W.origin(host), o = W.origin(hwnd); if (!s || !v || !o || !s.w || !s.h) return;
-    const x = v.x - o.x, y = v.y - o.y, k = [x, y, s.w, s.h].join();
-    if (k === placed) return;
-    if (placing && Date.now() - placing < 250) { placeAgain = true; return; }
-    placed = k; placing = Date.now(); placeAgain = false;
-    if (x + s.w > cover.w || y + s.h > cover.h) { cover = { w: Math.max(cover.w, x + s.w), h: Math.max(cover.h, y + s.h) }; W.grow(hwnd, cover.w, cover.h); }
-    send('kf:place', { x, y, w: s.w, h: s.h });
+    const s = W.size(host), v = W.origin(host), o = W.origin(hwnd);
+    if (s && v && o && s.w && s.h) put({ x: v.x - o.x, y: v.y - o.y, w: s.w, h: s.h });
 }
-ipcMain.on('kf:placed', () => { placing = 0; if (placeAgain && host && !floating()) place(); });
+function put(r) {
+    const k = [r.x, r.y, r.w, r.h].join();
+    if (k === placed) { placeNext = null; return; }
+    if (placing && Date.now() - placing < 250) { placeNext = r; return; }
+    placed = k; placing = Date.now(); placeNext = null;
+    if (r.x + r.w > cover.w || r.y + r.h > cover.h) { cover = { w: Math.max(cover.w, r.x + r.w), h: Math.max(cover.h, r.y + r.h) }; W.grow(hwnd, cover.w, cover.h); }
+    send('kf:place', r);
+}
+ipcMain.on('kf:placed', () => {
+    placing = 0;
+    if (placeNext && host && !floating()) put(placeNext);
+});
+// word from the view: with a place it is about to go there, without one it is there
+function told(a, b) {
+    if (!host || floating()) return;
+    const r = { x: a.readInt32LE(0), y: a.readInt32LE(4), w: b.readInt32LE(0), h: b.readInt32LE(4) };
+    if (r.w > 0 && r.h > 0) { toldAt = Date.now(); put(r); } else { toldAt = 0; place(); }
+}
 // Qt can leave the view behind when only something around it moved (kfworker.py, settle): the helper puts it right. Asked
 // often while the view has just come up, a few times a second after that
 let settling = false, settleAt = 0, shownAt = 0;
@@ -515,7 +527,7 @@ function watch() {
                 }
                 if (on && !wasShown) nowShown();
                 else if (!on && wasShown) { wasShown = false; seekFor(3000); send('kf:dockState', { docked, visible: false, shown: false, err: null }); if (dockT) { clearTimeout(dockT); dockT = null; dockLoop(); } }
-                if (on) { place(); matchScale(); settleView(now); } else if (now < seekUntil && now >= seekNext) { seekStep = Math.min(400, seekStep * 1.5); seekNext = now + seekStep; seek(); }
+                if (on) { if (now - toldAt > 60) place(); matchScale(); settleView(now); } else if (now < seekUntil && now >= seekNext) { seekStep = Math.min(400, seekStep * 1.5); seekNext = now + seekStep; seek(); }
             }
             placePop(); watchFocus(); popMouse();
             const on = shown();
@@ -544,8 +556,8 @@ function winWatch(rh) {
             ww.on('exit', () => { ww = null; wwHwnd = null; activityKnown = false; });
         } catch (e) { ww = null; return; }
     }
-    const k = rh + ' ' + hwnd;
-    if (rh && k !== wwHwnd) { wwHwnd = k; try { ww.stdin.write(JSON.stringify({ hwnd: rh, pids: [process.pid], guard: { hwnd: Number(hwnd), pid: process.pid, cmd: [process.execPath, ...process.argv.slice(1)] } }) + '\n'); } catch (e) {} }
+    const k = rh + ' ' + hwnd + ' ' + msg;
+    if (rh && k !== wwHwnd) { wwHwnd = k; try { ww.stdin.write(JSON.stringify({ hwnd: rh, pids: [process.pid], guard: { hwnd: Number(hwnd), pid: process.pid, msg, cmd: [process.execPath, ...process.argv.slice(1)] } }) + '\n'); } catch (e) {} }
 }
 let watching = '';   // 'wait': the worker tells the moment the Keyframes view opens
 function setWatch(mode) {

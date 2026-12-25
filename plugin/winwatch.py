@@ -24,7 +24,7 @@ except Exception:
 
 hwnd = [0]
 pids = set()   # the panel's processes and Resolve's
-guarded = [None]   # {hwnd, pid, cmd}
+guarded = [None]   # {hwnd, pid, cmd, msg}
 ended = [False]
 
 
@@ -89,6 +89,7 @@ def reader():
     if p:
         k32.WaitForSingleObject(p, 10000)
         k32.GetExitCodeProcess(p, ctypes.byref(code))
+        uncover()
     if 0x80000000 <= code.value < 0xFFFFFFFF:   # Windows' crash codes; PowerShell's Stop-Process leaves 0xFFFFFFFF
         again()
     os._exit(0)
@@ -101,6 +102,11 @@ for f in (k32.WaitForSingleObject, k32.TerminateProcess):
 k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
 proc = [None]      # the panel's process: may be waited for, asked for its exit code and ended
 t_start = time.perf_counter()
+
+
+def uncover():      # Resolve's helper puts away what the panel's window sat on (kfworker.py, INSIDE_JOB: FOLLOW)
+    if guarded[0].get("msg"):
+        u.PostMessageW(wintypes.HWND(hwnd[0]), guarded[0]["msg"], ctypes.c_size_t(1 << 34), ctypes.c_ssize_t(0))
 
 
 def again():
@@ -133,6 +139,7 @@ def guard():
             if proc[0]:
                 k32.TerminateProcess(proc[0], 1)
                 k32.WaitForSingleObject(proc[0], 5000)
+                uncover()
             again()
         os._exit(0)
 

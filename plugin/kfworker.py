@@ -2628,8 +2628,14 @@ local appSet = fn(CORE, "?setAttribute@QCoreApplication@@SAXW4ApplicationAttribu
 local childOf = fn(USER, "GetWindow", "uintptr_t(*)(uintptr_t, unsigned)")
 local ancestor = fn(USER, "GetAncestor", "uintptr_t(*)(uintptr_t, unsigned)")
 local findWindow = fn(USER, "FindWindowExA", "uintptr_t(*)(uintptr_t, uintptr_t, const char*, const char*)")
+local getProp = fn(USER, "GetPropA", "void*(*)(uintptr_t, const char*)")
 local setProp = fn(USER, "SetPropA", "int(*)(uintptr_t, const char*, void*)")
 local rectRegion = fn("gdi32.dll", "CreateRectRgn", "void*(*)(int, int, int, int)")
+local getDC, releaseDC = fn(USER, "GetDCEx", "void*(*)(uintptr_t, void*, uint32_t)"), fn(USER, "ReleaseDC", "int(*)(uintptr_t, void*)")
+local fillRect = fn(USER, "FillRect", "int(*)(void*, const int*, void*)")
+local grey = fn("gdi32.dll", "CreateSolidBrush", "void*(*)(uint32_t)")(0x262626)
+local flushDC = fn("gdi32.dll", "GdiFlush", "int(*)(void)")
+local regionBox = fn(USER, "GetWindowRgnBox", "int(*)(uintptr_t, int*)")
 local setRegion = fn(USER, "SetWindowRgn", "int(*)(uintptr_t, void*, int)")
 local mapPoints = fn(USER, "MapWindowPoints", "int(*)(uintptr_t, uintptr_t, int*, unsigned)")
 local createWindow = fn(USER, "CreateWindowExA", "uintptr_t(*)(uint32_t, const char*, const char*, uint32_t, int, int, int, int, uintptr_t, uintptr_t, void*, void*)")
@@ -2698,24 +2704,34 @@ local function sheet(h)      -- gives a view its sheet
   local style = tonumber(getLong(h, -16))
   if childOf(s, 5) == 0 and bit.band(style, 0x04000000) ~= 0 then setLong(h, -16, bit.band(style, bit.bnot(0x04000000))) end      -- CLIPSIBLINGS: it draws under the sheet too
 end
-local corner = ffi.new("int[4]")
-local function cut(s, h)      -- the sheet shows where the view is
+local corner, shows, strip = ffi.new("int[4]"), ffi.new("int[4]"), ffi.new("int[4]")
+local function cut(s, h, before, after)      -- the sheet shows where the view is; before and after get every strip it doesn't show any more
   if windowRect(h, corner) == 0 then return end
   mapPoints(0, ancestor(h, 1), corner, 2)
-  setRegion(s, rectRegion(corner[0], corner[1], corner[2], corner[3]), 0)
+  if regionBox(s, shows) ~= 2 or shows[0] ~= corner[0] or shows[1] ~= corner[1] or shows[2] ~= corner[2] or shows[3] ~= corner[3] then      -- 2: one rectangle
+    local x0, y0, x1, y1, left = shows[0], shows[1], shows[2], shows[3], {}
+    if before then
+      if corner[0] > x0 then left[#left + 1] = { x0, y0, corner[0], y1 } end
+      if corner[2] < x1 then left[#left + 1] = { corner[2], y0, x1, y1 } end
+      if corner[1] > y0 then left[#left + 1] = { x0, y0, x1, corner[1] } end
+      if corner[3] < y1 then left[#left + 1] = { x0, corner[3], x1, y1 } end
+      before(left)
+    end
+    setRegion(s, rectRegion(corner[0], corner[1], corner[2], corner[3]), 0)
+    if after then after(left) end
+  end
   if childOf(s, 3) ~= 0 then movePos(s, 0, 0, 0, 0, 0, 0x13) end                      -- to the top: NOSIZE, NOMOVE, NOACTIVATE
   if bit.band(tonumber(getLong(s, -16)), 0x10000000) == 0 then showWindow(s, 8) end      -- SHOWNA
 end
 
--- in front of a view's window procedure: when the view was moved, resized or shown, the sheet is cut anew, the panel's
--- window gets our message to look at the view, and so does the main window for a look at the view's place once Qt is done
--- (see settle). On WM_DESTROY the main window gets it too (see follow). It doesn't
+-- in front of a view's window procedure: when the view was moved, resized or shown, the panel's window gets our message to
+-- look at the view, and so does the main window for a look at the view's place once Qt is done (see settle). On WM_DESTROY the main window gets it too (see follow). It doesn't
 -- come up or go away yet when Qt says so, a moment before the page around it: another message does that (see paint).
 -- The byte that lets it through is the same one for every helper of this Resolve session, or they would stop each other.
 local PostMessage, GetProp, Visible, SetRegion = address(USER, "PostMessageW"), address(USER, "GetPropA"), address(USER, "IsWindowVisible"), address(USER, "SetWindowRgn")
-local WindowRect, Ancestor, MapPoints, RectRegion = address(USER, "GetWindowRect"), address(USER, "GetAncestor"), address(USER, "MapWindowPoints"), address("gdi32.dll", "CreateRectRgn")
+local RectRegion, GetRegion, Combine, DeleteObject = address("gdi32.dll", "CreateRectRgn"), address(USER, "GetWindowRgn"), address("gdi32.dll", "CombineRgn"), address("gdi32.dll", "DeleteObject")
 local prop = ffi.cast("char*", ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04)) ffi.copy(prop, SHEET)
-local open = fn(USER, "GetPropA", "uint8_t*(*)(uintptr_t, const char*)")(hwnd, "KeyframesPlus.Open")
+local open = ffi.cast("uint8_t*", getProp(hwnd, "KeyframesPlus.Open"))
 if open == nil then
   open = ffi.cast("uint8_t*", ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04))
   if open == nil then error("no memory", 0) end
@@ -2734,14 +2750,14 @@ local function guard(old)
         add(0x4C, 0x89, 0x44, 0x24, 0x58)                   -- mov [rsp+58h], r8
         add(0x4C, 0x89, 0x4C, 0x24, 0x60)                   -- mov [rsp+60h], r9
       end
-      local function goOn()
+      local function restore()
         add(0x48, 0x8B, 0x4C, 0x24, 0x48)
         add(0x48, 0x8B, 0x54, 0x24, 0x50)
         add(0x4C, 0x8B, 0x44, 0x24, 0x58)
         add(0x4C, 0x8B, 0x4C, 0x24, 0x60)
         add(0x48, 0x81, 0xC4) add32(0x88)                   -- add rsp, 88h
-        add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)          -- jmp old
       end
+      local function goOn() restore() add(0x48, 0xB8) add64(old) add(0xFF, 0xE0) end      -- jmp old
       local function je()                                   -- je to where the returned function is called
         add(0x0F, 0x84) add32(0)
         local at = #b
@@ -2761,30 +2777,53 @@ local function guard(old)
       add(0x83, 0xFA, 0x46) local moving = je()             -- cmp edx, WM_WINDOWPOSCHANGING
       add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)            -- jmp old
       gone() save() post(2)                                 -- PAINT
+      local function sheetAndPanel()                        -- [rsp+68h], [rsp+70h]; the returned function: when there are none
+        view() call(Visible)                                -- IsWindowVisible(view)
+        add(0x85, 0xC0) local hidden = je()                 -- test eax, eax
+        view() add(0x48, 0xBA) add64(prop) call(GetProp)    -- GetProp(view, SHEET)
+        add(0x48, 0x89, 0x44, 0x24, 0x68)                   -- mov [rsp+68h], rax
+        add(0x48, 0x85, 0xC0) local noSheet = je()          -- test rax, rax
+        add(0x48, 0x89, 0xC1, 0xBA) add32(5) call(GetWindow)      -- GetWindow(sheet, GW_CHILD)
+        add(0x48, 0x89, 0x44, 0x24, 0x70)                   -- mov [rsp+70h], rax
+        add(0x48, 0x85, 0xC0) local noPanel = je()
+        return function() hidden() noSheet() noPanel() end
+      end
       moved()
       save()
-      view() call(Visible)                                  -- IsWindowVisible(view)
-      add(0x85, 0xC0) local hidden = je()                   -- test eax, eax
-      view() add(0x48, 0xBA) add64(prop) call(GetProp)      -- GetProp(view, SHEET)
-      add(0x48, 0x89, 0x44, 0x24, 0x68)                     -- mov [rsp+68h], rax
-      add(0x48, 0x85, 0xC0) local noSheet = je()            -- test rax, rax
-      view() add(0x48, 0x8D, 0x54, 0x24, 0x70) call(WindowRect)      -- GetWindowRect(view, rsp+70h)
-      view() add(0xBA) add32(1) call(Ancestor)              -- GetAncestor(view, GA_PARENT)
-      add(0x31, 0xC9, 0x48, 0x89, 0xC2)                     -- xor ecx, ecx / mov rdx, rax
-      add(0x4C, 0x8D, 0x44, 0x24, 0x70)                     -- lea r8, [rsp+70h]
-      add(0x41, 0xB9) add32(2) call(MapPoints)              -- MapWindowPoints(NULL, parent, rsp+70h, 2)
-      add(0x8B, 0x4C, 0x24, 0x70, 0x8B, 0x54, 0x24, 0x74)   -- mov ecx, [rsp+70h] / mov edx, [rsp+74h]
-      add(0x44, 0x8B, 0x44, 0x24, 0x78, 0x44, 0x8B, 0x4C, 0x24, 0x7C)      -- mov r8d, [rsp+78h] / mov r9d, [rsp+7Ch]
-      call(RectRegion)
-      add(0x48, 0x8B, 0x4C, 0x24, 0x68)                     -- mov rcx, [rsp+68h]
-      add(0x48, 0x89, 0xC2, 0x45, 0x31, 0xC0) call(SetRegion)      -- SetWindowRgn(sheet, region, FALSE)
-      add(0x48, 0x8B, 0x4C, 0x24, 0x68, 0xBA) add32(5) call(GetWindow)      -- GetWindow(sheet, GW_CHILD)
-      add(0x48, 0x85, 0xC0) local noPanel = je()
+      local none = sheetAndPanel()
       add(0x48, 0x89, 0xC1, 0xBA) add32(message)            -- mov rcx, rax / mov edx, message
       add(0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9) call(PostMessage)      -- PostMessage(panel, message, 0, 0)
-      hidden() noSheet() noPanel()
+      none()
       post(1)                                               -- PLACE
+      -- About to get another place or size: the panel hears it first, because it takes about as long to draw itself there as
+      -- Resolve takes for the rest of the page, so both show in the same frame. Until then the sheet shows the old place and
+      -- the new one; settle() cuts it.
       moving()
+      add(0x41, 0xF6, 0x41, 0x20, 0x03)                     -- test byte [r9+20h], SWP_NOSIZE | SWP_NOMOVE
+      add(0x0F, 0x85) add32(0)                              -- jnz staying
+      local from = #b
+      save()
+      none = sheetAndPanel()
+      add(0x48, 0x89, 0xC1, 0xBA) add32(message)            -- mov rcx, rax / mov edx, message
+      add(0x48, 0x8B, 0x44, 0x24, 0x60)                     -- mov rax, [rsp+60h]     (WINDOWPOS)
+      add(0x4C, 0x8B, 0x40, 0x10, 0x4C, 0x8B, 0x48, 0x18)   -- mov r8, [rax+10h]  (x, y) / mov r9, [rax+18h]  (width, height)
+      call(PostMessage)                                     -- PostMessage(panel, message, x y, width height)
+      add(0x48, 0x8B, 0x44, 0x24, 0x60)                     -- mov rax, [rsp+60h]
+      add(0x8B, 0x48, 0x10, 0x8B, 0x50, 0x14)               -- mov ecx, [rax+10h] / mov edx, [rax+14h]
+      add(0x44, 0x8B, 0x40, 0x18, 0x41, 0x01, 0xC8)         -- mov r8d, [rax+18h] / add r8d, ecx
+      add(0x44, 0x8B, 0x48, 0x1C, 0x41, 0x01, 0xD1)         -- mov r9d, [rax+1Ch] / add r9d, edx
+      call(RectRegion) add(0x48, 0x89, 0x44, 0x24, 0x70)    -- mov [rsp+70h], rax     the new place
+      add(0x31, 0xC9, 0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9)
+      call(RectRegion) add(0x48, 0x89, 0x44, 0x24, 0x78)    -- mov [rsp+78h], rax     the old one
+      add(0x48, 0x8B, 0x4C, 0x24, 0x68, 0x48, 0x89, 0xC2) call(GetRegion)      -- GetWindowRgn(sheet, old)
+      add(0x48, 0x8B, 0x4C, 0x24, 0x70, 0x48, 0x89, 0xCA)   -- mov rcx, [rsp+70h] / mov rdx, rcx
+      add(0x4C, 0x8B, 0x44, 0x24, 0x78, 0x41, 0xB9) add32(2) call(Combine)     -- CombineRgn(new, new, old, RGN_OR)
+      add(0x48, 0x8B, 0x4C, 0x24, 0x78) call(DeleteObject)
+      add(0x48, 0x8B, 0x4C, 0x24, 0x68, 0x48, 0x8B, 0x54, 0x24, 0x70, 0x45, 0x31, 0xC0) call(SetRegion)      -- SetWindowRgn(sheet, new, FALSE)
+      none()
+      restore()
+      -- staying:
+      b[from - 3], b[from - 2] = (#b - from) % 256, math.floor((#b - from) / 256)
       add(0x41, 0xF6, 0x41, 0x20, 0xC0)                     -- test byte [r9+20h], SWP_SHOWWINDOW | SWP_HIDEWINDOW
       add(0x74, 0x0F)                                       -- jz on
       add(0x48, 0xB8) add64(open)                           -- mov rax, open
@@ -2854,7 +2893,12 @@ local function find()
     local now = getLong(h, -4)
     local mine = false
     for _, g in pairs(guards) do if now == ffi.cast(intptr, g) then mine = true end end
-    if h ~= 0 and not mine then setLong(h, -4, ffi.cast(intptr, guard(now))) end
+    if h ~= 0 and not mine then
+      -- the view's own procedure, also when an earlier helper of this Resolve session stands in front of it
+      local own = getProp(h, "KeyframesPlus.Proc")
+      if own == nil then own = ffi.cast("void*", now) setProp(h, "KeyframesPlus.Proc", own) end
+      setLong(h, -4, ffi.cast(intptr, guard(ffi.cast(intptr, own))))
+    end
     if h ~= 0 then sheet(h) end
     handles[#handles + 1] = tonumber(h)
     if seen and answer == 0 then answer = tonumber(h) end
@@ -2885,6 +2929,19 @@ local function settle(h)
   box[0], box[1] = spot[0] - base[0], spot[1] - base[1]
   box[2], box[3] = box[0] + r[7] - r[5], box[1] + r[8] - r[6]
   geometry(win, is)
+  local s = sheetOf(h)
+  if s ~= 0 and on(h) and childOf(s, 5) ~= 0 then
+    -- what the view has left is black behind the sheet: grey like the views next to it before it shows, then drawn
+    cut(s, h, function(left)
+      local root = ancestor(h, 1)
+      local dc = getDC(root, nil, 2)                         -- DCX_CACHE, no CLIPCHILDREN: also what lies behind the sheet
+      for _, x in ipairs(left) do strip[0], strip[1], strip[2], strip[3] = x[1], x[2], x[3], x[4] fillRect(dc, strip, grey) end
+      releaseDC(root, dc)
+      flushDC()
+    end, function(left)
+      for _, x in ipairs(left) do pcall(repaint, windowOf(w), x[1], x[2], x[3] - x[1], x[4] - x[2]) end
+    end)
+  elseif s ~= 0 and on(s) then showWindow(s, 0) end          -- the panel is gone without a word: nothing may lie over the view
   local known = is[0] == box[0] and is[1] == box[1] and is[2] == box[2] and is[3] == box[3]
   -- the real window: Qt can think it is right when it isn't. (Only compared when a Qt pixel is a screen pixel.)
   local real = windowRect(h, rc) == 0 or rc[2] - rc[0] ~= is[2] - is[0] + 1 or (rc[0] == spot[0] and rc[1] == spot[1])

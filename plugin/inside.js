@@ -4,7 +4,7 @@
 // view is. So moving a splitter never moves or resizes the window, only the cut and the page inside it.
 'use strict';
 const koffi = require('koffi');
-const user = koffi.load('user32.dll'), kernel = koffi.load('kernel32.dll');
+const user = koffi.load('user32.dll');
 const RECT = koffi.struct('KFI_RECT', { left: 'int', top: 'int', right: 'int', bottom: 'int' });
 const POINT = koffi.struct('KFI_POINT', { x: 'int', y: 'int' });
 const GTI = koffi.struct('KFI_GTI', { cbSize: 'uint32', flags: 'uint32', active: 'uintptr_t', focus: 'uintptr_t', capture: 'uintptr_t', menuOwner: 'uintptr_t', moveSize: 'uintptr_t', caret: 'uintptr_t', rcCaret: RECT });
