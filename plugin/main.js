@@ -194,7 +194,7 @@ function createWindow() {
     });
     const me = win;
     hwnd = handleOf(win);
-    noCaption(win);
+    noCaption(win); W.plain(hwnd);
     win.loadFile('index.html');
     // the panel only ever shows its own page: no navigation (e.g. a file dropped onto it) and no new windows except the
     // one for its menus
@@ -208,7 +208,7 @@ function createWindow() {
     } : { action: 'deny' });
     win.webContents.on('did-create-window', (w) => {
         pop = w; popH = handleOf(w); popWhere = '';
-        noCaption(w);
+        noCaption(w); W.plain(popH);
         w.setIgnoreMouseEvents(true);
         w.webContents.on('will-navigate', (e) => e.preventDefault());
         w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -409,7 +409,7 @@ function applyFloating() {
 function showFloating(activate) {
     if (!win) return;
     if (rmain && !W.alive(rmain)) { if (workerReady) return; rmain = 0n; }      // Resolve closes: its window took this one along, the new one waits
-    if (rmain) own(hwnd); else win.setAlwaysOnTop(true, 'floating');
+    if (rmain) own(hwnd); else win.setAlwaysOnTop(true, 'pop-up-menu');      // 'floating' would put it right behind the taskbar, and with that behind Resolve when the taskbar isn't on top itself
     matchScale();
     if (!win.isVisible()) { if (activate) win.show(); else win.showInactive(); }
 }
@@ -474,7 +474,7 @@ function placePop() {
     if (!on) { if (pop.isVisible()) pop.hide(); return; }
     const p = corner(), a = displayAt(p).workArea, k = JSON.stringify(a);
     if (k !== popWhere) { popWhere = k; popAt = ''; pop.setBounds(a); }
-    if (pop.isAlwaysOnTop() !== win.isAlwaysOnTop()) pop.setAlwaysOnTop(win.isAlwaysOnTop(), 'floating');      // not connected: nothing owns the two
+    if (pop.isAlwaysOnTop() !== win.isAlwaysOnTop()) pop.setAlwaysOnTop(win.isAlwaysOnTop(), 'pop-up-menu');      // not connected: nothing owns the two
     if (!pop.isVisible() && (!rmain || ownedBy.has(popH))) pop.showInactive();
     const r = W.rect(popH), s = floating() ? W.size(hwnd) : W.size(host); if (!r || !s) return;
     const at = { x: p.x - r.left, y: p.y - r.top, w: s.w, h: s.h }, ka = JSON.stringify(at);

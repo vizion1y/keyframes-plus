@@ -2551,13 +2551,14 @@ def button_tick(c, r):
                     return
                 try:
                     with open(BUTTON_MARK, encoding="utf-8") as fh:
-                        if fh.read().strip() == v:
+                        was = fh.read().split() + [""]
+                        if was[0] == v and was[1] != str(_win.get("pid")):      # the same process is still there: it survived
                             log.info("Keyframes button: left alone, Resolve %s did not survive the last rename", v)
                             return
                 except FileNotFoundError:
                     pass
                 with open(BUTTON_MARK, "w", encoding="utf-8") as fh:
-                    fh.write(v)
+                    fh.write("%s %s" % (v, _win.get("pid")))
                 marked = True
                 b["tok"] = lua_inside(c, "button", "local HWND = %d\nlocal JOB = [==[%s]==]\n" % (int(r["rh"]), BUTTON_JOB) + HAND_LUA)
             except Hold:              # Resolve is busy, nothing was sent: later

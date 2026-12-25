@@ -28,6 +28,7 @@ const u = {
     Post: f('PostMessageW', 'bool', [H, 'uint32', H, 'intptr_t']),
     Send: f('SendMessageTimeoutW', 'intptr_t', [H, 'uint32', H, 'intptr_t', 'uint32', 'uint32', koffi.out(koffi.pointer('uintptr_t'))]),
 };
+const setLook = koffi.load('dwmapi.dll').func('__stdcall', 'DwmSetWindowAttribute', 'int32', [H, 'uint32', koffi.pointer('uint32'), 'uint32']);
 const GWL_STYLE = -16, GWL_EXSTYLE = -20, GWLP_OWNER = -8;
 const big = (v) => BigInt(v || 0);
 const style = (h, i) => big(u.GetLong(h, i)) & 0xffffffffn;
@@ -37,6 +38,8 @@ const before = new Map();
 
 const W = {
     alive: (h) => !!h && u.IsWindow(h),
+    // no round corners, no border, and no frame of Windows' own: that one fills a transparent window with its dark colour
+    plain(h) { for (const [k, v] of [[33, 1], [34, 0xFFFFFFFE], [2, 1]]) setLook(h, k, [v], 4); },
     visible: (h) => !!h && u.IsVisible(h),            // it and everything it sits in
     minimized: (h) => !!h && u.IsIconic(h),
     parent: (h) => big(u.GetAncestor(h, 1)),
