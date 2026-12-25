@@ -1,5 +1,9 @@
 # Changelog
 
+## Next
+
+- The "+" of the Keyframes+ button above the Fusion page is now a small drawing in the panel's accent color (red without one). If it can't be drawn, the plain "+" stays
+
 ## 1.0.4 (2026-12-25)
 
 - Keyframes+ now sits inside Fusion's Keyframes view instead of lying on top of it. It opens, closes, moves and changes its size together with the Fusion page
