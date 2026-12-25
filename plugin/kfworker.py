@@ -141,6 +141,8 @@ def now():
 class S:
     comp = None
     comp_name = None
+    comp_tag = None       # see comp_tag(); scripts carry it, so they never run on another comp
+    no_comp = True        # the last look found no comp
     tools = []            # [{name, regid, rows:[{s, label, via, sub}]}] in comp order
     splines = {}          # spline name -> spline object
     sent = {}             # spline name -> serialized keys last sent
@@ -218,7 +220,7 @@ def real_of(n):
 
 def reset():
     S.reqimg = dict((k, v) for k, v in S.reqimg.items() if "#" not in k)   # macros and groups belong to their comp
-    S.comp = None; S.comp_name = None; S.tools = []; S.splines = {}; S.sent = {}; S.flags = {}; S.paths = {}; S.renamed = {}
+    S.comp = None; S.comp_name = None; S.comp_tag = None; S.playing = False; S.tools = []; S.splines = {}; S.sent = {}; S.flags = {}; S.paths = {}; S.renamed = {}
     S.flags_pending = set(); S.flags_wait = None; S.count_sig = None; S.force = True; S.sel = []; S.tl_wait = None; S.gen = {}
     S.warm = None; S.warm_wait = None; S.scan_wait = None; S.sel_wait = None; S.warm_from = 1; S.warm_part = {}
     S.keys_want = {}; S.keys_force = set(); S.keys_wait = None; S.meta_wait = None; S.meta_send = True
@@ -234,6 +236,181 @@ def attr(o, k):
             return (o.GetAttrs() or {}).get(k)
         except Exception:
             return None
+
+
+# ---------------- when Fusion has to be left alone ----------------
+# While Resolve closes a comp (another project is loaded, by hand or by a script) nothing should be running that uses it.
+# Its main thread is busy then and answers nothing, not even an empty window message. So background reads are held while
+# it does not answer or a dialog of it is open, and for a moment after a comp went away or another one came.
+# That alone is not enough: a read that goes on while the switch starts can still crash Resolve 21.1.1. So every single
+# question to Resolve passes the same check (Live here, the wrapped objects in the script helper). Measured with three
+# programs reading without a pause: 18 project switches without a crash, without the check a crash on the first one.
+class Hold(BaseException):      # not an Exception: "except Exception" around a single read must not swallow it
+    pass
+
+
+GATE = {"until": 0.0,      # nothing is sent before this time
+        "none": 0.0,       # there was no comp: not asked again before this time
+        "bad": None,       # since when Resolve does not answer
+        "ok": 0.0,         # when it last did
+        "verify": False}   # it was busy for long: the comp of the same name may be another one now
+BUSY_MS = 150
+
+
+def hold(sec):
+    GATE["until"] = max(GATE["until"], now() + sec)
+
+
+def win_answers(h):
+    # an empty message, answered by Resolve's main thread as soon as it is free (well under 1 ms when idle). Asked of
+    # Windows, not of Fusion.
+    import ctypes
+    from ctypes import wintypes
+    f = ctypes.windll.user32.SendMessageTimeoutW
+    f.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM, wintypes.UINT, wintypes.UINT, ctypes.c_void_p]
+    f.restype = ctypes.c_ssize_t
+    r = ctypes.c_size_t(0)
+    return bool(f(h, 0, 0, 0, 0x0002, BUSY_MS, ctypes.byref(r)))   # WM_NULL, SMTO_ABORTIFHUNG
+
+
+def gate(h, edit=False):
+    """raises Hold when nothing may be sent to Fusion now. edit: an edit by the user, not stopped by an open dialog"""
+    t = now()
+    if t < GATE["until"]:
+        raise Hold()
+    if not h:
+        raise Hold()
+    if not edit:
+        import ctypes
+        if not ctypes.windll.user32.IsWindowEnabled(h):   # a dialog (project manager, loading, saving)
+            raise Hold()
+    if not win_answers(h):
+        if GATE["bad"] is None:
+            GATE["bad"] = t
+        hold(0.02)
+        raise Hold()
+    t2 = now()
+    bad, GATE["bad"] = GATE["bad"], None
+    if bad is not None and t2 - bad > 0.8:
+        GATE["verify"] = True
+        hold(0.5)
+        raise Hold()
+    GATE["ok"] = t2
+
+
+class Mode(threading.local):
+    edit = False      # this thread works on an edit, which waits for Resolve instead of giving up half-way
+    gone = False      # the comp went away meanwhile: nothing more is asked or written until the edit is over
+
+    def __init__(self):
+        self.old = []     # objects no longer used: letting go of one is a message to Resolve too, see calm
+
+
+_mode = Mode()
+
+
+def calm():
+    """in front of every question to Resolve"""
+    if _mode.gone:
+        raise RuntimeError("the comp was closed")
+    t0 = now()
+    while True:
+        try:
+            gate(_win.get("hwnd"), edit=True)
+            break
+        except Hold:
+            if not _mode.edit:
+                raise
+            if now() - t0 > 20.0:
+                _mode.gone = True
+                raise RuntimeError("Resolve is busy")
+            time.sleep(0.005)
+    if _mode.edit and now() - t0 > 0.4:
+        # a long wait in the middle of an edit: only go on when it is still the same comp
+        try:
+            same = comp_tag(fu._o.GetCurrentComp()) == S.comp_tag
+        except Exception:
+            same = False
+        if not same:
+            _mode.gone = True
+            raise RuntimeError("the comp was closed")
+    del _mode.old[:]
+
+
+_REMOTE = ("PyRemoteObject", "PyFunctionCall")
+
+
+def bare(v):
+    return v._o if type(v) is Live else v
+
+
+def live(v):
+    # objects of Resolve, also those in a table it answers with, get the check
+    if type(v).__name__ in _REMOTE:
+        return Live(v)
+    if type(v) is dict:
+        return dict((k, Live(x) if type(x).__name__ in _REMOTE else x) for k, x in v.items())
+    if type(v) is list:
+        return [Live(x) if type(x).__name__ in _REMOTE else x for x in v]
+    return v
+
+
+class Live(object):
+    """an object of Resolve; every use of it asks calm() first"""
+    __slots__ = ("_o",)
+
+    def __init__(self, o):
+        object.__setattr__(self, "_o", o)
+
+    def __getattr__(self, k):
+        calm()
+        return live(getattr(self._o, k))
+
+    def __setattr__(self, k, v):
+        calm()
+        setattr(self._o, k, bare(v))
+
+    def __call__(self, *a):
+        calm()
+        return live(self._o(*[bare(x) for x in a]))
+
+    def __str__(self):
+        return str(self._o)
+
+    def __del__(self):
+        try:
+            _mode.old.append(self._o)
+        except Exception:      # the worker is ending
+            pass
+
+
+def comp_gone(why):
+    log.info("comp %s is gone (%s)", S.comp_name, why)
+    reset()
+    for h in S.trims.values():      # tool objects of a closed comp: found again by name
+        for st in h["log"]:
+            st["tools"] = {}
+    hold(1.0)
+
+
+def comp_tag(c):
+    # the address in "Composition (0x...)": the same comp opened again has the same name but is another object
+    import re
+    m_ = re.search(r"\(0x([0-9A-Fa-f]+)\)", str(c))
+    return m_.group(1) if m_ else None
+
+
+def comp_now(edit=False, wait=8.0):
+    # the comp for a command that is not a background read: waits while Resolve is busy, like a call into it would
+    t0 = now()
+    while True:
+        try:
+            gate(resolve_window(), edit)
+            return get_comp()
+        except Hold:
+            if now() - t0 > wait:
+                raise RuntimeError("Resolve is busy")
+            time.sleep(0.02)
 
 
 _item = {"t": 0.0, "id": None}
@@ -265,7 +442,8 @@ def reconnect():
         return False
     _reconn["t"] = t
     try:
-        r2 = dvr.scriptapp("Resolve")
+        calm()
+        r2 = live(dvr.scriptapp("Resolve"))
         f2 = r2.Fusion() if r2 else None
         if f2:
             resolve, fu = r2, f2
@@ -275,7 +453,13 @@ def reconnect():
     return False
 
 
+resolve, fu = live(resolve), live(fu)
+
+
 def get_comp():
+    if now() < GATE["none"]:
+        return None
+    t0 = now()
     try:
         c = fu.GetCurrentComp()
     except Exception:
@@ -286,11 +470,31 @@ def get_comp():
         except Exception:
             c = None
     if c is None:
+        if S.comp is not None:
+            comp_gone("no comp")
+        GATE["none"] = now() + 0.25
+        GATE["until"] = 0.0       # nothing to protect; the first comp that shows up is given its time below
+        S.no_comp = True
         return None
+    if now() - t0 > 0.8:          # Resolve was busy in the middle of the question: ask again
+        GATE["verify"] = True
+        hold(0.5)
+        raise Hold()
+    if GATE["verify"]:
+        _item["t"] = 0.0
     nm = "%s|%s" % (attr(c, "COMPS_FileName") or attr(c, "COMPS_Name"), current_item_id())
+    if S.comp is not None and GATE["verify"] and nm == S.comp_name and comp_tag(c) != S.comp_tag:
+        comp_gone("opened again")
+        raise Hold()
+    GATE["verify"] = False
     if S.comp is None or nm != S.comp_name:
         reset()
         S.comp_name = nm
+        S.comp = c
+        S.comp_tag = comp_tag(c)
+        hold(0.4 if S.no_comp else 0.15)   # it may still be loading
+        S.no_comp = False
+        raise Hold()
     S.comp = c
     return c
 
@@ -320,7 +524,7 @@ def connected_inputs(tool):
 
 # ---------------- whole-comp reads in one Lua pass ----------------
 # Asking Fusion about each tool from outside costs a round trip per call (≈0.3 ms × attributes × tools);
-# Lua runs inside Fusion and reads everything at once. Results come back through a temp file with a token.
+# a Lua script reads everything at once, see HOST_LUA. Results come back through a temp file with a token.
 _lua_tok = [0]
 LUA_FILES = {}
 
@@ -350,7 +554,229 @@ local function sortedvals(tbl) local ks = {} for k in pairs(tbl or {}) do ks[#ks
 """
 
 
+# Around every script. A comp that is gone has no methods left: then the script ends at once, without an error (an error
+# would be reported to the closed comp), and answers "#dead".
+LUA_GUARD = r"""
+local function run__()
+%s
+end
+local function alive__()
+  local ok, a = pcall(function() return comp and comp.GetToolList and comp:GetAttrs() end)
+  return ok and type(a) == "table" and next(a) ~= nil
+end
+local ok__, err__ = false, nil
+local here__ = alive__()
+if here__ then
+  ok__, err__ = pcall(run__)
+  if not ok__ then here__ = alive__() end
+end
+if here__ then
+  if not ok__ then
+%s
+  end
+else
+%s
+end
+"""
+LUA_DEAD = r"""
+  local f = io.open("%s.tmp", "w")
+  if f then f:write("#dead\n#token\t%d") f:close() os.remove("%s") os.rename("%s.tmp", "%s") end
+"""
+
+
+LUA_ERRFILE = os.path.join(TMP, "vizion1y_kf_err_%d.txt" % os.getpid()).replace("\\", "/")
+LUA_ERR = r"""
+  local f = io.open("%s", "a")
+  if f then f:write(tostring(err__) .. "\n") f:close() end
+"""
+
+
+def lua_errors():
+    # script errors since the last look, into the worker's log
+    try:
+        with open(LUA_ERRFILE, "r", encoding="utf-8", errors="replace") as fh:
+            es = fh.read().split("\n")
+        os.remove(LUA_ERRFILE)
+    except OSError:
+        return
+    for e in sorted(set(x for x in es if x)):
+        log.warning("script error: %s", e)
+
+
+def lua_guard(lua, f=None, tok=0):
+    # an error in a script that has its comp goes to the log
+    return LUA_GUARD % (lua, LUA_ERR % LUA_ERRFILE, LUA_DEAD % (f, tok, f, f, f) if f else "")
+
+
+# The scripts do not run inside Resolve (comp.Execute): there they all share one Lua state with Resolve's main thread, on
+# a thread of their own. A script running at the moment a comp is closed crashed Resolve 21.1.1, seen both in the
+# script's thread and in the main thread. They run in Resolve's own script program instead, connected like any external
+# script: every call waits its turn, and Resolve is not touched while it is busy. A pass over a comp takes 1.5 to 2 times
+# as long, but no longer holds up Fusion's thread as a whole. One line of input is one script (line breaks sent as \1).
+HOST_LUA = r"""
+local ffi = require("ffi")
+ffi.cdef [[
+  intptr_t SendMessageTimeoutA(void *h, unsigned int msg, uintptr_t w, intptr_t l, unsigned int flags, unsigned int ms, uintptr_t *res);
+  void Sleep(uint32_t ms);
+  uint64_t GetTickCount64(void);
+]]
+local user32, k32, res = ffi.load("user32"), ffi.C, ffi.new("uintptr_t[1]")
+local hwnd, tag, gone, raw
+local function ready() return user32.SendMessageTimeoutA(hwnd, 0, 0, 0, 2, 150, res) ~= 0 end
+
+-- in front of every question to Resolve: waits while its main thread is busy. After a long wait the comp may be another
+-- one: then this script is over, every further question in it fails
+local function stop() gone = true error("gone", 0) end
+local function calm()
+  if gone then stop() end
+  if ready() then return end
+  local t = k32.GetTickCount64()
+  repeat
+    k32.Sleep(5)
+    if k32.GetTickCount64() - t > 15000 then stop() end
+  until ready()
+  if k32.GetTickCount64() - t > 300 then
+    k32.Sleep(500)
+    if not ready() then stop() end
+    local ok, c = pcall(function() return tostring(raw:GetCurrentComp()) end)
+    if not ok or tag == "" or not c:find("0x" .. tag, 1, true) then stop() end
+  end
+end
+
+local inner = setmetatable({}, {__mode = "k"})
+local function bare(v) return inner[v] or v end
+local live
+local function pass(fn, ...)
+  local a, n = {...}, select("#", ...)
+  for i = 1, n do if a[i] ~= nil then a[i] = bare(a[i]) end end
+  calm()
+  local r = {fn(unpack(a, 1, n))}
+  local m = table.maxn(r)
+  for i = 1, m do r[i] = live(r[i]) end
+  return unpack(r, 1, m)
+end
+local O = {
+  __index = function(o, k) calm() return live(inner[o][k]) end,
+  __newindex = function(o, k, v) calm() inner[o][k] = bare(v) end,
+  __call = function(o, ...) return pass(inner[o], ...) end,
+  __tostring = function(o) return tostring(inner[o]) end,
+}
+live = function(v)
+  local t = type(v)
+  if t == "userdata" then local o = setmetatable({}, O) inner[o] = v return o end
+  if t == "function" then return function(...) return pass(v, ...) end end
+  if t == "table" then for k, x in pairs(v) do if type(x) == "userdata" then v[k] = live(x) end end end
+  return v
+end
+
+local function connect()
+  calm()
+  local r = bmd.scriptapp("Resolve")
+  calm()
+  raw = r and r:Fusion()
+end
+collectgarbage("stop")
+for line in io.lines() do
+  local code
+  tag, hwnd, code = line:match("^(%x*) (%d+) (.*)$")
+  if code then hwnd = ffi.cast("void *", tonumber(hwnd)) end
+  local fn = code and loadstring((code:gsub("\1", "\n")))
+  if fn then
+    gone = false
+    local comp
+    local ok = pcall(function()
+      if not raw then connect() end
+      comp = live(raw):GetCurrentComp()
+    end)
+    if not ok and not gone then
+      ok = pcall(function() connect() comp = live(raw):GetCurrentComp() end)
+    end
+    -- another comp than the one the script was written for: the same as none
+    if not ok or (comp and tag ~= "" and not tostring(comp):find("0x" .. tag, 1, true)) then comp = nil end
+    setfenv(fn, setmetatable({comp = comp or false, fu = live(raw), print = function() end}, {__index = _G}))
+    pcall(fn)
+    fn, comp = nil, nil
+    -- letting go of Resolve's objects is a message to it too: only at a calm moment, else after the next script
+    if ready() then collectgarbage("collect") collectgarbage("stop") end
+  end
+end
+"""
+HOST_FILE = os.path.join(TMP, "vizion1y_kf_host_%d.txt" % os.getpid())
+HOST = {"p": None, "t": 0.0}
+
+
+def fuscript_exe():
+    # next to the Resolve.exe that runs, or above the Python this worker runs in
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.windll.kernel32
+    dirs = []
+    h = k.OpenProcess(0x1000, False, int(_win.get("pid") or 0))
+    if h:
+        buf = ctypes.create_unicode_buffer(1024)
+        n = wintypes.DWORD(1024)
+        if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
+            dirs.append(os.path.dirname(buf.value))
+        k.CloseHandle(h)
+    dirs.append(os.path.dirname(os.path.dirname(sys.executable)))
+    for d in dirs:
+        f = os.path.join(d, "fuscript.exe")
+        if os.path.isfile(f):
+            return f
+    return None
+
+
+def host_run(tag, lua):
+    import subprocess
+    p = HOST["p"]
+    if p is None or p.poll() is not None:
+        if now() - HOST["t"] < 2.0:
+            raise Hold()          # it does not stay up: not started again and again
+        HOST["t"] = now()
+        exe = fuscript_exe()
+        if exe is None:
+            raise RuntimeError("fuscript.exe not found")
+        with open(HOST_FILE, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(HOST_LUA)
+        p = HOST["p"] = subprocess.Popen([exe, "-l", "lua", HOST_FILE], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL, creationflags=0x08000000)
+        log.info("script helper started, pid %d", p.pid)
+    try:
+        p.stdin.write((tag + " %d " % (_win.get("hwnd") or 0) + lua.replace("\r", "").replace("\n", "\1") + "\n").encode("utf-8"))
+        p.stdin.flush()
+    except OSError:
+        HOST["p"] = None
+        raise Hold()
+
+
+def lua_send(c, lua, f=None, tok=0):
+    """runs a script on the comp, in the helper; the only place that does. Raises Hold when Fusion has to be left alone"""
+    if now() - GATE["ok"] > (0.1 if S.playing else 0.01):
+        gate(_win.get("hwnd"), edit=True)     # the caller has looked for dialogs
+    host_run(S.comp_tag or "", lua_guard(lua, f, tok))
+
+
+def is_dead(lines):
+    # the answer of a script whose comp was gone
+    if lines and lines[0] == "#dead":
+        comp_gone("a script found it closed or changed")
+        raise Hold()
+
+
 def lua_request(c, job, body):
+    _lua_tok[0] += 1
+    tok = _lua_tok[0]
+    f = lua_file(job)
+    try:
+        os.remove(f)
+    except Exception:
+        pass
+    lua_send(c, LUA_HEAD + body + LUA_TAIL % (tok, f, f, f, f), f, tok)
+    return tok
+
+
+def lua_inside(c, job, body):
+    # the one script that has to run inside Resolve itself: the button text, once per start. It does not use the comp.
     _lua_tok[0] += 1
     tok = _lua_tok[0]
     f = lua_file(job)
@@ -369,6 +795,7 @@ def lua_collect(job, tok):
     except Exception:
         return None
     if len(ls) > 1 and ls[-1] == "#token\t%d" % tok:
+        is_dead(ls)
         try:
             S.cost[job] = float(ls[-2].split("\t")[1])
         except Exception:
@@ -378,7 +805,15 @@ def lua_collect(job, tok):
 
 
 def lua_wait(c, job, body, timeout=5.0):
-    tok = lua_request(c, job, body)
+    t0 = now()
+    while True:      # part of an edit: wait for Resolve instead of giving up half-way
+        try:
+            tok = lua_request(c, job, body)
+            break
+        except Hold:
+            if S.comp is None or now() - t0 > timeout:
+                raise RuntimeError("the comp was closed" if S.comp is None else "Resolve is busy")
+            time.sleep(0.02)
     t0 = now()
     while now() - t0 < timeout:
         r = lua_collect(job, tok)
@@ -482,7 +917,11 @@ def scan_ask(c, t):
     if r["step"] == "diff":
         head += "local old = {%s}\n" % ",".join(json.dumps(ln.split("\t")[1], ensure_ascii=False) for ln in S.scan_o)
     body = {"diff": SCAN_DIFF_LUA, "tools": SCAN_TOOLS_LUA, "curves": SCAN_CURVES_LUA}[r["step"]]
-    S.scan_wait = (lua_request(c, "scan", head + body), t)
+    try:
+        S.scan_wait = (lua_request(c, "scan", head + body), t)
+    except Hold:
+        S.count_sig = None       # not asked: read everything again
+        raise
 
 
 def scan_tick(c, t):
@@ -699,6 +1138,9 @@ def spare_tick(c, m, t):
     S.spare_done.add(S.comp_name)
     try:
         S.spare_wait = (lua_request(c, "spare", SPARE_LUA), t)
+    except Hold:
+        S.spare_done.discard(S.comp_name)
+        raise
     except Exception:
         pass
 
@@ -760,7 +1202,11 @@ def tl_sweep(c, t, send):
     # all tools, a slice per tick
     S.t_tl = t
     S.tl_run = {"from": 1, "acc": [], "n": None, "send": send, "ms": 0.0}
-    S.tl_wait = (lua_request(c, "tl", tl_script()), t, "sweep")
+    try:
+        S.tl_wait = (lua_request(c, "tl", tl_script()), t, "sweep")
+    except Hold:
+        S.tl_now = True
+        raise
 
 
 def tl_tick(c, m, t, res):
@@ -880,6 +1326,14 @@ def add_mod_rows(rows, sname, label, via, iid, iname, mod_regid, paths):
 
 
 def scan_from(c, lines):
+    try:
+        scan_apply(c, lines)
+    except Hold:
+        S.count_sig = None; S.scan_o = []; S.scan_s = []
+        raise
+
+
+def scan_apply(c, lines):
     order, regids, tools, splines, shown, paths = {}, {}, {}, [], [], {}
     sname = None
     for ln in lines:
@@ -948,7 +1402,11 @@ def kids_ask(c, t, run):
     head = "local groups, from, budget, names = {%s}, %d, %d, %s\n" % (
         ",".join(json.dumps(n, ensure_ascii=False) for n in run["groups"]), run["from"], SLICE_MS, "true" if run["full"] else "false")
     S.kids_run = run
-    S.kids_wait = (lua_request(c, "kids", head + KIDS_LUA), t)
+    try:
+        S.kids_wait = (lua_request(c, "kids", head + KIDS_LUA), t)
+    except Hold:
+        S.kids_due = True
+        raise
 
 
 def kids_tick(c, t, res):
@@ -1197,8 +1655,9 @@ def keys_tick(c, t, res):
                                                    ",".join(json.dumps(n) for n in real))
             try:
                 S.keys_wait = (lua_request(c, "keys", body), names, t, S.kgen)
-            except Exception:
-                pass
+            except (Exception, Hold):
+                for n in names:
+                    S.keys_want.setdefault(n, True)
 
 
 # ---------------- flags (Linear / StepIn ...) via Lua, written to a file ----------------
@@ -1235,10 +1694,10 @@ def request_flags(c):
         'local f = io.open("%s.tmp", "w") if f then f:write(table.concat(out, "\\n")) f:close() os.remove("%s") os.rename("%s.tmp", "%s") end'
     ) % (lua_paths, lua_names, tok, FLAGS_FILE, FLAGS_FILE, FLAGS_FILE, FLAGS_FILE)
     try:
-        c.Execute(lua)
+        lua_send(c, lua, FLAGS_FILE, tok)
         S.flags_wait = (tok, names, now())
-    except Exception:
-        pass
+    except (Exception, Hold):
+        S.flags_pending |= set(names)
 
 
 def collect_flags(res):
@@ -1255,6 +1714,7 @@ def collect_flags(res):
             S.flags_wait = None   # give up, retry later
             S.flags_pending |= set(names)
         return
+    is_dead(lines)
     S.flags_wait = None
     got = {}
     for ln in lines[:-1]:
@@ -1355,14 +1815,17 @@ def read_inputs_slice(c, names, all_tools, at):
         os.remove(INPUTS_FILE)   # never read an answer left over from an earlier run
     except Exception:
         pass
-    c.Execute(lua)
+    lua_send(c, lua, INPUTS_FILE, tok)
     t0 = now()
     while now() - t0 < 3.0:
         try:
             with open(INPUTS_FILE, "r", encoding="utf-8", errors="replace") as f:
                 ls = f.read().split("\n")
             if ls and ls[-1] == "#token\t%d" % tok:
+                is_dead(ls)
                 return ls[:-1]
+        except Hold:
+            raise RuntimeError("the comp was closed")
         except Exception:
             pass
         time.sleep(0.003)
@@ -1563,26 +2026,50 @@ def keyframes_view(c):
     return v
 
 
-def dock_info(c, mypids):
+def dock_window(mypids):
+    # the part of dock_info that asks only Windows
     import ctypes
     from ctypes import wintypes
     u = ctypes.windll.user32
-    r = {"visible": False}
-    PANEL_PIDS.update(mypids or [])
     h = resolve_window()
     if not h:
+        return None
+    PANEL_PIDS.update(mypids or [])
+    fg = u.GetForegroundWindow()
+    pid = wintypes.DWORD()
+    u.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+    return {"fg": pid.value == _win["pid"] or pid.value in (mypids or []), "minimized": bool(u.IsIconic(h)), "rh": int(h), "rpid": _win.get("pid")}
+
+
+_dock_last = {}
+
+
+def dock_held(mypids):
+    # Fusion is left alone for a moment (see gate): the panel stays where it was
+    w = dock_window(mypids)
+    return dict(_dock_last or {"visible": False}, **w) if w else {"visible": False}
+
+
+def dock_info(c, mypids):
+    global _dock_last
+    r = dock_look(c, mypids)
+    _dock_last = r
+    return r
+
+
+def dock_look(c, mypids):
+    import ctypes
+    u = ctypes.windll.user32
+    r = {"visible": False}
+    w = dock_window(mypids)
+    if not w:
         return r
+    h = w["rh"]
     try:
         r["visible"] = bool(c.IsViewShowing("Keyframes"))
     except Exception:
         r["visible"] = False
-    fg = u.GetForegroundWindow()
-    pid = wintypes.DWORD()
-    u.GetWindowThreadProcessId(fg, ctypes.byref(pid))
-    r["fg"] = pid.value == _win["pid"] or pid.value in (mypids or [])
-    r["minimized"] = bool(u.IsIconic(h))
-    r["rh"] = int(h)
-    r["rpid"] = _win.get("pid")
+    r.update(w)
     try:
         r["page"] = resolve.GetCurrentPage()
     except Exception:
@@ -1668,6 +2155,22 @@ class LastInput(object):
         return cur[2] != was[2] or (cur[0] != was[0] and (cur[1] == was[1] or self.pressed()))
 
 
+def watch_held(down):
+    # the watcher's questions wait too: returns None when it may ask, otherwise since when it had to wait. While the
+    # mouse button is down nothing is being closed, and a layout that is being dragged can keep Resolve busy: only a
+    # running hold counts then
+    held = False
+    if down:
+        held = now() < GATE["until"]
+    else:
+        try:
+            gate(_win.get("hwnd"))
+        except Hold:
+            held = True
+    DW["held"] = (DW.get("held") or now()) if held else None
+    return DW["held"]
+
+
 def dock_watch(gen):
     import ctypes
     u = ctypes.windll.user32
@@ -1699,13 +2202,20 @@ def dock_watch(gen):
                     time.sleep(0.01)   # nothing is asked of Resolve here
                     continue
                 t_ask = t
+                if watch_held(False):
+                    time.sleep(0.02)
+                    continue
                 was = shown
                 try:
                     if r2 is None:
-                        r2 = dvr.scriptapp("Resolve")
+                        r2 = live(dvr.scriptapp("Resolve"))
                     c2 = r2.Fusion().CurrentComp if r2 else None
                     shown = bool(c2 is not None and c2.IsViewShowing("Keyframes") and r2.GetCurrentPage() == "fusion"
                                  and not u.IsIconic(_win.get("hwnd") or 0))
+                except Hold:
+                    shown = was
+                    time.sleep(0.01)
+                    continue
                 except Exception:
                     r2 = c2 = v = None
                     shown = False
@@ -1724,9 +2234,15 @@ def dock_watch(gen):
                     time.sleep(0.025)   # nothing is asked of Resolve here
                     continue
                 t_ask = t
+                since = watch_held(mouse_down())
+                if since:
+                    if now() - since > 0.3:
+                        v = None          # another comp may come: look its view up again
+                    time.sleep(0.02)
+                    continue
             try:
                 if r2 is None:
-                    r2 = dvr.scriptapp("Resolve")
+                    r2 = live(dvr.scriptapp("Resolve"))
                 if v is None or t - t_ref > 0.5:
                     # the comp / view objects and the scaling can change: check twice a second. The view list is
                     # read again only for another comp or every 5 s (its table is never freed, see _kview)
@@ -1760,6 +2276,8 @@ def dock_watch(gen):
                         last_down = down
                         out({"id": None, "ev": "rect", "down": down,
                              "rect": {"x": rect[0], "y": rect[1], "w": rect[2], "h": rect[3]}})
+            except Hold:
+                pass
             except Exception:
                 r2 = c2 = v = None
                 time.sleep(0.5)
@@ -2027,7 +2545,7 @@ def button_tick(c, r):
                 pass
             with open(BUTTON_MARK, "w", encoding="utf-8") as fh:
                 fh.write(v)
-            b["tok"] = lua_request(c, "button", "local HWND = %d\nlocal JOB = [==[%s]==]\n" % (int(r["rh"]), BUTTON_JOB) + BUTTON_LUA)
+            b["tok"] = lua_inside(c, "button", "local HWND = %d\nlocal JOB = [==[%s]==]\n" % (int(r["rh"]), BUTTON_JOB) + BUTTON_LUA)
             b["t"] = t
             b["state"] = "ask"
         elif b["state"] == "ask":
@@ -2150,6 +2668,7 @@ def tick(m, res):
         S.t_idle = t
     # while Fusion plays every call into it waits for its busy thread (5-50 ms): the comp and its name can't change
     # without playback stopping, so check them once a second then, and keep the tick to the calls the playhead needs
+    gate(resolve_window())
     if (S.playing or idle) and S.comp is not None and t - S.t_comp < 1.0:
         c = S.comp
     else:
@@ -2161,8 +2680,12 @@ def tick(m, res):
         return
     if S.force:
         idle = slow = res["idle"] = False      # another comp
-    res["comp"] = S.comp_name
     res["time"] = c.CurrentTime
+    if res["time"] is None:       # a comp that is gone answers nothing
+        del res["time"]
+        comp_gone("no time")
+        raise Hold()
+    res["comp"] = S.comp_name
     if res["time"] != S.time:
         S.time = res["time"]; S.t_change = t
     try:
@@ -2245,6 +2768,8 @@ def tick(m, res):
             k = S.rr_index % len(others)
             refresh_keys(others[k:k + 8], res)
             S.rr_index = k + 8
+    if S.force or t - S.t_slow > 1.0:
+        lua_errors()
     if S.force or t - S.t_slow > (5.0 if idle else 1.0):
         S.t_slow = t
         try:
@@ -3232,7 +3757,11 @@ def handle(m):
     cmd = m.get("cmd")
     res = {}
     if cmd == "tick":
-        tick(m, res)
+        try:
+            tick(m, res)
+        except Hold:      # what was read so far still goes out; the panel keeps showing the rest as it is
+            res["hold"] = True
+            res["due"] = True
         return res
     if cmd in EDIT_CMDS or cmd in ("undo", "redo", "resync"):
         S.kgen += 1   # a keys pass already asked for may read the curves from before this
@@ -3325,20 +3854,31 @@ def handle(m):
         return {"done": True, "moved": True}
     if cmd in EDIT_CMDS:
         _item["t"] = 0.0   # edits look at the current clip now, not at the 0.5 s cached one
-    c = get_comp()
+    if cmd == "dockwatch":      # the watcher finds the comp itself
+        set_dock_watch(bool(m.get("on")), bool(m.get("wait")))
+        return {}
+    if cmd == "dock":
+        try:
+            gate(resolve_window())
+            c = get_comp()
+            if c is None:
+                raise RuntimeError("no current comp")
+            r = dock_info(c, m.get("pids"))
+            button_tick(c, r)
+            return r
+        except Hold:
+            return dock_held(m.get("pids"))
+    c = comp_now(edit=True)
     if c is None:
         raise RuntimeError("no current comp")
+    _mode.edit = True      # from here on it waits for Resolve; the main loop ends it
     # edits carry the comp they were made in: curve names repeat across comps, so never write into another one
     if cmd in EDIT_CMDS and (not m.get("comp") or m.get("comp") != S.comp_name):
         raise RuntimeError("the comp changed, edit not applied")
     if cmd == "showview":
         # open / close one of Fusion's own views (Keyframes, Spline, ...)
-        c.Execute('comp:DoAction("Fusion_View_Show", {view = "%s", show = %s})' % (str(m["view"]).replace('"', ""), "true" if m.get("show") else "false"))
+        lua_send(c, 'comp:DoAction("Fusion_View_Show", {view = "%s", show = %s})' % (str(m["view"]).replace('"', ""), "true" if m.get("show") else "false"))
         return {"done": True}
-    if cmd == "dock":
-        r = dock_info(c, m.get("pids"))
-        button_tick(c, r)
-        return r
     if cmd == "setkeys":
         # Fusion's undo does not restore scripted replace/delete cleanly, so the panel keeps its own
         # undo history; EndUndo(False) keeps the change but leaves no broken entry in Fusion's stack
@@ -3470,9 +4010,6 @@ def handle(m):
         S.conn.pop(m["old"], None)
         S.gen.pop(m["old"], None)
         return {"name": new}
-    if cmd == "dockwatch":
-        set_dock_watch(bool(m.get("on")), bool(m.get("wait")))
-        return {}
     if cmd == "select":
         t = c.FindTool(m["tool"])
         if t is not None:
@@ -3496,7 +4033,8 @@ for line in sys.stdin:
         if not isinstance(r, dict):
             r = {"value": r}
         r["ok"] = True
-    except Exception as e:
+    except (Exception, Hold) as e:
+        e = e if isinstance(e, Exception) else RuntimeError("Resolve is busy")
         r = {"ok": False, "err": str(e)}
         key = (m.get("cmd"), str(e))
         nlog = _logged.get(key)
@@ -3510,6 +4048,7 @@ for line in sys.stdin:
             _logged[key] = [now(), 0]
         else:
             nlog[1] += 1
+    _mode.edit = _mode.gone = False
     r["id"] = m.get("id")
     r["pyms"] = (now() - t0) * 1000.0
     out(r)
