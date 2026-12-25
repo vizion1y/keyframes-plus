@@ -467,7 +467,7 @@ ipcMain.handle('kf:resize', (_e, dir) => {
 // ---------------- menus and popups ----------------
 // The view would cut them off, so the page draws them in a window of their own. It covers the display the panel is on;
 // 'kf:pop' tells the page where the panel sits in it. Clicks pass through wherever no menu is.
-let popWhere = '', popAt = '', capRects = [], capDrag = false, popIgnore = true;
+let popWhere = '', popAt = '', capRects = [], capDrag = false, popIgnore = true, popLow = false;
 function placePop() {
     if (!pop || pop.isDestroyed()) return;
     const on = shown();
@@ -483,7 +483,7 @@ function placePop() {
 ipcMain.handle('kf:capture', (_e, rects, drag) => {
     const was = capRects.length;
     capRects = Array.isArray(rects) ? rects : []; capDrag = !!drag;
-    if (capRects.length && !was && popH) W.raise(popH);
+    if (capRects.length && (!was || popLow) && popH) { W.raise(popH); popLow = false; }
     popMouse();
 });
 function popMouse() {
@@ -506,7 +506,7 @@ ipcMain.handle('kf:popFocus', (_e, on) => {
         // one would come up in the middle of the click that closed the settings, and Resolve would drop that click
         W.above(popH, W.foreground());
         pop.setFocusable(false);
-        W.above(popH, rmain);
+        W.above(popH, floating() ? hwnd : rmain); popLow = true;
     } else { focusHold = Date.now() + 500; pop.setFocusable(true); pop.focus(); pop.webContents.focus(); }
     pop.setSkipTaskbar(true);
 });
@@ -514,7 +514,7 @@ ipcMain.handle('kf:popFocus', (_e, on) => {
 // ---------------- keyboard ----------------
 // Inside the view the panel is a part of Resolve's window, so Windows never tells it that it was activated or left. It
 // takes the keyboard on a click, and gives it back on a click anywhere else in Resolve. 'kf:focused' tells the page.
-let hasFocus = false, focusHold = 0, busy = false, hoverFocus = false, down = false, anyDown = false;
+let hasFocus = false, focusHold = 0, leftAt = 0, busy = false, hoverFocus = false, down = false, anyDown = false;
 const inPanel = () => floating() ? !!win && win.isFocused() : !!host && W.foreground() === rmain && W.has(hwnd, W.focused());
 function takeFocus(always) {
     if (!win) return;
@@ -551,7 +551,14 @@ function watchFocus() {
         const x = W.under();
         if (x && !W.has(hwnd, x) && !(popH && W.has(popH, x))) releaseFocus();
     }
-    const f = mine || !!p || Date.now() < focusHold;
+    let f = mine || !!p || Date.now() < focusHold;
+    // a click on the panel while the settings have the keyboard: it goes from one window to the other by way of Resolve.
+    // That is not leaving the panel, or a menu that the same click opened would close again
+    if (f) leftAt = 0;
+    else if (hasFocus) {
+        const r = W.rect(floating() ? hwnd : host), c = screen.dipToScreenPoint(screen.getCursorScreenPoint());
+        if (r && c.x >= r.left && c.x < r.right && c.y >= r.top && c.y < r.bottom) { leftAt = leftAt || Date.now(); f = Date.now() - leftAt < 150; }
+    }
     if (p) focusHold = 0;
     if (f !== hasFocus) { hasFocus = f; send('kf:focused', f); }
 }
