@@ -2620,6 +2620,7 @@ local setGeometry = fn(GUI, "?setGeometry@QWindow@@QEAAXAEBVQRect@@@Z", "void(*)
 local geometry = fn(GUI, "?geometry@QWindow@@QEBA?AVQRect@@XZ", "void*(*)(const void*, int*)")
 local widgetOf = fn(WIDGETS, "?find@QWidget@@SAPEAV1@_K@Z", "void*(*)(uintptr_t)")
 local windowRect = fn(USER, "GetWindowRect", "int(*)(uintptr_t, int*)")
+local movePos = fn(USER, "SetWindowPos", "int(*)(uintptr_t, uintptr_t, int, int, int, int, unsigned)")
 local appTest = fn(CORE, "?testAttribute@QCoreApplication@@SA_NW4ApplicationAttribute@Qt@@@Z", "bool(*)(int)")
 local appSet = fn(CORE, "?setAttribute@QCoreApplication@@SAXW4ApplicationAttribute@Qt@@_N@Z", "void(*)(int, bool)")
 local getLong = fn(USER, "GetWindowLongPtrW", "intptr_t(*)(uintptr_t, int)")
@@ -2752,28 +2753,39 @@ local function find()
 end
 
 -- Qt works out a view's place from the widgets around it at that moment; when one of those moves afterwards, a view with
--- a handle of its own stays behind. Is it where its widget is? If not it is put there.
+-- a handle of its own stays behind. Is it where its widget is? If not it is put there. A hidden one goes where Qt thinks
+-- it is: minimizing and restoring Resolve shifts the hidden ones, and Qt doesn't notice.
 local tried = {}
 local function settle(h)
   local w = widgetOf(h)
-  if w == nil or not isVisible(w) then return 0 end
+  if w == nil then return 0 end
   local win = handleOf(w)
   if win == nil then return 0 end
-  toGlobal(w, spot, zero) toGlobal(windowOf(w), base, zero)
+  toGlobal(windowOf(w), base, zero)
+  if not isVisible(w) then
+    geometry(win, is)
+    if windowRect(h, rc) == 0 or rc[2] - rc[0] ~= is[2] - is[0] + 1 then return 0 end
+    if rc[0] == is[0] + base[0] and rc[1] == is[1] + base[1] then return 0 end
+    movePos(h, 0, is[0], is[1], 0, 0, 0x15)                 -- NOSIZE, NOZORDER, NOACTIVATE
+    return 5
+  end
+  toGlobal(w, spot, zero)
   local r = ffi.cast(intpp, ffi.cast(charp, w) + 40)[0]
   box[0], box[1] = spot[0] - base[0], spot[1] - base[1]
   box[2], box[3] = box[0] + r[7] - r[5], box[1] + r[8] - r[6]
   geometry(win, is)
-  local right = is[0] == box[0] and is[1] == box[1] and is[2] == box[2] and is[3] == box[3]
-  if right and windowRect(h, rc) ~= 0 and rc[2] - rc[0] == box[2] - box[0] + 1 then right = rc[0] == spot[0] and rc[1] == spot[1] end
-  if right then tried[h] = nil return 1 end
+  local known = is[0] == box[0] and is[1] == box[1] and is[2] == box[2] and is[3] == box[3]
+  -- the real window: Qt can think it is right when it isn't. (Only compared when a Qt pixel is a screen pixel.)
+  local real = windowRect(h, rc) == 0 or rc[2] - rc[0] ~= is[2] - is[0] + 1 or (rc[0] == spot[0] and rc[1] == spot[1])
+  if known and real then tried[h] = nil return 1 end
   local place = box[0] .. " " .. box[1] .. " " .. box[2] .. " " .. box[3]
   local t = tried[h]
   if not t or t.place ~= place then t = { place = place, n = 0 } tried[h] = t end
   t.n = t.n + 1
   if t.n > 5 then return 3 end                               -- it doesn't take it: no endless tries
-  setGeometry(win, box)
-  return 2
+  if not known then setGeometry(win, box) return 2 end
+  movePos(h, 0, box[0], box[1], 0, 0, 0x15)                 -- NOSIZE, NOZORDER, NOACTIVATE
+  return 4
 end
 
 local page = ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04)      -- first byte: ask() is running; at 8: what was asked for
@@ -2797,7 +2809,7 @@ end
 
 -- in front of the main window's procedure: our message with wParam 0 is answered with a number (is it here?), with 1
 -- ask() looks for the views and answers with the visible one, with 2, 3, ... it goes through all views of that look (0 =
--- no more), with PLACE + a view it checks that view's place (1 = right, 2 = put right). Every other message goes on untouched.
+-- no more), with PLACE + a view it checks that view's place (0 and 1 = right, 3 = can't, others = put right). Every other message goes on untouched.
 local L = ffi.cast(voidp, ffi.cast("uintptr_t", state))
 local settop, pushvalue = address(LUA, "lua_settop"), address(LUA, "lua_pushvalue")
 local pcallAt, tointeger = address(LUA, "lua_pcall"), address(LUA, "lua_tointeger")

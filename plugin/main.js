@@ -36,9 +36,12 @@ app.on('second-instance', async (_e, argv) => {
     const r = await askT('dock', { pids: [process.pid], light: true }, 3000);
     if (r.ok && !r.visible) await ask('showview', { view: 'Keyframes', show: true });
 });
+// what went wrong, for bug reports
+let notes = 0;
+function note(t) { if (notes++ < 100) try { fs.appendFileSync(path.join(app.getPath('userData'), 'inside.log'), new Date().toISOString() + ' ' + t + '\n'); } catch (e) {} }
 // the way without the panel inside the view: the same start options, the older main file
 function fallBack(why) {
-    try { fs.appendFileSync(path.join(app.getPath('userData'), 'inside.log'), new Date().toISOString() + ' on top of the view instead: ' + why + '\n'); } catch (e) {}
+    note('on top of the view instead: ' + why);
     leaveView();
     const over = path.join(__dirname, 'main-overlay.js'), args = process.argv.slice(1);
     const i = args.findIndex((a) => !a.startsWith('--') && [__dirname, __filename].includes(path.resolve(a)));
@@ -281,7 +284,17 @@ function settleView(now) {
     if (!helper || settling || now < settleAt) return;
     settling = true;
     settleAt = now + (now - shownAt < 1500 ? 0 : idleFor(3000) ? 1000 : 200);
-    W.call(rmain, msg, 0x100000000n + host, 1000).finally(() => { settling = false; });
+    W.call(rmain, msg, 0x100000000n + host, 1000).then((r) => { if (r > 1n) note('the view was out of place: ' + (r === 3n ? 'left there' : 'put right') + ' (' + r + ')'); }).finally(() => { settling = false; });
+}
+// the hidden views, after Resolve's window was minimized or got another place or size: so they come up in the right place
+let frame = '', frameAt = 0;
+function settleHidden(now) {
+    if (!helper) return;
+    const r = W.minimized(rmain) ? null : W.rect(rmain), k = r ? [r.left, r.top, r.right, r.bottom].join() : 'minimized';
+    if (k !== frame) { if (frame) frameAt = now + 150; frame = k; }
+    if (!frameAt || !r || now < frameAt) return;
+    frameAt = 0;
+    for (const v of views) if (!W.visible(v)) W.call(rmain, msg, 0x100000000n + v, 1000);
 }
 let seeking = false, seekUntil = 0, seekNext = 0, seekStep = 0;
 async function seek() {
@@ -476,6 +489,7 @@ function watch() {
     try {
         if (win && !win.isDestroyed() && loaded) {
             const now = Date.now();
+            settleHidden(now);
             if (!floating() && !closedUntilHidden) {
                 let on = shown();
                 if (!on) {
