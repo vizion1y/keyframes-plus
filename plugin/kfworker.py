@@ -158,12 +158,18 @@ class S:
     t_slow = 0.0
     t_rr = 0.0
     t_tl = 0.0
+    t_tlvis = 0.0
+    tl_now = False        # the panel wants the bars now, changed or not
     tl_sig = None
     gen = {}              # tool name -> has GlobalIn/GlobalOut (generator extent)
     cats = {}             # RegID -> registry category (Generator, Transform, Mask, ...)
-    reqimg = {}           # RegID -> ids of required image inputs
+    reqimg = {}           # RegID (macros and groups: "RegID#tool name") -> ids of required image inputs
     scan_wait = None      # pending structure read: (token, asked at)
-    tl_wait = None        # pending timeline read: (token, asked at, send even if unchanged)
+    scan = None           # the structure read under way, see scan_start
+    scan_sig = None       # tool / curve count and last names (see META_LUA) of the last structure read
+    scan_o = []           # "O" lines of the last structure read (every tool, in comp order)
+    scan_s = []           # its "S" / "D" / "V" lines (every curve and what it drives)
+    tl_wait = None        # pending timeline read: (token, asked at, "sweep" / "vis")
     conn = {}             # tool name -> (checked at, required image input connected, source tool names)
     warm = None           # Keyframes-mode prewarm of the timeline caches: None = not looked yet, {RegID: tool} = to read, True = done
     warm_wait = None      # pending prewarm pass: (token, asked at)
@@ -176,6 +182,8 @@ class S:
     rr_play = 0
     playing = False
     t_comp = 0.0
+    t_idle = 0.0
+    time = None
     sel = []
     struct_ver = 0
     force = True
@@ -185,10 +193,19 @@ class S:
     kgen = 0              # bumped by every edit / undo: a keys pass asked before it may hold old keys
     meta_wait = None      # pending meta pass (tool counts, range, markers): (token, asked at)
     meta_send = True      # send range + markers with the next meta pass
-    count_adopt = False   # remember the next tool count without rescanning (a rescan is already on its way)
+    t_change = 0.0        # when a tick last had news from Fusion
+    rr_left = 0           # curves off screen still to be read once after the last activity
+    cost = {}             # Lua job -> ms of Fusion's time its last pass took
+    tl = []               # timeline entries last read, in comp order
+    tl_run = None         # timeline sweep under way: {"from", "acc", "n", "send"}
     t_marks = 0.0
     trims = {}            # comp -> trim steps for undo / redo, see trim_sync (kept across comp switches)
     t_trims = 0.0
+    par = None            # tool name -> the group or macro it sits in, None = not read yet
+    kids_wait = None
+    kids_run = None
+    kids_due = False
+    t_kids = 0.0
     paths = {}            # Path modifier Displacement curves (real name -> True): two rows, see add_mod_rows
 
 
@@ -200,11 +217,13 @@ def real_of(n):
 
 
 def reset():
+    S.reqimg = dict((k, v) for k, v in S.reqimg.items() if "#" not in k)   # macros and groups belong to their comp
     S.comp = None; S.comp_name = None; S.tools = []; S.splines = {}; S.sent = {}; S.flags = {}; S.paths = {}; S.renamed = {}
     S.flags_pending = set(); S.flags_wait = None; S.count_sig = None; S.force = True; S.sel = []; S.tl_wait = None; S.gen = {}
     S.warm = None; S.warm_wait = None; S.scan_wait = None; S.sel_wait = None; S.warm_from = 1; S.warm_part = {}
-    S.keys_want = {}; S.keys_force = set(); S.keys_wait = None; S.meta_wait = None; S.meta_send = True; S.count_adopt = False
-    S.spare_wait = None
+    S.keys_want = {}; S.keys_force = set(); S.keys_wait = None; S.meta_wait = None; S.meta_send = True
+    S.par = None; S.kids_wait = None; S.kids_due = False
+    S.spare_wait = None; S.scan = None; S.scan_o = []; S.scan_s = []; S.tl = []; S.tl_run = None; S.cost = {}; S.rr_left = 0; S.tl_sig = None
 
 
 def attr(o, k):
@@ -313,6 +332,7 @@ def lua_file(job):
 
 
 LUA_TAIL = r"""
+out[#out + 1] = "#ms\t" .. math.floor((os.clock() - t0__) * 1000 + 0.5)
 out[#out + 1] = "#token\t%d"
 local f = io.open("%s.tmp", "w")
 if f then f:write(table.concat(out, "\n")) f:close() os.remove("%s") os.rename("%s.tmp", "%s") end
@@ -320,7 +340,11 @@ if f then f:write(table.concat(out, "\n")) f:close() os.remove("%s") os.rename("
 
 LUA_HEAD = r"""
 local out = {}
+local t0__ = os.clock()
 local function esc(v) return (tostring(v == nil and "" or v):gsub("[\t\r\n]", " ")) end
+-- which cache entry holds a tool's required image inputs: one per tool type, but macros and groups each have their own
+local function reqkey(rid, n) if rid == "MacroOperator" or rid == "GroupOperator" then return rid .. "#" .. esc(n) end return rid end
+local function over(ms) return (os.clock() - t0__) * 1000 > ms end
 local function n1(v) if type(v) == "table" then v = v[1] end if v == nil then return "" end return string.format("%.10g", v) end
 local function sortedvals(tbl) local ks = {} for k in pairs(tbl or {}) do ks[#ks + 1] = k end table.sort(ks) local r = {} for _, k in ipairs(ks) do r[#r + 1] = tbl[k] end return r end
 """
@@ -344,8 +368,12 @@ def lua_collect(job, tok):
             ls = fh.read().split("\n")
     except Exception:
         return None
-    if ls and ls[-1] == "#token\t%d" % tok:
-        return ls[:-1]
+    if len(ls) > 1 and ls[-1] == "#token\t%d" % tok:
+        try:
+            S.cost[job] = float(ls[-2].split("\t")[1])
+        except Exception:
+            pass
+        return ls[:-2]
     return None
 
 
@@ -360,13 +388,60 @@ def lua_wait(c, job, body, timeout=5.0):
     return None
 
 
-SCAN_LUA = r"""
-for _, t in ipairs(sortedvals(comp:GetToolList(false))) do
+# The structure is read in slices, because every pass holds up Fusion's own thread (measured: 830 tools = 220 ms in one
+# go, a visible hitch in the viewer). A slice stops at its time budget and says where to go on ("L"). Every slice also
+# reports the tool and curve counts ("N"), so a comp that changes in between is noticed.
+SLICE_MS = 20
+SCAN_N = r"""
+local tl, sl = sortedvals(comp:GetToolList(false)), sortedvals(comp:GetToolList(false, "BezierSpline"))
+out[#out + 1] = "N\t" .. #tl .. "\t" .. #sl .. "\t" .. esc(tl[1] and tl[#tl].Name) .. "\t" .. esc(sl[1] and sl[#sl].Name)
+local function tline(t)
   local a = t:GetAttrs()
   out[#out + 1] = "O\t" .. esc(a.TOOLS_Name) .. "\t" .. esc(a.TOOLS_RegID) .. "\t" .. (a.TOOLB_Visible == false and "0" or "1")
 end
+"""
+
+# every tool, from index `from`
+SCAN_TOOLS_LUA = SCAN_N + r"""
+for i = from, #tl do
+  if i > from and over(budget) then out[#out + 1] = "L\t" .. i break end
+  tline(tl[i])
+end
+"""
+
+# only the tools that came or went since the last read. Fusion lists tools in the order they were made: the ones that
+# stay keep their order and new ones (also ones an undo brings back) go to the end. So a stretch of the list is
+# unchanged when its last name still sits at the same offset, which a binary search finds in a few reads.
+SCAN_DIFF_LUA = SCAN_N + r"""
+local at = {}
+for i, n in ipairs(old) do at[n] = i end
+local a, c = 1, 1
+while c <= #tl do
+  if over(budget) then out[#out + 1] = "F" break end
+  local function same(k) return esc(tl[c + k].Name) == old[a + k] end
+  local n = math.min(#old - a, #tl - c)
+  if n >= 0 and same(0) then
+    local lo, hi = 0, n
+    if same(n) then lo = n end
+    while lo < hi do
+      local mid = math.ceil((lo + hi) / 2)
+      if same(mid) then lo = mid else hi = mid - 1 end
+    end
+    out[#out + 1] = "E\t" .. a .. "\t" .. (a + lo)
+    a, c = a + lo + 1, c + lo + 1
+  else
+    local q = at[esc(tl[c].Name)]
+    if q and q > a then a = q else tline(tl[c]) c = c + 1 end
+  end
+end
+"""
+
+# the curves and what they drive, from index `from`
+SCAN_CURVES_LUA = SCAN_N + r"""
 local function firstout(t) local ol = sortedvals(t:GetOutputList()) return ol[1] end
-for _, s in ipairs(sortedvals(comp:GetToolList(false, "BezierSpline"))) do
+for i = from, #sl do
+  if i > from and over(budget) then out[#out + 1] = "L\t" .. i break end
+  local s = sl[i]
   local sname = s:GetAttrs().TOOLS_Name
   out[#out + 1] = "S\t" .. esc(sname)
   local o = firstout(s)
@@ -390,13 +465,107 @@ for _, s in ipairs(sortedvals(comp:GetToolList(false, "BezierSpline"))) do
 end
 """
 
+
+def scan_start(c, t, diff=False):
+    # diff: only the counts changed, so the tools that stayed are kept from the last read; otherwise read everything
+    # (a rename, an undo, a new comp)
+    S.scan = {"step": "diff" if diff and S.scan_o else "tools", "from": 1, "o": [], "s": [], "sig": None,
+              "tries": (S.scan or {}).get("tries", 0) + 1, "first": not S.scan_o}
+    S.count_sig = "scan"     # set to None meanwhile (an edit, a rename) = out of date again, see scan_tick
+    scan_ask(c, t)
+
+
+def scan_ask(c, t):
+    r = S.scan
+    # the first read of a comp may take a bit longer per slice: there is nothing on screen yet
+    head = "local from, budget = %d, %d\n" % (r["from"], 120 if r["first"] else SLICE_MS)
+    if r["step"] == "diff":
+        head += "local old = {%s}\n" % ",".join(json.dumps(ln.split("\t")[1], ensure_ascii=False) for ln in S.scan_o)
+    body = {"diff": SCAN_DIFF_LUA, "tools": SCAN_TOOLS_LUA, "curves": SCAN_CURVES_LUA}[r["step"]]
+    S.scan_wait = (lua_request(c, "scan", head + body), t)
+
+
+def scan_tick(c, t):
+    """picks up a slice and asks for the next one; True when a new structure is complete"""
+    lines = lua_collect("scan", S.scan_wait[0])
+    r = S.scan
+    if lines is None:
+        if t - S.scan_wait[1] <= 3.0:
+            return False
+        S.scan_wait = None
+        if r["tries"] < 3:
+            scan_start(c, t)
+            return False
+        S.scan = None            # Lua never answers: one read from outside
+        S.count_sig = None
+        S.scan_o = []; S.scan_s = []
+        scan_slow(c)
+        return True
+    S.scan_wait = None
+    more, sig, broken = None, None, False
+    for ln in lines:
+        p = ln.split("\t")
+        if p[0] == "N" and len(p) >= 5:
+            sig = (int(p[1]), int(p[2]), p[3], p[4])
+        elif p[0] == "L":
+            more = int(p[1])
+        elif p[0] == "F":        # too much changed for a quick look
+            broken = True
+        elif p[0] == "E" and len(p) >= 3:
+            r["o"].extend(S.scan_o[int(p[1]) - 1:int(p[2])])
+        elif p[0] == "O":
+            r["o"].append(ln)
+        else:
+            r["s"].append(ln)
+    if broken or sig is None or (r["sig"] is not None and sig != r["sig"]):
+        # the comp changed between two slices: start again (after a few tries take what there is, the next count check
+        # sees the difference)
+        if broken or r["tries"] < 5:
+            scan_start(c, t)
+            return False
+    r["sig"] = r["sig"] or sig
+    if more is not None:
+        r["from"] = more
+        scan_ask(c, t)
+        return False
+    if r["step"] != "curves":
+        # a plain tool was added and nothing else happened: the curves still drive the same controls
+        kept = set(S.scan_o)
+        added = [ln for ln in r["o"] if ln not in kept]
+        plain = (r["step"] == "diff" and S.scan_sig is not None and sig[1] == S.scan_sig[1] and sig[3] == S.scan_sig[3]
+                 and len(r["o"]) == len(kept) + len(added) and not any(ln.endswith("\t0") for ln in added))
+        if not plain:
+            r["step"], r["from"] = "curves", 1
+            scan_ask(c, t)
+            return False
+        r["s"] = S.scan_s
+    S.scan = None
+    S.scan_sig = r["sig"]
+    if S.count_sig == "scan":
+        S.count_sig = r["sig"]
+    new = r["o"] != S.scan_o or r["s"] != S.scan_s
+    S.scan_o, S.scan_s = r["o"], r["s"]
+    if new:      # a macro or group that is gone: another one can get its name
+        names = set(ln.split("\t")[1] for ln in S.scan_o)
+        S.reqimg = dict((k, v) for k, v in S.reqimg.items() if "#" not in k or k.split("#", 1)[1] in names)
+    scan_from(c, S.scan_o + S.scan_s)
+    return new
+
+
 TL_LUA = r"""
 -- req (required image inputs per tool type) and gens (generator per tool) are cached by the worker and
 -- injected above this script: reading an input list is by far the most expensive call
-for _, t in ipairs(sortedvals(comp:GetToolList(false))) do
+-- names: only these tools (the rows on screen); otherwise all, from index `from` until the time budget is used up
+local list = {}
+if names then for _, n in ipairs(names) do list[#list + 1] = comp:FindTool(n) end
+else list = sortedvals(comp:GetToolList(false)) out[#out + 1] = "N\t" .. #list end
+for i = from, #list do
+  if i > from and over(budget) then out[#out + 1] = "L\t" .. i break end
+  local t = list[i]
   local a = t:GetAttrs()
   if a.TOOLB_Visible ~= false then
     local rid = a.TOOLS_RegID
+    local key = reqkey(rid, a.TOOLS_Name)
     local gen = gens[a.TOOLS_Name]
     if gen == nil then gen = t.GlobalOut ~= nil out[#out + 1] = "G\t" .. esc(a.TOOLS_Name) .. "\t" .. (gen and "1" or "0") end
     local tile = "-"
@@ -404,16 +573,16 @@ for _, t in ipairs(sortedvals(comp:GetToolList(false))) do
     if type(tc) == "table" and tc.R then tile = n1(tc.R) .. "," .. n1(tc.G) .. "," .. n1(tc.B) end
     local conn, srcs = "-", {}
     if not gen then
-      if not req[rid] then
-        req[rid] = {}
+      if not req[key] then
+        req[key] = {}
         for _, i in ipairs(sortedvals(t:GetInputList())) do
           local ia = i:GetAttrs()
-          if ia.INPS_DataType == "Image" and ia.INPB_Required then req[rid][#req[rid] + 1] = ia.INPS_ID end
+          if ia.INPS_DataType == "Image" and ia.INPB_Required then req[key][#req[key] + 1] = ia.INPS_ID end
         end
-        out[#out + 1] = "R\t" .. esc(rid) .. "\t" .. table.concat(req[rid], ",")
+        out[#out + 1] = "R\t" .. key .. "\t" .. table.concat(req[key], ",")
       end
       conn = "1"
-      for _, iid in ipairs(req[rid]) do
+      for _, iid in ipairs(req[key]) do
         local inp = t[iid]
         local o = inp and inp:GetConnectedOutput()
         if o then srcs[#srcs + 1] = esc(o:GetTool():GetAttrs().TOOLS_Name) else conn = "0" end
@@ -433,8 +602,7 @@ WARM_LUA = r"""
 -- stutters the viewer): the first passes list the tool types whose input list is not cached yet (and which tools
 -- are generators), going on from tool index `from`; later passes read those lists, going on from the input where
 -- the last pass stopped (one Text+ alone has ~300 inputs, ~130 ms)
-local t0 = os.clock()
-local over = function() return os.clock() - t0 > 0.03 end
+local over = function() return over(30) end
 if from then
   local seen = {}
   local list = sortedvals(comp:GetToolList(false))
@@ -446,7 +614,8 @@ if from then
       local n, rid = a.TOOLS_Name, a.TOOLS_RegID
       local gen = gens[n]
       if gen == nil then gen = t.GlobalOut ~= nil out[#out + 1] = "G\t" .. esc(n) .. "\t" .. (gen and "1" or "0") end
-      if not gen and not req[rid] and not seen[rid] then seen[rid] = true out[#out + 1] = "U\t" .. esc(rid) .. "\t" .. esc(n) end
+      local key = reqkey(rid, n)
+      if not gen and not req[key] and not seen[key] then seen[key] = true out[#out + 1] = "U\t" .. key .. "\t" .. esc(n) end
     end
   end
 else
@@ -570,11 +739,10 @@ def warm_tick(c, m, t, res):
         S.warm = todo
         if not todo and S.warm_from is None:
             S.warm = True
-            if not (m.get("timeline") or m.get("search")) and S.tl_wait is None:
-                S.t_tl = t
-                S.tl_wait = (lua_request(c, "tl", tl_script()), t, True)
+            if not (m.get("timeline") or m.get("search")) and S.tl_wait is None and S.tl_run is None:
+                tl_sweep(c, t, True)
         return
-    if S.warm is True or S.force or m.get("timeline") or m.get("search") or res.get("playing") or S.tl_wait is not None:
+    if S.warm is True or S.force or m.get("timeline") or m.get("search") or res.get("playing") or S.tl_wait is not None or S.tl_run is not None:
         return
     if t - S.t_warm > 0.25:
         S.t_warm = t
@@ -588,13 +756,79 @@ def fnum(x):
         return None
 
 
-def tl_script():
+def tl_sweep(c, t, send):
+    # all tools, a slice per tick
+    S.t_tl = t
+    S.tl_run = {"from": 1, "acc": [], "n": None, "send": send, "ms": 0.0}
+    S.tl_wait = (lua_request(c, "tl", tl_script()), t, "sweep")
+
+
+def tl_tick(c, m, t, res):
+    """timeline bars, always read inside Fusion and picked up by a later tick. The rows on screen are read once a second;
+    the whole comp in slices, less often the longer it takes"""
+    want = m.get("timeline") or m.get("search")
+    if m.get("tlNow") or S.force:
+        S.tl_now = True
+        S.tl_wait = None; S.tl_run = None       # a sweep under way may hold bars from before the edit: read again
+    if S.tl_wait is not None:
+        lines = lua_collect("tl", S.tl_wait[0])
+        if lines is None:
+            if t - S.tl_wait[1] > 3.0:
+                S.tl_wait = None; S.tl_run = None
+            return
+        kind = S.tl_wait[2]
+        S.tl_wait = None
+        got = parse_timeline(lines)
+        n = next((int(ln.split("\t")[1]) for ln in lines if ln.startswith("N\t")), None)
+        more = next((int(ln.split("\t")[1]) for ln in lines if ln.startswith("L\t")), None)
+        run, send = S.tl_run, False
+        if kind == "vis":
+            by = dict((e["name"], e) for e in got)
+            S.tl = [by.get(e["name"], e) for e in S.tl]
+        elif run is not None:
+            run["ms"] += S.cost.get("tl", 0.0)
+            if run["n"] is not None and n != run["n"]:
+                tl_sweep(c, t, run["send"])     # tools came or went between two slices
+                return
+            run["n"] = n
+            run["acc"].extend(got)
+            if more is not None:
+                run["from"] = more
+                S.tl_wait = (lua_request(c, "tl", tl_script()), t, "sweep")
+                return
+            S.tl, send, S.tl_run = run["acc"], run["send"], None
+            S.cost["tl_all"] = run["ms"]
+            S.t_tl = t
+        sig = json.dumps(S.tl)
+        if sig != S.tl_sig or send:
+            S.tl_sig = sig
+            res["tl"] = S.tl
+    if not want or S.tl_wait is not None:
+        return
+    every = max(1.0 if m.get("timeline") else 2.0, min(15.0, S.cost.get("tl_all", 0.0) * 0.015))   # at most ~7 % of Fusion's time
+    if res["idle"]:
+        every = max(every, 10.0)
+    if S.tl_now or t - S.t_tl > every:
+        tl_sweep(c, t, S.tl_now)
+        S.tl_now = False
+    elif every > 1.0 and S.tl and t - S.t_tlvis > (2.0 if res["idle"] else 1.0):
+        names = [n for n in (m.get("rows") or [])][:60]
+        S.t_tlvis = t
+        if names:
+            S.tl_wait = (lua_request(c, "tl", tl_script(names)), t, "vis")
+
+
+def tl_script(names=None):
     # the cached tool-type / generator facts, as Lua tables in front of the timeline script
     def q(x):
         return '"' + str(x).replace('\\', '').replace('"', '') + '"'
     req = ",".join("[%s]={%s}" % (q(r), ",".join(q(i) for i in ids)) for r, ids in S.reqimg.items())
     gens = ",".join("[%s]=%s" % (q(n), "true" if v else "false") for n, v in S.gen.items())
-    return "local req = {%s}\nlocal gens = {%s}\n" % (req, gens) + TL_LUA
+    if names is None:
+        head = "local names, from, budget = nil, %d, %d\n" % (S.tl_run["from"], SLICE_MS if S.tl else 60)
+    else:
+        head = "local names, from, budget = {%s}, 1, %d\n" % (",".join(q(n) for n in names), SLICE_MS)
+    return head + "local req = {%s}\nlocal gens = {%s}\n" % (req, gens) + TL_LUA
 
 
 def parse_timeline(lines):
@@ -622,13 +856,6 @@ def parse_timeline(lines):
                     "gi": fnum(p[6]), "go": fnum(p[7]), "r0": fnum(p[8]), "r1": fnum(p[9]), "e0": fnum(p[10]), "e1": fnum(p[11]),
                     "gen": gen})
     return out
-
-
-def scan(c):
-    lines = lua_wait(c, "scan", SCAN_LUA)
-    if lines is not None:
-        return scan_from(c, lines)
-    return scan_slow(c)
 
 
 def cat_of(rid):
@@ -691,6 +918,76 @@ def scan_from(c, lines):
         if n not in S.splines:
             S.sent.pop(n, None); S.flags.pop(n, None)
     S.flags_pending |= set(n for n in S.splines if n not in S.flags)
+
+
+GROUPS = ("GroupOperator", "MacroOperator")
+# which tools sit in which group or macro, from group `from`; without `names` only how many
+KIDS_LUA = r"""
+for i = from, #groups do
+  if i > from and over(budget) then out[#out + 1] = "L\t" .. i break end
+  local g = comp:FindTool(groups[i])
+  local ks = sortedvals(g and g:GetChildrenList())
+  local r = {"K", esc(groups[i])}
+  if names then for _, k in ipairs(ks) do r[#r + 1] = esc(k.Name) end else r[3] = tostring(#ks) end
+  out[#out + 1] = table.concat(r, "\t")
+end
+"""
+
+
+def group_names():
+    return [x["name"] for x in S.tools if x["regid"] in GROUPS]
+
+
+def par_apply():
+    par = S.par or {}
+    for x in S.tools:
+        x["par"] = par.get(x["name"])
+
+
+def kids_ask(c, t, run):
+    head = "local groups, from, budget, names = {%s}, %d, %d, %s\n" % (
+        ",".join(json.dumps(n, ensure_ascii=False) for n in run["groups"]), run["from"], SLICE_MS, "true" if run["full"] else "false")
+    S.kids_run = run
+    S.kids_wait = (lua_request(c, "kids", head + KIDS_LUA), t)
+
+
+def kids_tick(c, t, res):
+    # read after every new structure. While the panel is in use the number of tools in each group is looked at now and
+    # then: a tool can be dragged into or out of a group without a change in the number of tools of the comp
+    if S.kids_wait is not None:
+        lines = lua_collect("kids", S.kids_wait[0])
+        if lines is None and t - S.kids_wait[1] < 3.0:
+            return
+        S.kids_wait = None
+        run, more = S.kids_run, None
+        for ln in lines or []:
+            p = ln.split("\t")
+            if p[0] == "K":
+                run["got"][p[1]] = p[2:]
+            elif p[0] == "L":
+                more = int(p[1])
+        if more is not None and not S.kids_due:
+            run["from"] = more
+            kids_ask(c, t, run)
+            return
+        if lines is not None and not run["full"]:
+            S.kids_due = S.kids_due or any(str(sum(1 for v in (S.par or {}).values() if v == g)) != k[0] for g, k in run["got"].items())
+        elif S.par is None or (lines is not None and more is None):
+            par = dict((n, g) for g, ks in run["got"].items() for n in ks)
+            if par != S.par:
+                S.par = par
+                par_apply()
+                res["struct"] = S.tools
+    if not S.tools or S.scan_wait is not None:
+        return
+    if S.kids_due or not (res["idle"] or S.playing) and t - S.t_kids > 5.0:
+        S.t_kids = t
+        full, S.kids_due = S.kids_due or S.par is None, False
+        names = group_names()
+        if names:
+            kids_ask(c, t, {"groups": names, "from": 1, "full": full, "got": {}})
+        elif S.par is None:
+            S.par = {}
 
 
 def scan_slow(c):
@@ -765,7 +1062,8 @@ def scan_slow(c):
 
 KEYS_LUA = r"""
 local paths = {%s}
-for _, n in ipairs({%s}) do
+for i, n in ipairs({%s}) do
+  if i > 1 and over(20) then break end   -- the rest is asked for again (long curves take a few ms each)
   local s = comp:FindTool(n)
   if s then
     local k = s:GetKeyFrames() or {}
@@ -816,10 +1114,9 @@ end
 """
 
 META_LUA = r"""
-local nt, ns = 0, 0
-for _ in pairs(comp:GetToolList(false) or {}) do nt = nt + 1 end
-for _ in pairs(comp:GetToolList(false, "BezierSpline") or {}) do ns = ns + 1 end
-out[#out + 1] = "C\t" .. nt .. "\t" .. ns
+-- the last names catch one tool replaced by another between two looks (same count): new tools go to the end of the list
+local tl, sl = sortedvals(comp:GetToolList(false)), sortedvals(comp:GetToolList(false, "BezierSpline"))
+out[#out + 1] = "C\t" .. #tl .. "\t" .. #sl .. "\t" .. esc(tl[1] and tl[#tl].Name) .. "\t" .. esc(sl[1] and sl[#sl].Name)
 local a = comp:GetAttrs() or {}
 out[#out + 1] = "R\t" .. g(a.COMPN_GlobalStart) .. "\t" .. g(a.COMPN_GlobalEnd) .. "\t" .. g(a.COMPN_RenderStart) .. "\t" .. g(a.COMPN_RenderEnd)
 for k, v in pairs(comp:GetMarkers() or {}) do
@@ -869,6 +1166,10 @@ def keys_tick(c, t, res):
                     S.keys_want.setdefault(n, True)
             else:
                 changed = {}
+                read = set(ln.split("\t", 2)[1] for ln in lines if "\t" in ln)
+                for n in names:
+                    if real_of(n) not in read:
+                        S.keys_want.setdefault(n, True)
                 for ln in lines:
                     p = ln.split("\t")
                     if p[0] == "X" and len(p) >= 2 and p[1] in S.splines:
@@ -978,6 +1279,8 @@ _inp_token = [0]
 INPUTS_LUA = r"""
 local want = { %s }
 local all = %s
+local ti, ki = %d, %d   -- go on from this tool / this input
+local t0 = os.clock()
 local list = {}
 if all then
   local tl = comp:GetToolList(false)
@@ -989,14 +1292,18 @@ end
 local skip = { NestControl = true, SeparatorControl = true, SpacerControl = true, LabelControl = true, ButtonControl = true }
 local function esc(v) return (tostring(v or ""):gsub("[\t\r\n]", " ")) end
 local out = {}
-for _, t in ipairs(list) do
+local more
+for n = ti, #list do
+  local t = list[n]
   local ta = t:GetAttrs()
   if ta.TOOLB_Visible ~= false then
-    out[#out + 1] = "T\t" .. esc(ta.TOOLS_Name) .. "\t" .. esc(ta.TOOLS_RegID)
+    local first = n == ti and ki or 1
+    if first == 1 then out[#out + 1] = "T\t" .. esc(ta.TOOLS_Name) .. "\t" .. esc(ta.TOOLS_RegID) end
     local il = t:GetInputList() or {}
     local ks = {} for k in pairs(il) do ks[#ks + 1] = k end table.sort(ks)
-    for _, k in ipairs(ks) do
-      local inp = il[k]
+    for j = first, #ks do
+      if j > first and os.clock() - t0 > 0.03 then more = n .. "\t" .. j break end
+      local inp = il[ks[j]]
       local a = inp:GetAttrs()
       local typ = a.INPS_DataType
       if (typ == "Number" or typ == "Point") and not a.INPB_Passive and (a.INPS_Name or "") ~= "" and not skip[a.INPID_InputControl or ""] then
@@ -1010,7 +1317,9 @@ for _, t in ipairs(list) do
       end
     end
   end
+  if more then break end
 end
+if more then out[#out + 1] = "L\t" .. more end
 out[#out + 1] = "#token\t%d"
 local f = io.open("%s.tmp", "w")
 if f then f:write(table.concat(out, "\n")) f:close() os.remove("%s") os.rename("%s.tmp", "%s") end
@@ -1018,29 +1327,15 @@ if f then f:write(table.concat(out, "\n")) f:close() os.remove("%s") os.rename("
 
 
 def read_inputs(c, names, all_tools):
-    _inp_token[0] += 1
-    tok = _inp_token[0]
-    lua = INPUTS_LUA % (",".join('"%s"' % n.replace('"', '') for n in (names or [])), "true" if all_tools else "false",
-                        tok, INPUTS_FILE, INPUTS_FILE, INPUTS_FILE, INPUTS_FILE)
-    try:
-        os.remove(INPUTS_FILE)   # never read an answer left over from an earlier run
-    except Exception:
-        pass
-    c.Execute(lua)
-    t0 = now()
-    lines = None
-    while now() - t0 < 3.0:
-        try:
-            with open(INPUTS_FILE, "r", encoding="utf-8", errors="replace") as f:
-                ls = f.read().split("\n")
-            if ls and ls[-1] == "#token\t%d" % tok:
-                lines = ls[:-1]
-                break
-        except Exception:
-            pass
-        time.sleep(0.01)
-    if lines is None:
-        raise RuntimeError("reading controls timed out")
+    # in slices of about 30 ms: one Text+ has ~300 inputs, read in one go that held Fusion's thread for ~130 ms
+    lines, at = [], (1, 1)
+    while at is not None:
+        ls = read_inputs_slice(c, names, all_tools, at)
+        at = None
+        if ls and ls[-1].startswith("L\t"):
+            p = ls.pop().split("\t")
+            at = (int(p[1]), int(p[2]))
+        lines += ls
     tools = []
     for ln in lines:
         p = ln.split("\t")
@@ -1049,6 +1344,29 @@ def read_inputs(c, names, all_tools):
         elif p[0] == "I" and len(p) >= 7 and tools:
             tools[-1]["inputs"].append({"id": p[1], "name": p[2], "type": p[3], "cr": p[4], "cn": p[5], "expr": p[6]})
     return tools
+
+
+def read_inputs_slice(c, names, all_tools, at):
+    _inp_token[0] += 1
+    tok = _inp_token[0]
+    lua = INPUTS_LUA % (",".join('"%s"' % n.replace('"', '') for n in (names or [])), "true" if all_tools else "false",
+                        at[0], at[1], tok, INPUTS_FILE, INPUTS_FILE, INPUTS_FILE, INPUTS_FILE)
+    try:
+        os.remove(INPUTS_FILE)   # never read an answer left over from an earlier run
+    except Exception:
+        pass
+    c.Execute(lua)
+    t0 = now()
+    while now() - t0 < 3.0:
+        try:
+            with open(INPUTS_FILE, "r", encoding="utf-8", errors="replace") as f:
+                ls = f.read().split("\n")
+            if ls and ls[-1] == "#token\t%d" % tok:
+                return ls[:-1]
+        except Exception:
+            pass
+        time.sleep(0.003)
+    raise RuntimeError("reading controls timed out")
 
 
 _typeinp = {}
@@ -1250,6 +1568,7 @@ def dock_info(c, mypids):
     from ctypes import wintypes
     u = ctypes.windll.user32
     r = {"visible": False}
+    PANEL_PIDS.update(mypids or [])
     h = resolve_window()
     if not h:
         return r
@@ -1301,11 +1620,14 @@ def dock_info(c, mypids):
 
 # ---- dock watcher: follows the Keyframes view while Resolve's layout changes (splitter drags, window moves).
 # Runs on its own thread with its own scripting connection, so it never waits behind a Fusion read of the main loop.
-# ~1 ms per check: every 8 ms while something moves, every 50 ms when it has been still for a second.
+# ~1 ms per check: every 8 ms while something moves, every 50 ms for two seconds after a click or key in Resolve or
+# the panel (the layout only changes through one of those), otherwise twice a second. The mouse and keyboard are asked
+# of Windows only, every ~30 ms, which costs next to nothing.
 # While the view is closed it waits for it to open ("wait") and reports that at once, so the panel covers Fusion's own
 # view before or just as it is drawn. A view opens by a click or a key: only right after one of those in Resolve it is
-# asked for every ~10 ms, otherwise every 100 ms (250 ms while another program is in front).
+# asked for every ~10 ms, for five seconds every 100 ms, otherwise twice a second.
 DW = {"on": False, "wait": False, "th": None}
+PANEL_PIDS = set()   # the panel's own processes (from the dock request)
 
 
 class LastInput(object):
@@ -1325,16 +1647,25 @@ class LastInput(object):
     def front(self):
         pid = self.wt.DWORD()
         self.u.GetWindowThreadProcessId(self.u.GetForegroundWindow(), self.ct.byref(pid))
-        return pid.value == _win.get("pid")
+        return pid.value == _win.get("pid") or pid.value in PANEL_PIDS
 
-    def acted(self):
+    def pressed(self):
+        # the mouse moved, which alone says nothing: is a key or button down too, or was one since the last look?
+        hit = False
+        for vk in range(1, 255):
+            if self.u.GetAsyncKeyState(vk) & 0x8001:
+                hit = True
+        return hit
+
+    def acted(self, front):
+        """front: Resolve or the panel is the active window; input anywhere else does not count"""
         self.u.GetLastInputInfo(self.ct.byref(self.lii))
         self.u.GetCursorPos(self.ct.byref(self.pt))
         cur = (self.lii.dwTime, (self.pt.x, self.pt.y), bool(self.u.GetAsyncKeyState(1) & 0x8000))
         was, self.last = self.last, cur
-        if was is None or cur == was:
+        if was is None or cur == was or not front:
             return False
-        return cur[2] != was[2] or (cur[0] != was[0] and cur[1] == was[1])
+        return cur[2] != was[2] or (cur[0] != was[0] and (cur[1] == was[1] or self.pressed()))
 
 
 def dock_watch(gen):
@@ -1358,13 +1689,13 @@ def dock_watch(gen):
             t = time.perf_counter()
             if DW["wait"]:
                 front = inp.front()
-                if inp.acted() and front:
+                if inp.acted(front):
                     t_act = t
                 burst = t - t_act < 0.5
                 if burst != fine:
                     fine = burst
                     (wm.timeBeginPeriod if fine else wm.timeEndPeriod)(1)
-                if not shown and not burst and t - t_ask < (0.1 if front else 0.25):
+                if not shown and not burst and t - t_ask < (0.1 if t - t_act < 5.0 else 0.5):
                     time.sleep(0.01)   # nothing is asked of Resolve here
                     continue
                 t_ask = t
@@ -1387,6 +1718,12 @@ def dock_watch(gen):
                     last = None
             else:
                 shown = False
+                if inp.acted(inp.front()):
+                    t_act = t
+                if t - t_act > 2.0 and t - t_change > 2.0 and t - t_ask < 0.5 and not mouse_down():
+                    time.sleep(0.025)   # nothing is asked of Resolve here
+                    continue
+                t_ask = t
             try:
                 if r2 is None:
                     r2 = dvr.scriptapp("Resolve")
@@ -1560,23 +1897,16 @@ def meta_apply(c, lines, t, res):
     cs, rng, ms = None, None, []
     for ln in lines:
         p = ln.split("\t")
-        if p[0] == "C" and len(p) >= 3:
-            cs = (int(p[1]), int(p[2]))
+        if p[0] == "C" and len(p) >= 5:
+            cs = (int(p[1]), int(p[2]), p[3], p[4])
         elif p[0] == "R" and len(p) >= 5:
             rng = [num(x) for x in p[1:5]]
         elif p[0] == "M" and len(p) >= 5:
             ms.append({"t": num(p[1]), "d": num(p[2]), "name": p[3], "color": p[4] or None})
     if cs is not None and S.scan_wait is None:
-        if S.count_adopt:
-            S.count_adopt = False
-            S.count_sig = cs
-        elif cs != S.count_sig:
-            S.count_sig = cs
-            try:
-                S.scan_wait = (lua_request(c, "scan", SCAN_LUA), t)
-            except Exception:
-                scan_slow(c)
-                res["struct"] = S.tools
+        if cs != S.count_sig:
+            S.scan = None
+            scan_start(c, t, S.count_sig is not None)
     if S.meta_send or t - S.t_marks > 1.0:
         S.meta_send = False
         S.t_marks = t
@@ -1592,9 +1922,18 @@ def meta_apply(c, lines, t, res):
 
 def tick(m, res):
     t = now()
+    # Nobody did anything in Resolve or the panel for a moment (main.js watches the mouse and keyboard), or the panel is
+    # not on screen: nothing changes by itself, so only look now and then. News from Fusion (a script, a control
+    # surface) ends that at once.
+    idle = bool(m.get("idle") or m.get("hidden")) and not (S.force or S.playing or m.get("tlNow") or m.get("busy")) \
+        and (m.get("hidden") or t - S.t_change > 1.0)
+    res["idle"] = idle
+    slow = idle and t - S.t_idle > 2.0      # the slow looks all happen in the same tick, once every two seconds
+    if slow:
+        S.t_idle = t
     # while Fusion plays every call into it waits for its busy thread (5-50 ms): the comp and its name can't change
     # without playback stopping, so check them once a second then, and keep the tick to the calls the playhead needs
-    if S.playing and S.comp is not None and t - S.t_comp < 1.0:
+    if (S.playing or idle) and S.comp is not None and t - S.t_comp < 1.0:
         c = S.comp
     else:
         c = get_comp()
@@ -1603,8 +1942,12 @@ def tick(m, res):
         S.playing = False
         res["comp"] = None
         return
+    if S.force:
+        idle = slow = res["idle"] = False      # another comp
     res["comp"] = S.comp_name
     res["time"] = c.CurrentTime
+    if res["time"] != S.time:
+        S.time = res["time"]; S.t_change = t
     try:
         S.playing = bool(c.IsPlaying())
         res["playing"] = S.playing
@@ -1619,46 +1962,38 @@ def tick(m, res):
             S.sel_wait = None
             if lines is not None:
                 apply_sel([n for n in lines if n], res)
-    if S.sel_wait is None and (S.force or t - S.t_sel > (0.25 if S.playing else 0.1)):
+    if S.sel_wait is None and (slow if idle else S.force or t - S.t_sel > (0.25 if S.playing else 0.1)):
         S.t_sel = t
         try:
             S.sel_wait = (lua_request(c, "sel", SEL_LUA), t)
         except Exception:
             pass
     # undo / redo in Fusion itself (the panel's own is handled right away)
-    if S.trims and not S.playing and t - S.t_trims > 0.25:
+    if S.trims and not S.playing and t - S.t_trims > (1.0 if idle else 0.25):
         S.t_trims = t
         trim_sync(c)
-    # structure: one Lua pass, requested now and picked up by a later tick (never blocks the tick)
-    if S.scan_wait is not None:
-        lines = lua_collect("scan", S.scan_wait[0])
-        if lines is not None or t - S.scan_wait[1] > 3.0:
-            S.scan_wait = None
-            if lines is not None:
-                scan_from(c, lines)
-            else:
-                scan_slow(c)
-            res["struct"] = S.tools
-            fresh = [n for n in S.splines if n not in S.sent]
-            if fresh:
-                refresh_keys(fresh, res)
-    # tool counts (a change starts a rescan), frame range and markers: one Lua pass every half second
+    # structure: Lua passes, each requested now and picked up by a later tick (never blocks the tick)
     if S.force:
         S.meta_send = True
-        S.count_adopt = True     # the rescan below covers it: the next count is only remembered
-        if S.scan_wait is None:
-            try:
-                S.scan_wait = (lua_request(c, "scan", SCAN_LUA), t)
-            except Exception:
-                scan_slow(c)
-                res["struct"] = S.tools
+        S.scan = None
+        scan_start(c, t)
+    elif S.scan_wait is not None and scan_tick(c, t):
+        S.kids_due = True
+        par_apply()
+        if S.par is not None or not group_names():      # a comp's first list waits for its groups, or it would jump
+            res["struct"] = S.tools
+        S.t_tl = 0.0             # the bars of new tools right away
+        fresh = [n for n in S.splines if n not in S.sent]
+        if fresh:
+            refresh_keys(fresh, res)
+    # tool counts (a change starts a rescan), frame range and markers: one Lua pass every half second
     if S.meta_wait is not None:
         lines = lua_collect("meta", S.meta_wait[0])
         if lines is not None or t - S.meta_wait[1] > 2.0:
             S.meta_wait = None
             if lines is not None:
                 meta_apply(c, lines, t, res)
-    if S.meta_wait is None and (S.force or t - S.t_struct > 0.5):
+    if S.meta_wait is None and (slow if idle and S.count_sig is not None else S.force or t - S.t_struct > 0.5):
         S.t_struct = t
         try:
             S.meta_wait = (lua_request(c, "meta", LUA_G + META_LUA), t)
@@ -1677,17 +2012,23 @@ def tick(m, res):
                 k = S.rr_play % len(order)
                 refresh_keys(order[k:k + 2], res)
                 S.rr_play = k + 2
-    elif t - S.t_keys > 0.12:   # visible curves: ~8 reads a second (each curve read is a round trip to Fusion)
+    elif slow if idle else t - S.t_keys > max(0.12, S.cost.get("keys", 0.0) * 0.008):
+        # visible curves: ~8 reads a second, fewer when a read takes long (at most ~1/8 of Fusion's time)
         S.t_keys = t
         refresh_keys(visible, res)
-        # the rest round-robin, a few per tick
-        others = [n for n in sorted(S.splines) if n not in visible]
-        if others and t - S.t_rr > 0.25:
+    if not S.force and not S.playing:
+        # the rest round-robin, a few per tick; when things go quiet one more full round, then only now and then
+        seen = set(visible)
+        others = [n for n in sorted(S.splines) if n not in seen]
+        if not idle:
+            S.rr_left = len(others)
+        if others and (slow if idle and S.rr_left <= 0 else t - S.t_rr > 0.25):
             S.t_rr = t
+            S.rr_left -= 8
             k = S.rr_index % len(others)
             refresh_keys(others[k:k + 8], res)
             S.rr_index = k + 8
-    if S.force or t - S.t_slow > 1.0:
+    if S.force or t - S.t_slow > (5.0 if idle else 1.0):
         S.t_slow = t
         try:
             fps = c.GetPrefs("Comp.FrameFormat.Rate")
@@ -1696,26 +2037,18 @@ def tick(m, res):
         except Exception:
             pass
     keys_tick(c, t, res)
-    # timeline bars: one Lua pass inside Fusion, requested now and picked up by a later tick (never blocks)
-    if S.tl_wait is not None:
-        lines = lua_collect("tl", S.tl_wait[0])
-        if lines is not None or t - S.tl_wait[1] > 3.0:
-            force_send = S.tl_wait[2]
-            S.tl_wait = None
-            if lines is not None:
-                tl = parse_timeline(lines)
-                sig = json.dumps(tl)
-                if sig != S.tl_sig or force_send:
-                    S.tl_sig = sig
-                    res["tl"] = tl
-    if (m.get("timeline") or m.get("search")) and S.tl_wait is None and (S.force or t - S.t_tl > (1.0 if m.get("timeline") else 2.0) or m.get("tlNow")):
-        S.t_tl = t
-        S.tl_wait = (lua_request(c, "tl", tl_script()), t, bool(m.get("tlNow") or S.force))
+    kids_tick(c, t, res)
+    tl_tick(c, m, t, res)
     spare_tick(c, m, t)
     warm_tick(c, m, t, res)
     collect_flags(res)
     request_flags(c)
     S.force = False
+    if any(k in res for k in ("struct", "keys", "sel", "tl")):
+        S.t_change = t
+    # an answer from Fusion is still due: the panel looks again right away instead of at the next slow check
+    res["due"] = any(x is not None for x in (S.sel_wait, S.scan_wait, S.keys_wait, S.meta_wait, S.tl_wait, S.flags_wait, S.warm_wait, S.spare_wait, S.kids_wait)) \
+        or bool(S.keys_want or S.flags_pending)
 
 
 def apply_trim(c, m):
@@ -1729,6 +2062,19 @@ def apply_trim(c, m):
         s, e = float(m["s"]), float(m["e"])
         # untrimmed is stored as +-1e9, an end frame E as E + 0.9999
         t.SetAttrs({"TOOLNT_EnabledRegion_Start": {1: s}, "TOOLNT_EnabledRegion_End": {1: e if abs(e) >= 1e8 else e + 0.9999}})
+
+
+def kids_of(c, name):
+    # the tools inside a group or macro, those in nested groups included (modifiers and curves are left to the panel,
+    # which only uses names it has a bar for)
+    out, todo = [], [c.FindTool(name)]
+    while todo:
+        t = todo.pop()
+        for k in ((t.GetChildrenList() or {}) if t is not None else {}).values():
+            out.append(attr(k, "TOOLS_Name"))
+            if attr(k, "TOOLS_RegID") in GROUPS:
+                todo.append(k)
+    return out
 
 
 # Trims and Fusion's undo. Fusion records nothing for a trim: undo passes over it and takes back the edit before it, and
@@ -1838,11 +2184,12 @@ def trim_sync(c):
         S.tl_sig = None
 
 
-def set_trim(c, m):
+def set_trims(c, writes):
     # live preview while dragging: no undo entry (the commit on release records the step)
     c.StartUndo("Keyframes panel trim preview")
     try:
-        apply_trim(c, m)
+        for m in writes:
+            apply_trim(c, m)
     finally:
         c.EndUndo(False)
     S.tl_sig = None
@@ -2804,9 +3151,10 @@ def handle(m):
             res["renamed"] = dict(S.renamed)
         return res
     if cmd == "settrim":
-        for w in m["writes"]:
-            set_trim(c, w)
+        set_trims(c, m["writes"])
         return res
+    if cmd == "kids":
+        return {"kids": dict((g, kids_of(c, g)) for g in m["groups"])}
     if cmd == "values":
         t = float(m["t"])
         out_ = []

@@ -37,7 +37,10 @@ function applyTick(r) {
   if (r.range && JSON.stringify(r.range) !== JSON.stringify(M.range)) { M.range = r.range; regCache = null; dirty = true; }
   if (r.markers && JSON.stringify(r.markers) !== JSON.stringify(M.markers)) { M.markers = r.markers; dirty = true; }
   let tlChanged = false;
-  if (r.tl && !(act && act.type === 'trim') && performance.now() - lastTrimLocal > 500 && !pendTrim.size && !trimWriting) { M.tl = r.tl; tlChanged = true; regCache = null; }
+  const tlBusy = (act && act.type === 'trim') || performance.now() - lastTrimLocal <= 500 || pendTrim.size || trimWriting;
+  if (r.tl && !tlBusy) { M.tl = r.tl; tlChanged = true; regCache = null; tlMissed = false; }
+  else if (r.tl) tlMissed = true;      // the worker sends bars only when they change: ask for these again
+  else if (tlMissed && !tlBusy) { tlMissed = false; tlNow = true; }
   const tnow = performance.now();
   if (r.keys) for (const s in r.keys) {
     if ((act && act.type === 'drag' && act.splines.includes(s)) || (lastLocal[s] != null && tnow - lastLocal[s] < 500)) { resyncNames.add(s); continue; }
@@ -91,21 +94,36 @@ function follow() {
   if (M.time < a || M.time > b - 1) V.f0 = M.time - span * 0.1;
 }
 
-let msPoll = 0;
+// every 30 ms while Resolve or the panel is in use; while nobody touches them (the worker says so) or the panel is not
+// on screen only a few times a second, until the main process reports activity
+let tlMissed = false;
+let msPoll = 0, loopT = null, lastLive = 0;   // lastLive: when Fusion could last have changed
 async function loop() {
-  const t0 = performance.now();
+  loopT = null;
+  let wait = 250;
+  const t0 = performance.now(), askTl = tlNow, trimAt = lastTrimLocal;
+  // bars asked for once a trim is completely written are the real ones, no need to wait
+  const settled = askTl && !(act && act.type === 'trim') && !pendTrim.size && !trimWriting && !committing;
+  tlNow = false;     // set again while the tick is on its way: the next one asks
   try {
-    const r = await ask('tick', { visible: visibleSplines(), timeline: isTL(), search: !!searchQ.trim(), tlNow, busy: !!(act || easeAct || writing || committing) });
-    tlNow = false;
+    const r = await ask('tick', { visible: visibleSplines(), timeline: isTL() || tlOnce, search: !!searchQ.trim(), tlNow: askTl, rows: isTL() ? visibleTools() : [], hidden: !panelShown, busy: !!(act || easeAct || writing || committing) });
+    if (!r.ok) tlNow = tlNow || askTl;
+    else if (settled && lastTrimLocal === trimAt) lastTrimLocal = -Infinity;
     applyTick(r);
+    if (r.ok) {
+      if (!r.idle) lastLive = performance.now();
+      wait = r.playing && panelShown ? 8 : !panelShown ? (r.due ? 100 : 1000) : r.idle && !r.due ? 250 : 30;
+    }
     msPoll = msPoll * 0.9 + (performance.now() - t0) * 0.1;
     if (resyncNames.size && !(act && act.type === 'drag') && !writing && !pend.size) {
       const names = [...resyncNames].filter((s) => performance.now() - (lastLocal[s] || 0) > 500);
       if (names.length) { names.forEach((s) => resyncNames.delete(s)); ask('resync', { names }); }
     }
-  } catch (e) { baseStatus('tick', String(e)); }
-  setTimeout(loop, playing ? 8 : panelShown ? 30 : 400);
+  } catch (e) { tlNow = tlNow || askTl; baseStatus('tick', String(e)); }
+  loopT = setTimeout(loop, wait);
 }
+function wake() { if (loopT) { clearTimeout(loopT); loop(); } }
+window.kf.onWake(() => { if (panelShown) wake(); });
 
 // ---------------- writing ----------------
 const pend = new Set(); let writing = false;
@@ -128,6 +146,18 @@ function flagsFromKeys(s) { const m = {}; for (const k of M.keys[s] || []) if (k
 // one undo step for a whole edit
 function flagsReady(names) {
   return !names.some((s) => !M.flags[s]);
+}
+// one fresh read of all timeline bars, for edits outside Timeline mode
+let tlOnce = false;
+async function readBars() {
+  const comp = M.comp, t0 = performance.now();
+  while (performance.now() - lastTrimLocal < 520) await new Promise((r) => setTimeout(r, 20));   // bars are ignored right after a trim
+  const old = M.tl;
+  tlOnce = tlNow = true; wake();
+  while (M.tl === old && M.comp === comp && performance.now() - t0 < 5000) await new Promise((r) => setTimeout(r, 20));
+  tlOnce = false;
+  if (M.tl === old && M.comp === comp) showWarn('Fusion has not sent the trims yet');
+  return M.tl !== old && M.comp === comp;
 }
 // interactive starts (drags, trims, sliders): start as soon as the key types are there, if the button is still held
 let btnDown = false;
@@ -235,7 +265,7 @@ async function undoRedoNow(which, comp) {
   // everything may have changed: take Fusion's state as it is now
   for (const k in lastLocal) delete lastLocal[k];
   lastTrimLocal = -Infinity; tlNow = true; undoSel = { until: performance.now() + 3000 };   // keys stay selected (pruned when gone)
-  for (const k in INP) delete INP[k];
+  for (const k in INP) INP[k] = { at: -Infinity, stale: true, inputs: INP[k].inputs };   // read again; until then the arrows stay
   redraw();
 }
 const undo = () => undoRedo('undo'), redo = () => undoRedo('redo');
@@ -255,7 +285,7 @@ async function edit(name, fn, names) {
 // If any of them is closed they all open, otherwise they all close.
 function toggleExpand(all) {
   let names = all ? [] : [...new Set(rows.filter((r) => rowSel.has(rowKey(r))).map((r) => r.tool.name))];
-  if (!names.length) names = rows.filter((r) => r.type === 'tool').map((r) => r.tool.name);
+  if (!names.length) names = withKids(rows.filter((r) => r.type === 'tool').map((r) => r.tool.name));
   if (!names.length) return;
   const open = names.some((n) => !expanded[n]);
   for (const n of names) expanded[n] = open;

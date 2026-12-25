@@ -345,9 +345,13 @@ const PW = () => document.body.clientWidth, PH = () => document.body.clientHeigh
 const SW = () => window.innerWidth - OX, SH = () => window.innerHeight - OY;
 // tell the main process where clicks belong to us besides the panel: open menus / popups, and a drag that
 // started in the panel
-let lastCap = '';
+let lastCap = '[[],false]', capAt = 0, touched = 0;   // popups open and close through a click or a key
+for (const ev of ['mousedown', 'mouseup', 'keydown', 'contextmenu']) window.addEventListener(ev, () => { touched = performance.now(); }, true);
 setInterval(() => {
   if (!document.documentElement.classList.contains('placed')) return;
+  const now = performance.now();
+  if (lastCap === '[[],false]' && !mouseDown && now - touched > 1000 && now - capAt < 500) return;
+  capAt = now;
   const rs = [];
   for (const id of ['cmenu', 'menu', 'settings', 'kedit', 'prompt']) {
     const el = document.getElementById(id); if (!el) continue;
@@ -377,7 +381,7 @@ let panelShown = true;
 window.kf.onDockState((s) => {
   baseStatus('dock', s.err ? 'dock: ' + s.err : '');
   const was = panelShown; panelShown = s.shown !== false;
-  if (panelShown && !was) { tlNow = true; redraw(); }   // back on screen: catch up right away
+  if (panelShown && !was) { tlNow = true; redraw(); wake(); }   // back on screen: catch up right away
   if (s.opened) { fitted = false; redraw(); }   // the Keyframes view was opened again: show the render range
 });
 

@@ -2,6 +2,9 @@
 # A separate small process: the Fusion worker can stall inside Resolve's scripting calls (e.g. while Resolve's
 # window is dragged), and none of its threads run then. This process only asks Windows where Resolve's main window
 # is and prints every change as one JSON line. main.js sends the window handle on stdin; closing stdin ends it.
+# It also reports activity ({"act": true}): a click, key press or wheel in Resolve or the panel, a held mouse button,
+# another window coming to the front, Resolve minimized or restored. Without any of those nothing in Fusion changes
+# except while it plays, so the panel stops asking Fusion all the time.
 import sys, os, json, time, threading, ctypes
 from ctypes import wintypes
 
@@ -17,12 +20,58 @@ except Exception:
     pass
 
 hwnd = [0]
+pids = set()   # the panel's processes and Resolve's
+
+
+class LII(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+lii = LII(ctypes.sizeof(LII), 0)
+pt = wintypes.POINT()
+seen = [None]
+
+
+def pid_of(h):
+    p = wintypes.DWORD()
+    u.GetWindowThreadProcessId(wintypes.HWND(h), ctypes.byref(p))
+    return p.value
+
+
+def key_down():
+    # every key is asked, so each one's "pressed since the last look" bit is cleared
+    hit = False
+    for vk in range(1, 255):
+        if u.GetAsyncKeyState(vk) & 0x8001:
+            hit = True
+    return hit
+
+
+def activity(h, down):
+    fg = u.GetForegroundWindow() or 0
+    u.GetLastInputInfo(ctypes.byref(lii))
+    u.GetCursorPos(ctypes.byref(pt))
+    cur = (fg, bool(u.IsIconic(wintypes.HWND(h))), down, lii.dwTime, (pt.x, pt.y))
+    was, seen[0] = seen[0], cur
+    if was is None or cur[:2] != was[:2]:
+        return True
+    if cur == was and not down:
+        return False
+    if pid_of(fg) not in pids:
+        return False
+    # plain mouse movement changes nothing in Fusion
+    return down or was[2] or (cur[3] != was[3] and (cur[4] == was[4] or key_down()))
 
 
 def reader():
     for line in sys.stdin:
         try:
-            hwnd[0] = int(json.loads(line).get("hwnd") or 0)
+            m = json.loads(line)
+            h = int(m.get("hwnd") or 0)
+            pids.update(m.get("pids") or [])
+            if h:
+                pids.add(pid_of(h))
+            hwnd[0] = h
         except Exception:
             pass
     os._exit(0)   # main.js went away
@@ -33,6 +82,7 @@ threading.Thread(target=reader, daemon=True).start()
 last = None
 last_down = None
 fine = False
+t_act = 0.0
 while True:
     down = bool(u.GetAsyncKeyState(1) & 0x8000)
     h = hwnd[0]
@@ -48,7 +98,11 @@ while True:
                 last, last_down = r, down
                 sys.stdout.write(json.dumps({"x": r[0], "y": r[1], "w": r[2], "h": r[3], "down": down}) + "\n")
                 sys.stdout.flush()
+        if activity(h, down) and time.perf_counter() - t_act > 0.3:
+            t_act = time.perf_counter()
+            sys.stdout.write('{"act": true}\n')
+            sys.stdout.flush()
     if down != fine:
         fine = down   # 1 ms timer resolution only while the mouse is held
         (wm.timeBeginPeriod if fine else wm.timeEndPeriod)(1)
-    time.sleep(0.004 if down else 0.05)
+    time.sleep(0.004 if down else 0.025)

@@ -77,10 +77,10 @@ cv.addEventListener('mousedown', (e) => {
     const row = rows[i];
     if (row.type === 'ctrl') focusS = row.r.s;
     if (x > V.LW - NAV_W - 2 && navClick(row, x)) { redraw(); return; }
-    if (row.type === 'tool' && x < 24 && row.canOpen) {
+    if (row.type === 'tool' && x < 24 + indentOf(row) && row.canOpen) {
       // click: this tool, or all selected tools when it is part of a multi-selection; Ctrl/Alt+click: all tools
       const selTools = new Set(rows.filter((r2) => rowSel.has(rowKey(r2))).map((r2) => r2.tool.name));
-      const scope = (e.ctrlKey || e.altKey) ? rows.filter((r2) => r2.type === 'tool').map((r2) => r2.tool.name)
+      const scope = (e.ctrlKey || e.altKey) ? withKids(rows.filter((r2) => r2.type === 'tool').map((r2) => r2.tool.name))
         : selTools.size > 1 && selTools.has(row.tool.name) ? [...selTools] : [row.tool.name];
       const open = !expanded[row.tool.name];
       for (const n of scope) expanded[n] = open;
@@ -228,8 +228,8 @@ function cancelAct() {
     sel = new Set(); for (const [s2, ts] of a.selOrig) for (const t of ts) sel.add(id(s2, t));
   } else if (a.type === 'trim' && a.moved) {
     if (a.selBefore) sel = new Set(a.selBefore);
-    for (const m of a.members) {
-      if (m.cur) { setLocalTrim(m.row.tl, m.orig); queueTrim(m.name, m.orig); }
+    for (const m of a.members.concat(a.linked)) {
+      if (m.cur) { setLocalTrim(m.row.tl, m.orig); queueTrim(m.name, m.orig); if (m.free) freeRegion(m, m.orig); } if (m.raw) linkedRegion(m, a.part, 0);
       for (const s2 of m.splines) { M.keys[s2] = a.ksnap[s2].map((k) => Object.assign({}, k, { f: (k.f || []).slice() })); flagsFromKeys(s2); queueWrite(s2); }
     }
   } else if (a.type === 'box') { sel = new Set(a.base); rowSel = new Set(a.baseRows); }
@@ -249,9 +249,10 @@ async function finishAct() {
   if (a.type === 'num') { await numEnd(a); redraw(); return; }   // a dragged number box: one undo step
   // the live preview had no undo entry: now record the net change as one Fusion step
   if (a.type === 'trim' && a.moved && a.d) {
-    const trims = a.members.filter((m) => m.cur).map((m) => trimW(m.name, m.cur, m.orig));
+    const trims = a.members.concat(a.linked.filter((l) => l.cur && !sameTrim(l.cur, l.orig))).filter((m) => m.cur).map((m) => trimW(m.name, m.cur, m.orig));
+    for (const l of a.linked) keepOwn(l, a.part === 'move' ? a.d : 0);
     const ks = a.part === 'move' ? Object.keys(a.ksnap) : [];
-    await commit((a.part === 'move' ? 'Move tool' : 'Trim tool') + (trims.length > 1 ? 's' : ''), a.ksnap, ks, trims, true);
+    await commit((a.part === 'move' ? 'Move tool' : 'Trim tool') + (a.members.length > 1 ? 's' : ''), a.ksnap, ks, trims, true);
   }
   if ((a.type === 'drag' || a.type === 'stretch') && a.moved) {
     for (const s of a.splines) flagsFromKeys(s);
