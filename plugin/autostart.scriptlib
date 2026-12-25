@@ -23,7 +23,8 @@ pcall(function()
     local resolveDir = ffi.string(buf):match("^(.*\\)[Rr]esolve%.exe$")
     if not resolveDir then return end
 
-    local plugin = [[%PLUGIN%]]   -- the panel fills in its own folder
+    local plugin = (os.getenv("PROGRAMDATA") or "C:\\ProgramData") ..
+        "\\Blackmagic Design\\DaVinci Resolve\\Support\\Workflow Integration Plugins\\com.vizion1y.keyframes"
     local f = io.open(plugin .. "\\main.js", "r")
     if not f then return end   -- plugin removed
     f:close()

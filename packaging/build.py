@@ -12,10 +12,10 @@ import sys, os, re, json, shutil, zipfile, fnmatch, py_compile, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 ALLOW = [
-    "manifest.xml", "package.json", "main.js", "preload.js", "ncfix.js", "index.html",
+    "manifest.xml", "package.json", "main.js", "main-overlay.js", "inside.js", "preload.js", "ncfix.js", "index.html",
     "kfworker.py", "winwatch.py", "autostart.scriptlib",
     "js/core.js", "js/draw.js", "js/fusion.js", "js/keys.js", "js/input.js", "js/bars.js", "js/tools.js",
-    "js/controls.js", "js/extras.js", "js/menus.js", "js/skins.js",
+    "js/controls.js", "js/extras.js", "js/menus.js", "js/popup.js", "js/skins.js",
     "fonts/OpenSans-latin.woff2", "fonts/OpenSans-latin-ext.woff2", "fonts/OFL-OpenSans.txt",
     "node_modules/koffi/index.cjs", "node_modules/koffi/package.json", "node_modules/koffi/LICENSE.txt",
     "node_modules/koffi/src/koffi/index.cjs", "node_modules/koffi/src/koffi/src/static.cjs",

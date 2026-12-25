@@ -9,8 +9,8 @@ if MOD not in sys.path:
 
 _out_lock = threading.Lock()
 
-# a small rotating log, so a bug report has something to look at: %LOCALAPPDATA%\vizion1y-keyframes-inside\worker.log
-DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "vizion1y-keyframes-inside")
+# a small rotating log, so a bug report has something to look at: %LOCALAPPDATA%\vizion1y-keyframes\worker.log
+DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "vizion1y-keyframes")
 try:
     import logging, logging.handlers
     os.makedirs(DATA_DIR, exist_ok=True)

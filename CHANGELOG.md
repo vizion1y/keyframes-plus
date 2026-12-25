@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.4 (unreleased)
+
+- Keyframes+ now sits inside Fusion's Keyframes view instead of lying on top of it. It opens, closes, moves and changes its size together with the Fusion page
+- Dragging a splitter or resizing Resolve's window: the panel keeps up instead of trailing behind
+- If the panel can't be put inside the view, for example in another version of Resolve, it lies on top of it as in 1.0.3
+- Markers on the comp's clip show in the panel too, not only the timeline's
+- If the panel crashes or stops responding, it is started again by itself and Resolve goes on working
+- Escape also closes right-click menus
+- Fixed: undo after dragging or time stretching keys didn't always bring back the exact easing
+- Fixed: the panel could crash when switching between windows
+
 ## 1.0.3 (2026-12-25)
 
 - Keyframes+ now starts and closes together with Resolve. It uses a Fusion startup script (`.scriptlib`) instead of a Windows startup shortcut, so nothing runs in the background while Resolve is closed. "Start with Resolve" in Settings replaces "Start with Windows" and keeps your current choice; updating removes the old shortcut

@@ -1,7 +1,7 @@
 {{NAME}} {{VERSION}}
 by {{PUBLISHER}}  {{REPO_URL}}
 
-A keyframes editor for the Fusion page in DaVinci Resolve Studio. It docks over Fusion's Keyframes view.
+A keyframes editor for the Fusion page in DaVinci Resolve Studio. It sits inside Fusion's Keyframes view.
 
 REQUIREMENTS
 DaVinci Resolve Studio 21.1 or later on Windows 10/11. The free version of Resolve does not include Python
@@ -20,7 +20,7 @@ C:\ProgramData\Blackmagic Design\DaVinci Resolve\Support\Workflow Integration Pl
 
 FILES
 Settings: %APPDATA%\vizion1y-keyframes
-Log: %LOCALAPPDATA%\vizion1y-keyframes\worker.log
+Logs: %LOCALAPPDATA%\vizion1y-keyframes\worker.log and %APPDATA%\vizion1y-keyframes\inside.log
 
 UNINSTALL
 Windows Settings > Apps, or turn off "Start with Resolve" in the panel's settings and delete the plugin folder.
