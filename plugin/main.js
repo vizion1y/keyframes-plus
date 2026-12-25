@@ -183,7 +183,7 @@ function createWindow() {
     loaded = false;
     win = new BrowserWindow({
         width: 900, height: 420, frame: false, show: false, backgroundColor: '#282828', title: 'Keyframes+',
-        minWidth: 1, minHeight: 1, skipTaskbar: true, hasShadow: false, roundedCorners: false, thickFrame: false,
+        minWidth: 1, minHeight: 1, maximizable: false, skipTaskbar: true, hasShadow: false, roundedCorners: false, thickFrame: false,
         webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, backgroundThrottling: false, additionalArguments: ['--kf-inside'] },
     });
     const me = win;
