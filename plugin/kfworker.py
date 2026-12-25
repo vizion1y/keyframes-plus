@@ -414,7 +414,7 @@ def comp_now(edit=False, wait=8.0):
             time.sleep(0.02)
 
 
-_item = {"t": 0.0, "id": None}
+_item = {"t": 0.0, "id": None, "it": None, "tl": None}
 
 
 def current_item_id():
@@ -426,8 +426,9 @@ def current_item_id():
             tl = resolve.GetProjectManager().GetCurrentProject().GetCurrentTimeline()
             it = tl.GetCurrentVideoItem() if tl else None
             _item["id"] = it.GetUniqueId() if it else None
+            _item["it"], _item["tl"] = it, tl
         except Exception:
-            _item["id"] = None
+            _item["id"] = _item["it"] = _item["tl"] = None
     return _item["id"]
 
 
@@ -3129,6 +3130,53 @@ def marker_colors(ms):
             m["color"] = "Blue"
 
 
+_clip = {"key": None, "mine": False, "ratio": 1.0}
+
+
+def clip_markers(c, rng, have):
+    # The markers on the comp's clip: Fusion only hands over the timeline's. Their frames count from the start of the
+    # clip's media, in frames of the timeline; the comp counts in frames of the media.
+    iid, it = current_item_id(), _item["it"]
+    if not it or not rng or None in rng[2:4]:
+        return []
+    src = it.GetMarkers()
+    if not src:
+        return []
+    off, dur, first = float(it.GetLeftOffset() or 0), float(it.GetDuration() or 0), None
+    try:
+        first = it.GetSourceStartFrame()      # None: a Fusion composition, it has no media
+    except Exception:
+        pass
+    key = (iid, comp_tag(c), first, off, dur)
+    if key != _clip["key"]:
+        mine = any(comp_tag(it.GetFusionCompByIndex(i + 1)) == key[1] for i in range(int(it.GetFusionCompCount() or 0)))
+        ratio = 1.0
+        if first is not None and dur > 1:
+            try:
+                ratio = float(it.GetMediaPoolItem().GetClipProperty("FPS")) / float(_item["tl"].GetSetting("timelineFrameRate"))
+                real = (float(it.GetSourceEndFrame()) - first + 1) / dur
+                if real > 0 and abs(real / ratio - 1) > 0.05:      # another speed
+                    ratio = real
+            except Exception:
+                pass
+        _clip.update(key=key, mine=mine, ratio=ratio)
+    if not _clip["mine"]:
+        return []
+    r = _clip["ratio"]
+    start = off if first is None else float(first)
+    if abs((rng[3] - rng[2]) - (dur - 1) * r) <= 2 * r:      # the comp shows the whole clip: its range starts there
+        start = rng[2]
+    ms = []
+    for k, v in src.items():
+        f, d = float(k) - off, float(v.get("duration") or 1)
+        if not 0 <= f < dur:       # in a part of the media that is cut off
+            continue
+        m = {"t": start + round(f * r), "d": round(d * r) if d > 1 else 0.0, "name": v.get("name") or "", "color": v.get("color") or "Blue"}
+        if not any(x["name"] == m["name"] and x["t"] is not None and abs(x["t"] - m["t"]) < 1 for x in have):
+            ms.append(m)
+    return ms
+
+
 SEL_LUA = r"""
 for _, t in ipairs(sortedvals(comp:GetToolList(true))) do
   local n = t:GetAttrs().TOOLS_Name
@@ -3167,11 +3215,15 @@ def meta_apply(c, lines, t, res):
         S.t_marks = t
         if rng is not None:
             res["range"] = rng
-        ms.sort(key=lambda x: x["t"] if x["t"] is not None else 0)
         try:
             marker_colors(ms)
         except Exception:
             pass
+        try:
+            ms += clip_markers(c, rng, ms)
+        except Exception:
+            pass
+        ms.sort(key=lambda x: x["t"] if x["t"] is not None else 0)
         res["markers"] = ms
 
 
