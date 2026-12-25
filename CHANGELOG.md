@@ -9,6 +9,7 @@
 - Undo and redo now include trims, also with Ctrl+Z in Resolve
 - Fixed: a trim made as the last change could be missing after saving and reopening the project
 - Fixed: Resolve could drop behind other open windows when the panel started
+- Fixed: the window that explains how to allow scripts in Resolve could not be moved or closed
 
 ## 1.0.2 (2026-12-21)
 
