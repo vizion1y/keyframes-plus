@@ -2766,6 +2766,7 @@ local ticks = ffi.cast("uint32_t(*)(void)", Ticks)
 local drawn = fn("kernel32.dll", "CreateEventA", "void*(*)(void*, int, int, const char*)")(nil, 0, 0, "Local\\KeyframesPlus.Drawn")
 local moves = ffi.cast("uintptr_t*", prop + 128)
 local late = ffi.cast("uint32_t*", prop + 64)
+local home = ffi.cast("uintptr_t*", prop + 192)      -- the main window's sheet
 local storeOf = fn(WIDGETS, "?backingStore@QWidget@@QEBAPEAVQBackingStore@@XZ", "void*(*)(const void*)")
 local platformStore = fn(GUI, "?handle@QBackingStore@@QEBAPEAVQPlatformBackingStore@@XZ", "void*(*)(const void*)")
 local flushSlot      -- where flush() is in the function table of a backing store: the one before composeAndFlush()
@@ -2997,7 +2998,7 @@ local function find()
       if own == nil then own = ffi.cast("void*", now) setProp(h, "KeyframesPlus.Proc", own) end
       setLong(h, -4, ffi.cast(intptr, guard(ffi.cast(intptr, own))))
     end
-    if h ~= 0 then sheet(h) end
+    if h ~= 0 then sheet(h) if tonumber(ancestor(h, 1)) == tonumber(hwnd) then home[0] = sheetOf(h) end end
     handles[#handles + 1] = tonumber(h)
     if seen and answer == 0 then answer = tonumber(h) end
   end
@@ -3117,6 +3118,23 @@ local pcallAt, tointeger = address(LUA, "lua_pcall"), address(LUA, "lua_tointege
 local old = getLong(hwnd, -4)
 if old == 0 then error("no window procedure", 0) end
 local proc = code(function(add, add32, add64, call, b)
+  -- Every new size of the main window makes Windows push all windows in it a few pixels aside. Qt puts its own back, the
+  -- sheet goes back from here, before the screen is drawn again (cut() only gets to it later)
+  add(0x83, 0xFA, 0x47, 0x75, 0)                            -- cmp edx, WM_WINDOWPOSCHANGED / jne other
+  local from = #b
+  add(0x48, 0x83, 0xEC, 0x68)                               -- sub rsp, 68h
+  add(0x48, 0x89, 0x4C, 0x24, 0x40, 0x48, 0x89, 0x54, 0x24, 0x48)      -- mov [rsp+40h], rcx / mov [rsp+48h], rdx
+  add(0x4C, 0x89, 0x44, 0x24, 0x50, 0x4C, 0x89, 0x4C, 0x24, 0x58)      -- mov [rsp+50h], r8 / mov [rsp+58h], r9
+  add(0x48, 0xB9) add64(home) add(0x48, 0x8B, 0x09)         -- mov rcx, home / mov rcx, [rcx]
+  add(0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9)       -- xor edx, edx / xor r8d, r8d / xor r9d, r9d
+  add(0xC7, 0x44, 0x24, 0x20) add32(0) add(0xC7, 0x44, 0x24, 0x28) add32(0)
+  add(0xC7, 0x44, 0x24, 0x30) add32(0x51D)                  -- NOSIZE, NOZORDER, NOREDRAW, NOACTIVATE, NOCOPYBITS, NOSENDCHANGING
+  call(address(USER, "SetWindowPos"))                       -- SetWindowPos(sheet, 0, 0, 0, 0, 0, flags); no sheet: it only fails
+  add(0x48, 0x8B, 0x4C, 0x24, 0x40, 0x48, 0x8B, 0x54, 0x24, 0x48)
+  add(0x4C, 0x8B, 0x44, 0x24, 0x50, 0x4C, 0x8B, 0x4C, 0x24, 0x58)
+  add(0x48, 0x83, 0xC4, 0x68)                               -- add rsp, 68h
+  b[from] = #b - from
+  -- other:
   add(0x81, 0xFA) add32(message)                            -- cmp edx, message
   add(0x74, 0x0C)                                           -- je ours
   add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)                -- jmp old
