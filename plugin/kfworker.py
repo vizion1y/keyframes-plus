@@ -2620,7 +2620,9 @@ local setGeometry = fn(GUI, "?setGeometry@QWindow@@QEAAXAEBVQRect@@@Z", "void(*)
 local geometry = fn(GUI, "?geometry@QWindow@@QEBA?AVQRect@@XZ", "void*(*)(const void*, int*)")
 local widgetOf = fn(WIDGETS, "?find@QWidget@@SAPEAV1@_K@Z", "void*(*)(uintptr_t)")
 local windowRect = fn(USER, "GetWindowRect", "int(*)(uintptr_t, int*)")
+local showWindow = fn(USER, "ShowWindow", "int(*)(uintptr_t, int)")
 local movePos = fn(USER, "SetWindowPos", "int(*)(uintptr_t, uintptr_t, int, int, int, int, unsigned)")
+local repaint = fn(WIDGETS, "?repaint@QWidget@@QEAAXHHHH@Z", "void(*)(void*, int, int, int, int)")
 local appTest = fn(CORE, "?testAttribute@QCoreApplication@@SA_NW4ApplicationAttribute@Qt@@@Z", "bool(*)(int)")
 local appSet = fn(CORE, "?setAttribute@QCoreApplication@@SAXW4ApplicationAttribute@Qt@@_N@Z", "void(*)(int, bool)")
 local getLong = fn(USER, "GetWindowLongPtrW", "intptr_t(*)(uintptr_t, int)")
@@ -2649,10 +2651,18 @@ local function code(write)      -- native code from a list of bytes
 end
 
 -- in front of a view's window procedure: on WM_DESTROY its child window (the panel) is hidden and handed to the desktop;
--- when it was moved, resized or shown, our message asks for a look at its place once Qt is done (see settle)
+-- when it was moved, resized or shown, our message asks for a look at its place once Qt is done (see settle). It doesn't
+-- come up or go away yet when Qt says so, a moment before the page around it: another message does that (see paint).
+-- The byte that lets it through is the same one for every helper of this Resolve session, or they would stop each other.
 local GetWindow, ShowWindow, SetParent = address(USER, "GetWindow"), address(USER, "ShowWindow"), address(USER, "SetParent")
 local PostMessage = address(USER, "PostMessageW")
-local PLACE = 2 ^ 32
+local open = fn(USER, "GetPropA", "uint8_t*(*)(uintptr_t, const char*)")(hwnd, "KeyframesPlus.Open")
+if open == nil then
+  open = ffi.cast("uint8_t*", ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04))
+  if open == nil then error("no memory", 0) end
+  fn(USER, "SetPropA", "int(*)(uintptr_t, const char*, void*)")(hwnd, "KeyframesPlus.Open", open)
+end
+local PLACE, PAINT = 2 ^ 32, 2 ^ 33
 local guards = {}      -- one per window procedure; all of Qt's windows share the same one
 local function guard(old)
   local k = tostring(old)
@@ -2680,6 +2690,7 @@ local function guard(old)
       end
       add(0x83, 0xFA, 0x02) local gone = je()               -- cmp edx, WM_DESTROY
       add(0x83, 0xFA, 0x47) local moved = je()              -- cmp edx, WM_WINDOWPOSCHANGED
+      add(0x83, 0xFA, 0x46) local moving = je()             -- cmp edx, WM_WINDOWPOSCHANGING
       add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)            -- jmp old
       gone()
       save()
@@ -2691,14 +2702,27 @@ local function guard(old)
       add(0x48, 0x8B, 0x4C, 0x24, 0x48, 0x31, 0xD2) call(SetParent)      -- SetParent(child, NULL)
       -- over:
       goOn()
-      moved()
-      save()
-      add(0x49, 0xB8) add32(0) add32(1)                     -- mov r8, 100000000h (PLACE)
-      add(0x49, 0x01, 0xC8)                                 -- add r8, rcx
-      add(0x48, 0xB9) add64(hwnd)          -- mov rcx, main window
-      add(0xBA) add32(message)
-      add(0x45, 0x31, 0xC9) call(PostMessage)               -- PostMessage(main, message, PLACE + view, 0)
-      goOn()
+      local function post(high)                             -- PostMessage(main, message, high * 2^32 + view, 0)
+        save()
+        add(0x49, 0xB8) add32(0) add32(high)                -- mov r8, high * 2^32
+        add(0x49, 0x01, 0xC8)                               -- add r8, rcx
+        add(0x48, 0xB9) add64(hwnd)                         -- mov rcx, main window
+        add(0xBA) add32(message)
+        add(0x45, 0x31, 0xC9) call(PostMessage)
+        goOn()
+      end
+      moved() post(1)                                       -- PLACE
+      moving()
+      add(0x41, 0xF6, 0x41, 0x20, 0xC0)                     -- test byte [r9+20h], SWP_SHOWWINDOW | SWP_HIDEWINDOW
+      add(0x74, 0x0F)                                       -- jz on
+      add(0x48, 0xB8) add64(open)                           -- mov rax, open
+      add(0x80, 0x38, 0x00)                                 -- cmp byte [rax], 0
+      add(0x74, 0x0C)                                       -- je not yet
+      -- on:
+      add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)            -- jmp old
+      -- not yet:
+      add(0x41, 0x81, 0x61, 0x20, 0x3F, 0xFF, 0xFF, 0xFF)   -- and dword [r9+20h], ~(SWP_SHOWWINDOW | SWP_HIDEWINDOW)
+      post(2)                                               -- PAINT
     end)
   end
   return guards[k]
@@ -2788,6 +2812,25 @@ local function settle(h)
   return 4
 end
 
+-- A view that comes up or goes away: the page around it is drawn first, then the view follows, so both change together.
+-- Drawn right now, because Qt would only do it after Fusion has rebuilt its menus (0.3 s): it draws at once when Windows
+-- asks the view to draw itself, but the panel covers the view and Windows never asks.
+local function on(h) return bit.band(tonumber(getLong(h, -16)), 0x10000000) ~= 0 end      -- WS_VISIBLE
+local function paint(h)
+  local w = widgetOf(h)
+  if w == nil or on(h) == isVisible(w) then return 0 end
+  pcall(repaint, windowOf(w), 0, 0, 1, 1)                   -- one pixel, now: all that waits is drawn along with it
+  open[0] = 1
+  for _, want in ipairs{ true, false } do                   -- another comp: its view first, then the old one goes
+    for _, x in ipairs(handles) do
+      w = widgetOf(x)
+      if w ~= nil and isVisible(w) == want and on(x) ~= want then showWindow(x, want and 8 or 0) end      -- SHOWNA, HIDE
+    end
+  end
+  open[0] = 0
+  return 1
+end
+
 local page = ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04)      -- first byte: ask() is running; at 8: what was asked for
 if page == nil then error("no memory", 0) end
 local wanted = ffi.cast("int64_t*", page) + 1
@@ -2795,7 +2838,8 @@ local told = false
 local function ask()
   local n = tonumber(wanted[0])
   local ok, r
-  if n >= PLACE then ok, r = pcall(settle, n - PLACE)
+  if n >= PAINT then ok, r = pcall(paint, n - PAINT)
+  elseif n >= PLACE then ok, r = pcall(settle, n - PLACE)
   elseif n >= 2 then return handles[n - 1] or 0
   else ok, r = pcall(find) end
   if ok then return r end
@@ -2809,7 +2853,8 @@ end
 
 -- in front of the main window's procedure: our message with wParam 0 is answered with a number (is it here?), with 1
 -- ask() looks for the views and answers with the visible one, with 2, 3, ... it goes through all views of that look (0 =
--- no more), with PLACE + a view it checks that view's place (0 and 1 = right, 3 = can't, others = put right). Every other message goes on untouched.
+-- no more), with PLACE + a view it checks that view's place (0 and 1 = right, 3 = can't, others = put right), with PAINT + a view that comes
+-- up or goes away that happens. Every other message goes on untouched.
 local L = ffi.cast(voidp, ffi.cast("uintptr_t", state))
 local settop, pushvalue = address(LUA, "lua_settop"), address(LUA, "lua_pushvalue")
 local pcallAt, tointeger = address(LUA, "lua_pcall"), address(LUA, "lua_tointeger")

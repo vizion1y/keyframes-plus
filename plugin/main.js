@@ -284,7 +284,7 @@ function settleView(now) {
     if (!helper || settling || now < settleAt) return;
     settling = true;
     settleAt = now + (now - shownAt < 1500 ? 0 : idleFor(3000) ? 1000 : 200);
-    W.call(rmain, msg, 0x100000000n + host, 1000).then((r) => { if (r > 1n) note('the view was out of place: ' + (r === 3n ? 'left there' : 'put right') + ' (' + r + ')'); }).finally(() => { settling = false; });
+    W.call(rmain, msg, 0x100000000n + host, 1000).then((r) => { if (r === 3n) note('the view does not go where it belongs'); }).finally(() => { settling = false; });
 }
 // the hidden views, after Resolve's window was minimized or got another place or size: so they come up in the right place
 let frame = '', frameAt = 0;

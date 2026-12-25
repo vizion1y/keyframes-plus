@@ -21,6 +21,7 @@ html.placed body { position: absolute; height: auto; transform: translateZ(0); o
 html.placed #app { overflow: hidden; }
 /* inside Fusion's view: what a growing view uncovers before the page follows */
 html.inside.placed { background: var(--bg); }
+html.inside.placed #app { border: 0; }   /* Resolve draws the line around the view itself */
 #header { height: 24px; flex: none; background: var(--header); display: flex; align-items: stretch;
   padding: 0 0 0 8px; border-bottom: 1px solid #090909; }
 #header > #title, #header > #status { align-self: center; }
