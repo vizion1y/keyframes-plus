@@ -11,11 +11,11 @@ const numMul = (e) => (e.shiftKey ? 10 : e.ctrlKey ? 0.1 : 1);
 const numMeasure = document.createElement('canvas').getContext('2d');
 // caret position under the mouse, for a click into a box that already has the focus
 function caretAt(inp, clientX) {
-  const cs = getComputedStyle(inp), r = inp.getBoundingClientRect(), v = inp.value;
+  const cs = getComputedStyle(inp), r = inp.getBoundingClientRect(), left = leftOf(inp), v = inp.value;
   numMeasure.font = cs.font;
   const w = (n) => numMeasure.measureText(v.slice(0, n)).width;
   const padL = parseFloat(cs.paddingLeft) + parseFloat(cs.borderLeftWidth), padR = parseFloat(cs.paddingRight) + parseFloat(cs.borderRightWidth);
-  const x0 = /right|end/.test(cs.textAlign) ? r.left + padL + Math.max(0, r.width - padL - padR - w(v.length)) : r.left + padL - inp.scrollLeft;
+  const x0 = /right|end/.test(cs.textAlign) ? left + padL + Math.max(0, r.width - padL - padR - w(v.length)) : left + padL - inp.scrollLeft;
   let best = 0, bd = Infinity;
   for (let i = 0; i <= v.length; i++) { const d = Math.abs(x0 + w(i) - clientX); if (d < bd) { bd = d; best = i; } }
   return best;
@@ -36,7 +36,7 @@ function numDrag(inp, spec) {
   inp.addEventListener('mousedown', (e) => {
     if (e.button !== 0 || inp.disabled || inp.classList.contains('typing') || act || easeAct) return;
     e.preventDefault();   // no focus and no text selection yet: a drag or a click decides
-    numPend = { inp, spec, x0: e.clientX, last: e.clientX, focused: document.activeElement === inp, drag: false };
+    numPend = { inp, spec, x0: e.clientX, last: e.clientX, focused: inp.ownerDocument.activeElement === inp, drag: false };
     if (spec.prepare) spec.prepare();
   });
 }
@@ -342,26 +342,27 @@ for (const g of document.querySelectorAll('#grips i')) {
 // Popups are positioned in the panel's coordinates: event / getBoundingClientRect positions minus OX, OY.
 let OX = 0, OY = 0;
 const PW = () => document.body.clientWidth, PH = () => document.body.clientHeight;
-// room for popups and menus, in panel coordinates: docked they may reach past the panel over Resolve (the window
-// covers the display), floating they stay in the window
-const SW = () => window.innerWidth - OX, SH = () => window.innerHeight - OY;
+// room for popups and menus, in panel coordinates (left, top, right, bottom): docked they may reach past the panel over
+// Resolve (the window, or the one for popups, covers the display), floating they stay in the window
+const SW = () => (POP.win ? POP.win.innerWidth - POP.x : window.innerWidth - OX), SH = () => (POP.win ? POP.win.innerHeight - POP.y : window.innerHeight - OY);
+const SL = () => -(POP.win ? POP.x : OX), ST = () => -(POP.win ? POP.y : OY);
 // tell the main process where clicks belong to us besides the panel: open menus / popups, and a drag that
-// started in the panel
+// started in the panel (with a window for popups: in one of them)
 let lastCap = '[[],false]', capAt = 0, touched = 0;   // popups open and close through a click or a key
 for (const ev of ['mousedown', 'mouseup', 'keydown', 'contextmenu']) window.addEventListener(ev, () => { touched = performance.now(); }, true);
 setInterval(() => {
-  if (!document.documentElement.classList.contains('placed')) return;
-  const now = performance.now();
+  if (!POP.win && !document.documentElement.classList.contains('placed')) return;
+  const now = performance.now(), held = POP.win ? POP.down : !!mouseDown;
   if (lastCap === '[[],false]' && !mouseDown && now - touched > 1000 && now - capAt < 500) return;
   capAt = now;
   const rs = [];
   for (const id of ['cmenu', 'menu', 'settings', 'kedit', 'prompt']) {
-    const el = document.getElementById(id); if (!el) continue;
+    const el = $(id); if (!el) continue;
     const r = el.getBoundingClientRect();
     if (r.width > 0 && r.height > 0) rs.push([Math.floor(r.left), Math.floor(r.top), Math.ceil(r.width), Math.ceil(r.height)]);
   }
-  const k = JSON.stringify([rs, !!mouseDown]);
-  if (k !== lastCap) { lastCap = k; window.kf.capture(rs, !!mouseDown); }
+  const k = JSON.stringify([rs, held]);
+  if (k !== lastCap) { lastCap = k; window.kf.capture(rs, held); }
 }, 20);
 let placedWH = '';
 window.kf.onPlace((r) => {

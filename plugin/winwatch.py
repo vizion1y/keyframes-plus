@@ -5,7 +5,9 @@
 # It also reports activity ({"act": true}): a click, key press or wheel in Resolve or the panel, a held mouse button,
 # another window coming to the front, Resolve minimized or restored. Without any of those nothing in Fusion changes
 # except while it plays, so the panel stops asking Fusion all the time.
-import sys, os, json, time, threading, ctypes
+# And it guards the panel's process: the panel's window is a child of Resolve's, so Resolve's interface can wait for it.
+# If it stops answering, its process is ended (Resolve then goes on with its own view) and started again.
+import sys, os, json, time, threading, subprocess, ctypes
 from ctypes import wintypes
 
 u = ctypes.windll.user32
@@ -21,6 +23,8 @@ except Exception:
 
 hwnd = [0]
 pids = set()   # the panel's processes and Resolve's
+guarded = [None]   # {hwnd, pid, cmd}
+ended = [False]
 
 
 class LII(ctypes.Structure):
@@ -72,12 +76,47 @@ def reader():
             if h:
                 pids.add(pid_of(h))
             hwnd[0] = h
+            guarded[0] = m.get("guard") or guarded[0]
         except Exception:
             pass
-    os._exit(0)   # main.js went away
+    if not ended[0]:
+        os._exit(0)   # main.js went away
+
+
+def answers(h, ms):
+    r = ctypes.c_size_t()
+    return bool(u.SendMessageTimeoutW(wintypes.HWND(h), 0, 0, 0, 0x2, ms, ctypes.byref(r)))   # WM_NULL, give up on a hung window
+
+
+def guard():
+    since = 0
+    while True:
+        time.sleep(0.5)
+        g = guarded[0]
+        if not g or not u.IsWindow(wintypes.HWND(g["hwnd"])) or answers(g["hwnd"], 1000):
+            since = 0
+            continue
+        now = time.perf_counter()
+        since = since or now
+        # while Resolve itself is busy (a project loads) the panel may be waiting for it
+        if now - since < (3 if answers(hwnd[0], 300) else 12):
+            continue
+        if u.IsWindow(wintypes.HWND(g["hwnd"])) and pid_of(g["hwnd"]) == g["pid"]:
+            ended[0] = True
+            k = ctypes.windll.kernel32
+            k.OpenProcess.restype = wintypes.HANDLE
+            p = k.OpenProcess(0x100001, False, g["pid"])   # terminate, wait
+            if p:
+                k.TerminateProcess(wintypes.HANDLE(p), 1)
+                k.WaitForSingleObject(wintypes.HANDLE(p), 5000)
+            time.sleep(1)
+            env = dict(os.environ, KF_HANGS=str(int(os.environ.get("KF_HANGS") or 0) + 1))
+            subprocess.Popen(g["cmd"], env=env, creationflags=0x08000008, close_fds=True)   # detached, no console window
+        os._exit(0)
 
 
 threading.Thread(target=reader, daemon=True).start()
+threading.Thread(target=guard, daemon=True).start()
 
 last = None
 last_down = None

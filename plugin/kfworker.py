@@ -1,6 +1,6 @@
 # Keyframes panel - Fusion worker (by vizion1y)
 # External scripting (fusionscript). Talks to the panel over stdin/stdout, one JSON object per line.
-import sys, os, json, time, tempfile, threading
+import sys, os, json, time, tempfile, threading, zlib
 
 MOD = r"C:\ProgramData\Blackmagic Design\DaVinci Resolve\Support\Developer\Scripting\Modules"
 if MOD not in sys.path:
@@ -9,12 +9,12 @@ if MOD not in sys.path:
 
 _out_lock = threading.Lock()
 
-# a small rotating log, so a bug report has something to look at: %LOCALAPPDATA%\vizion1y-keyframes\worker.log
+# a small rotating log, so a bug report has something to look at: %LOCALAPPDATA%\vizion1y-keyframes-inside\worker.log
+DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "vizion1y-keyframes-inside")
 try:
     import logging, logging.handlers
-    _ld = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "vizion1y-keyframes")
-    os.makedirs(_ld, exist_ok=True)
-    _lh = logging.handlers.RotatingFileHandler(os.path.join(_ld, "worker.log"), maxBytes=512 * 1024, backupCount=2, encoding="utf-8")
+    os.makedirs(DATA_DIR, exist_ok=True)
+    _lh = logging.handlers.RotatingFileHandler(os.path.join(DATA_DIR, "worker.log"), maxBytes=512 * 1024, backupCount=2, encoding="utf-8")
     _lh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     log = logging.getLogger("kf")
     log.addHandler(_lh)
@@ -2051,14 +2051,14 @@ def dock_held(mypids):
     return dict(_dock_last or {"visible": False}, **w) if w else {"visible": False}
 
 
-def dock_info(c, mypids):
+def dock_info(c, mypids, rect=True):
     global _dock_last
-    r = dock_look(c, mypids)
+    r = dock_look(c, mypids, rect)
     _dock_last = r
     return r
 
 
-def dock_look(c, mypids):
+def dock_look(c, mypids, rect=True):
     import ctypes
     u = ctypes.windll.user32
     r = {"visible": False}
@@ -2077,6 +2077,8 @@ def dock_look(c, mypids):
         r["page"] = None
     if not r["visible"]:
         _kview["v"] = None   # shown again it may be another view object
+        return r
+    if not rect:             # the panel sits inside the view: Resolve places it
         return r
     a = None
     v = _kview["v"]
@@ -2358,7 +2360,9 @@ def plain_window(our):
 #   version is left alone from then on.
 # The interface thread gets a Lua state of its own: Fusion's shared one must never run on two threads. A message hook
 # hands it over: a few bytes of native code pass every message on, except ours, which calls lua_pcall there.
-BUTTON_LUA = r"""
+# HWND = the window whose thread runs it, JOB = the job, which gets HWND, its own Lua state and the number of the window
+# message NAME (only if a name is given). A job that returns a function stays: its state is not closed.
+HAND_LUA = r"""
 local ok, answer = pcall(function()
   jit.off(true, true)   -- this script only, not Fusion's whole Lua state
   local ffi = require("ffi")
@@ -2383,6 +2387,7 @@ local ok, answer = pcall(function()
   local openlibs = fn(LUA, "luaL_openlibs", "void(*)(void*)")
   local load = fn(LUA, "luaL_loadstring", "int(*)(void*, const char*)")
   local pushnumber = fn(LUA, "lua_pushnumber", "void(*)(void*, double)")
+  local typeOf = fn(LUA, "lua_type", "int(*)(void*, int)")
   local tolstring = fn(LUA, "lua_tolstring", "const char*(*)(void*, int, size_t*)")
   local close = fn(LUA, "lua_close", "void(*)(void*)")
   local pcallAt, nextHook = address(LUA, "lua_pcall"), address(USER, "CallNextHookEx")
@@ -2397,13 +2402,14 @@ local ok, answer = pcall(function()
   local thread = threadOf(h, pid)
   if thread == 0 or pid[0] ~= C.kfp_pid() then return "not Resolve's window" end
   local message = register("KeyframesPlus.Button")
-  if message == 0 then return "no message" end
+  local ours = NAME and register(NAME) or 0
+  if message == 0 or (NAME and ours == 0) then return "no message" end
 
   local L = newstate()
   if L == nil then return "no Lua state" end
   openlibs(L)
   if load(L, JOB) ~= 0 then close(L) return "job does not compile" end
-  pushnumber(L, HWND)
+  pushnumber(L, HWND) pushnumber(L, tonumber(ffi.cast("uintptr_t", L))) pushnumber(L, ours)
 
   local b = {}
   local function add(...) for _, v in ipairs{...} do b[#b + 1] = v end end
@@ -2419,7 +2425,7 @@ local ok, answer = pcall(function()
   add(0x75, 47)                                      -- jne next
   add(0x48, 0x83, 0xEC, 0x28)                        -- sub rsp, 28h
   add(0x48, 0xB9) addPtr(L)                          -- mov rcx, L
-  add(0xBA) add32(1)                                 -- mov edx, 1   (arguments)
+  add(0xBA) add32(3)                                 -- mov edx, 3   (arguments)
   add(0x41, 0xB8) add32(1)                           -- mov r8d, 1   (results)
   add(0x45, 0x31, 0xC9)                              -- xor r9d, r9d
   add(0x48, 0xB8) addPtr(pcallAt) add(0xFF, 0xD0)    -- mov rax, lua_pcall / call rax
@@ -2439,6 +2445,7 @@ local ok, answer = pcall(function()
   local done = send(h, message, 0, 0, 0, 2000, nil)
   unhook(hook)                                       -- the 4 KB stay: a message may still be passing through
   if done == 0 then return "busy" end                -- L stays too: the job may still be running
+  if typeOf(L, -1) == 6 then return "ready" end
   local s = tolstring(L, -1, nil)
   local r = s ~= nil and ffi.string(s) or "no answer"
   close(L)
@@ -2492,7 +2499,7 @@ free(name) free(native) free(ours)
 return answer
 """
 
-BUTTON_MARK = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "vizion1y-keyframes", "button-rename.txt")
+BUTTON_MARK = os.path.join(DATA_DIR, "button-rename.txt")
 # state: "new" (not tried), "ask" (waiting for the answer), "check" (answered, does Resolve go on?), "done"
 _button = {"state": "new", "since": None, "tok": 0, "t": 0.0}
 
@@ -2546,7 +2553,7 @@ def button_tick(c, r):
                 pass
             with open(BUTTON_MARK, "w", encoding="utf-8") as fh:
                 fh.write(v)
-            b["tok"] = lua_inside(c, "button", "local HWND = %d\nlocal JOB = [==[%s]==]\n" % (int(r["rh"]), BUTTON_JOB) + BUTTON_LUA)
+            b["tok"] = lua_inside(c, "button", "local HWND = %d\nlocal JOB = [==[%s]==]\n" % (int(r["rh"]), BUTTON_JOB) + HAND_LUA)
             b["t"] = t
             b["state"] = "ask"
         elif b["state"] == "ask":
@@ -2562,6 +2569,236 @@ def button_tick(c, r):
     except Exception as e:
         b["state"] = "done"
         log.warning("Keyframes button: %s", e)
+
+
+# ---------------- the panel inside Fusion's Keyframes view ----------------
+# The panel's window is a child window of the Keyframes view: Resolve moves, cuts off, hides and shows it like a part of
+# the view. Windows can only put it there if the view has a window handle of its own, which Resolve's views don't have.
+# INSIDE_JOB is a small helper that lives on Resolve's interface thread from then on, in a Lua state of its own. Asked by
+# a window message (from inside.js) it looks for the Keyframes views (every comp has one), has Qt give each a handle and
+# answers with the handle of the one that is visible. Nothing runs in Resolve in between.
+# - Put there once per Resolve session, when the Fusion page is showing and Resolve is idle, the same way as the button
+#   text above. A second panel start finds it there and uses it again.
+# - Everything is looked up first (Qt 5.15, the classes, every function). If anything is missing nothing is touched and
+#   the panel lies on top of the view, as it does without all this.
+# - INSIDE_MARK exists while it is being put there. Found at the next start, Resolve did not survive it: this Resolve
+#   version is left alone from then on.
+# - A view that is about to be destroyed (project closed) would take the panel's window with it. A few bytes of native
+#   code in front of the view's window procedure let go of it first (hidden, no longer a child).
+INSIDE_JOB = r"""
+local hwnd, state, message = ...
+jit.off()
+local ffi = require("ffi")
+ffi.cdef [[
+  void* GetModuleHandleA(const char*); void* GetProcAddress(void*, const char*);
+  void* VirtualAlloc(void*, size_t, uint32_t, uint32_t); int VirtualProtect(void*, size_t, uint32_t, uint32_t*);
+]]
+local function address(dll, name)
+  local m = ffi.C.GetModuleHandleA(dll)
+  local p = m ~= nil and ffi.C.GetProcAddress(m, name) or nil
+  if p == nil then error("missing " .. name, 0) end
+  return p
+end
+-- every C type is parsed once: a state has room for 65536 and never frees one
+local function fn(dll, name, sig) return ffi.cast(sig, address(dll, name)) end
+local CORE, GUI, WIDGETS, USER, LUA = "Qt5Core.dll", "Qt5Gui.dll", "Qt5Widgets.dll", "user32.dll", "lua5.1.dll"
+local version = fn(CORE, "qVersion", "const char*(*)(void)")
+if not ffi.string(version()):match("^5%.15%.") then return "other Qt" end
+local allWidgets = fn(WIDGETS, "?allWidgets@QApplication@@SA?AV?$QList@PEAVQWidget@@@@XZ", "void*(*)(void*)")
+local dispose = fn(CORE, "?dispose@QListData@@SAXPEAUData@1@@Z", "void(*)(void*)")
+local className = fn(CORE, "?className@QMetaObject@@QEBAPEBDXZ", "const char*(*)(const void*)")
+local parentOf = fn(CORE, "?parent@QObject@@QEBAPEAV1@XZ", "void*(*)(const void*)")
+local isVisible = fn(WIDGETS, "?isVisible@QWidget@@QEBA_NXZ", "bool(*)(const void*)")
+local windowOf = fn(WIDGETS, "?window@QWidget@@QEBAPEAV1@XZ", "void*(*)(const void*)")
+local toGlobal = fn(WIDGETS, "?mapToGlobal@QWidget@@QEBA?AVQPoint@@AEBV2@@Z", "void*(*)(const void*, int*, const int*)")
+local setAttribute = fn(WIDGETS, "?setAttribute@QWidget@@QEAAXW4WidgetAttribute@Qt@@_N@Z", "void(*)(void*, int, bool)")
+local winId = fn(WIDGETS, "?winId@QWidget@@QEBA_KXZ", "uintptr_t(*)(const void*)")
+local handleOf = fn(WIDGETS, "?windowHandle@QWidget@@QEBAPEAVQWindow@@XZ", "void*(*)(const void*)")
+local setGeometry = fn(GUI, "?setGeometry@QWindow@@QEAAXAEBVQRect@@@Z", "void(*)(void*, const int*)")
+local appTest = fn(CORE, "?testAttribute@QCoreApplication@@SA_NW4ApplicationAttribute@Qt@@@Z", "bool(*)(int)")
+local appSet = fn(CORE, "?setAttribute@QCoreApplication@@SAXW4ApplicationAttribute@Qt@@_N@Z", "void(*)(int, bool)")
+local getLong = fn(USER, "GetWindowLongPtrW", "intptr_t(*)(uintptr_t, int)")
+local setLong = fn(USER, "SetWindowLongPtrW", "intptr_t(*)(uintptr_t, int, intptr_t)")
+local MetaFn, voidp, voidpp, voidppp = ffi.typeof("const void*(*)(const void*)"), ffi.typeof("void*"), ffi.typeof("void**"), ffi.typeof("void***")
+local charp, intp, intpp, uptrpp, intptr = ffi.typeof("char*"), ffi.typeof("int*"), ffi.typeof("int**"), ffi.typeof("uintptr_t**"), ffi.typeof("intptr_t")
+local zero, list = ffi.new("int[2]"), ffi.new("void*[1]")
+local spot, base, box = ffi.new("int[2]"), ffi.new("int[2]"), ffi.new("int[4]")
+
+local function code(write)      -- native code from a list of bytes
+  local b = {}
+  local function add(...) for _, v in ipairs{...} do b[#b + 1] = v end end
+  local function add32(v) for i = 0, 3 do add(math.floor(v / 256 ^ i) % 256) end end
+  local function add64(p)
+    local c = ffi.cast("uint8_t*", ffi.new("uintptr_t[1]", ffi.cast("uintptr_t", p)))
+    for i = 0, 7 do add(c[i]) end
+  end
+  local function call(p) add(0x48, 0xB8) add64(p) add(0xFF, 0xD0) end      -- mov rax, p / call rax
+  write(add, add32, add64, call, b)
+  local mem = ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04)
+  if mem == nil then error("no memory", 0) end
+  local p = ffi.cast("uint8_t*", mem)
+  for i, v in ipairs(b) do p[i - 1] = v end
+  if ffi.C.VirtualProtect(mem, 4096, 0x20, ffi.new("uint32_t[1]")) == 0 then error("not executable", 0) end
+  return mem
+end
+
+-- in front of a view's window procedure: on WM_DESTROY its child window (the panel) is hidden and handed to the desktop
+local GetWindow, ShowWindow, SetParent = address(USER, "GetWindow"), address(USER, "ShowWindow"), address(USER, "SetParent")
+local guards = {}      -- one per window procedure; all of Qt's windows share the same one
+local function guard(old)
+  local k = tostring(old)
+  if not guards[k] then
+    guards[k] = code(function(add, add32, add64, call)
+      add(0x83, 0xFA, 0x02)                                 -- cmp edx, WM_DESTROY
+      add(0x74, 0x0C)                                       -- je gone
+      add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)            -- jmp old
+      -- gone:
+      add(0x48, 0x83, 0xEC, 0x58)                           -- sub rsp, 58h
+      add(0x48, 0x89, 0x4C, 0x24, 0x28)                     -- mov [rsp+28h], rcx
+      add(0x48, 0x89, 0x54, 0x24, 0x30)                     -- mov [rsp+30h], rdx
+      add(0x4C, 0x89, 0x44, 0x24, 0x38)                     -- mov [rsp+38h], r8
+      add(0x4C, 0x89, 0x4C, 0x24, 0x40)                     -- mov [rsp+40h], r9
+      add(0xBA) add32(5) call(GetWindow)                    -- GetWindow(view, GW_CHILD)
+      add(0x48, 0x89, 0x44, 0x24, 0x48)                     -- mov [rsp+48h], rax
+      add(0x48, 0x85, 0xC0)                                 -- test rax, rax
+      add(0x74, 36)                                         -- jz back
+      add(0x48, 0x89, 0xC1, 0x31, 0xD2) call(ShowWindow)    -- ShowWindow(child, SW_HIDE)
+      add(0x48, 0x8B, 0x4C, 0x24, 0x48, 0x31, 0xD2) call(SetParent)      -- SetParent(child, NULL)
+      -- back:
+      add(0x48, 0x8B, 0x4C, 0x24, 0x28)
+      add(0x48, 0x8B, 0x54, 0x24, 0x30)
+      add(0x4C, 0x8B, 0x44, 0x24, 0x38)
+      add(0x4C, 0x8B, 0x4C, 0x24, 0x40)
+      add(0x48, 0x83, 0xC4, 0x58)                           -- add rsp, 58h
+      add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)            -- jmp old
+    end)
+  end
+  return guards[k]
+end
+
+local function meta(o) return ffi.cast(MetaFn, ffi.cast(voidppp, o)[0][0])(o) end
+local function winidOf(w) return ffi.cast(uptrpp, ffi.cast(charp, w) + 40)[0][0] end
+local keyframes      -- the class of the Keyframes view, once one was seen
+local function find()
+  list[0] = nil
+  allWidgets(list)
+  local d, at, views = ffi.cast(intp, list[0]), ffi.cast(voidpp, ffi.cast(charp, list[0]) + 16), {}
+  for i = d[2], d[3] - 1 do
+    local m = meta(at[i])
+    if m == keyframes or (keyframes == nil and ffi.string(className(m)) == "Fusion::KeyFrameWindow") then
+      keyframes = m
+      local p = parentOf(at[i])
+      if p ~= nil and ffi.string(className(meta(p))) == "Fusion::MultiView" then views[#views + 1] = p end
+    end
+  end
+  dispose(list[0])
+  local answer = 0
+  for _, w in ipairs(views) do
+    local h, seen = winidOf(w), isVisible(w)
+    if h == 0 then
+      -- measured before it has a handle: Qt places the new window wrong when the widgets around it have none
+      toGlobal(w, spot, zero) toGlobal(windowOf(w), base, zero)
+      local r = ffi.cast(intpp, ffi.cast(charp, w) + 40)[0]
+      local wide, high = r[7] - r[5], r[8] - r[6]
+      local before = appTest(4)
+      if not before then appSet(4, true) end                -- AA_DontCreateNativeWidgetSiblings
+      setAttribute(w, 101, true)                            -- WA_DontCreateNativeAncestors
+      h = winId(w)
+      if not before then appSet(4, false) end
+      local win = handleOf(w)
+      if seen and win ~= nil then
+        box[0], box[1] = spot[0] - base[0], spot[1] - base[1]
+        box[2], box[3] = box[0] + wide, box[1] + high
+        setGeometry(win, box)
+      end
+    end
+    local now = getLong(h, -4)
+    local mine = false
+    for _, g in pairs(guards) do if now == ffi.cast(intptr, g) then mine = true end end
+    if h ~= 0 and not mine then setLong(h, -4, ffi.cast(intptr, guard(now))) end
+    if seen and answer == 0 then answer = tonumber(h) end
+  end
+  return answer
+end
+
+local told = false
+local function ask()
+  local ok, r = pcall(find)
+  if ok then return r end
+  if not told then
+    told = true
+    local f = io.open((os.getenv("TEMP") or ".") .. "\\vizion1y_kf_inside_error.txt", "w")
+    if f then f:write(tostring(r)) f:close() end
+  end
+  return -1
+end
+
+-- in front of the main window's procedure: our message with wParam 0 is answered with a number (is it here?), with any
+-- other wParam ask() runs and its result is the answer. Every other message goes on untouched.
+local L = ffi.cast(voidp, ffi.cast("uintptr_t", state))
+local flag = ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04)      -- set while ask() runs
+if flag == nil then error("no memory", 0) end
+local settop, pushvalue = address(LUA, "lua_settop"), address(LUA, "lua_pushvalue")
+local pcallAt, tointeger = address(LUA, "lua_pcall"), address(LUA, "lua_tointeger")
+local old = getLong(hwnd, -4)
+if old == 0 then error("no window procedure", 0) end
+local proc = code(function(add, add32, add64, call, b)
+  add(0x81, 0xFA) add32(message)                            -- cmp edx, message
+  add(0x74, 0x0C)                                           -- je ours
+  add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)                -- jmp old
+  -- ours:
+  add(0x4D, 0x85, 0xC0)                                     -- test r8, r8
+  add(0x75, 0x06)                                           -- jnz work
+  add(0xB8) add32(0x4B46) add(0xC3)                         -- return 4B46h
+  -- work:
+  add(0x48, 0x83, 0xEC, 0x28)                               -- sub rsp, 28h
+  add(0x48, 0xB8) add64(flag)                               -- mov rax, flag
+  add(0x80, 0x38, 0x00)                                     -- cmp byte [rax], 0
+  add(0x74, 0x07)                                           -- je go
+  add(0x31, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3)             -- return 0
+  -- go:
+  add(0xC6, 0x00, 0x01)                                     -- mov byte [rax], 1
+  local function withL() add(0x48, 0xB9) add64(L) end       -- mov rcx, L
+  withL() add(0xBA) add32(1) call(settop)                   -- keep only ask()
+  withL() add(0xBA) add32(1) call(pushvalue)
+  withL() add(0x31, 0xD2, 0x41, 0xB8) add32(1) add(0x45, 0x31, 0xC9) call(pcallAt)
+  withL() add(0xBA, 0xFF, 0xFF, 0xFF, 0xFF) call(tointeger)
+  add(0x48, 0xB9) add64(flag) add(0xC6, 0x01, 0x00)         -- mov byte [flag], 0
+  add(0x48, 0x83, 0xC4, 0x28, 0xC3)                         -- return its result
+end)
+setLong(hwnd, -4, ffi.cast(intptr, proc))
+return ask
+"""
+INSIDE_NAME = "KeyframesPlus.Inside.%08x" % (zlib.crc32(INSIDE_JOB.encode("utf-8")) & 0xffffffff)
+INSIDE_MARK = os.path.join(DATA_DIR, "inside.txt")
+
+
+def inside_install(c, h):
+    """puts the helper into Resolve; answers "ready" or why not"""
+    v = resolve_version()
+    if not v:
+        return "no version"
+    try:
+        with open(INSIDE_MARK, encoding="utf-8") as fh:
+            if fh.read().strip() == v:
+                return "Resolve %s did not survive it last time" % v
+    except FileNotFoundError:
+        pass
+    if not button_idle(h):
+        return "busy"
+    with open(INSIDE_MARK, "w", encoding="utf-8") as fh:
+        fh.write(v)
+    tok = lua_inside(c, "inside", "local HWND = %d\nlocal NAME = %r\nlocal JOB = [==[%s]==]\n" % (int(h), INSIDE_NAME, INSIDE_JOB) + HAND_LUA)
+    t0, lines = now(), None
+    while lines is None and now() - t0 < 6.0:
+        time.sleep(0.01)
+        lines = lua_collect("inside", tok)
+    r = lines[0].split("\t")[-1] if lines else "no answer"
+    log.info("inside Fusion: %s", r)
+    time.sleep(0.2)
+    if button_idle(h):         # Resolve goes on: the mark can go
+        os.remove(INSIDE_MARK)
+    return r
 
 
 # ---------------- commands ----------------
@@ -3884,6 +4121,8 @@ def handle(m):
         return {"x": rc.left / sc, "y": rc.top / sc, "w": (rc.right - rc.left) / sc, "h": (rc.bottom - rc.top) / sc}
     if cmd == "own":
         return set_owner(m["hwnd"])
+    if cmd == "insidename":
+        return {"name": INSIDE_NAME}
     if cmd == "redrawframe":
         # Windows paints a classic caption into the frameless panel window when it is activated or deactivated
         # (WM_NCACTIVATE). The docked window is transparent and covers the display, so that caption stayed visible
@@ -3917,7 +4156,7 @@ def handle(m):
             c = get_comp()
             if c is None:
                 raise RuntimeError("no current comp")
-            r = dock_info(c, m.get("pids"))
+            r = dock_info(c, m.get("pids"), not m.get("light"))
             button_tick(c, r)
             return r
         except Hold:
@@ -3925,6 +4164,8 @@ def handle(m):
     c = comp_now(edit=True)
     if c is None:
         raise RuntimeError("no current comp")
+    if cmd == "inside":
+        return {"state": inside_install(c, resolve_window())}
     _mode.edit = True      # from here on it waits for Resolve; the main loop ends it
     # edits carry the comp they were made in: curve names repeat across comps, so never write into another one
     if cmd in EDIT_CMDS and (not m.get("comp") or m.get("comp") != S.comp_name):

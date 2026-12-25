@@ -19,6 +19,8 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
 html.placed, html.placed body { background: transparent; }   /* #app paints the panel (body's colour would fill the whole window) */
 html.placed body { position: absolute; height: auto; transform: translateZ(0); overflow: visible; }   /* menus may reach past the panel */
 html.placed #app { overflow: hidden; }
+/* inside Fusion's view: what a growing view uncovers before the page follows */
+html.inside.placed { background: var(--bg); }
 #header { height: 24px; flex: none; background: var(--header); display: flex; align-items: stretch;
   padding: 0 0 0 8px; border-bottom: 1px solid #090909; }
 #header > #title, #header > #status { align-self: center; }
@@ -225,6 +227,7 @@ body.undocked #app { border: 1px solid #3a3a3a; }
 <div id="kedit" hidden></div>
 <div id="prompt" hidden></div>
 <div id="msg"></div>
+<script src="js/popup.js"></script>
 <script src="js/core.js"></script>
 <script src="js/draw.js"></script>
 <script src="js/fusion.js"></script>

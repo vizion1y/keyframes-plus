@@ -1,5 +1,11 @@
 const { contextBridge, ipcRenderer } = require('electron/renderer');
 contextBridge.exposeInMainWorld('kf', {
+    // inside Fusion's Keyframes view (main.js), not a window on top of it (main-overlay.js)
+    inside: process.argv.includes('--kf-inside'),
+    grab: () => ipcRenderer.invoke('kf:grab'),
+    onFocused: (fn) => ipcRenderer.on('kf:focused', (_e, on) => fn(on)),
+    onPop: (fn) => ipcRenderer.on('kf:pop', (_e, r) => fn(r)),
+    popFocus: (on) => ipcRenderer.invoke('kf:popFocus', on),
     ask: (cmd, extra) => ipcRenderer.invoke('kf:ask', cmd, extra),
     setDock: (on, openView) => ipcRenderer.invoke('kf:setDock', on, openView),
     focus: (on) => ipcRenderer.invoke('kf:focus', on),

@@ -2,7 +2,7 @@
 // loaded in order by index.html; all files share one scope
 'use strict';
 
-const $ = (id) => document.getElementById(id);
+const $ = (id) => document.getElementById(id) || (POP.win && POP.win.document.getElementById(id));
 const cv = $('cv'), ctx = cv.getContext('2d');
 
 // ---------------- look ----------------
