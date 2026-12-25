@@ -146,6 +146,7 @@ let renRow = null;
 function startRename(row) {
   const i = rowIndexOf(row); if (i < 0) return;
   row = rows[i];
+  if (POP.win) closeSettings();      // it has the keyboard, in a window of its own
   renRow = row;
   const r = cv.getBoundingClientRect();
   const nx = NAME_X() + indentOf(row);

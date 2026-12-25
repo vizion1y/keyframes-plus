@@ -1,6 +1,6 @@
 # Keyframes panel - Fusion worker (by vizion1y)
 # External scripting (fusionscript). Talks to the panel over stdin/stdout, one JSON object per line.
-import sys, os, json, time, tempfile, threading
+import sys, os, json, time, tempfile, threading, zlib
 
 MOD = r"C:\ProgramData\Blackmagic Design\DaVinci Resolve\Support\Developer\Scripting\Modules"
 if MOD not in sys.path:
@@ -10,11 +10,11 @@ if MOD not in sys.path:
 _out_lock = threading.Lock()
 
 # a small rotating log, so a bug report has something to look at: %LOCALAPPDATA%\vizion1y-keyframes\worker.log
+DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "vizion1y-keyframes")
 try:
     import logging, logging.handlers
-    _ld = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "vizion1y-keyframes")
-    os.makedirs(_ld, exist_ok=True)
-    _lh = logging.handlers.RotatingFileHandler(os.path.join(_ld, "worker.log"), maxBytes=512 * 1024, backupCount=2, encoding="utf-8")
+    os.makedirs(DATA_DIR, exist_ok=True)
+    _lh = logging.handlers.RotatingFileHandler(os.path.join(DATA_DIR, "worker.log"), maxBytes=512 * 1024, backupCount=2, encoding="utf-8")
     _lh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     log = logging.getLogger("kf")
     log.addHandler(_lh)
@@ -388,6 +388,7 @@ class Live(object):
 def comp_gone(why):
     log.info("comp %s is gone (%s)", S.comp_name, why)
     reset()
+    _item.update(t=0.0, id=None, it=None, tl=None)
     for h in S.trims.values():      # tool objects of a closed comp: found again by name
         for st in h["log"]:
             st["tools"] = {}
@@ -414,20 +415,21 @@ def comp_now(edit=False, wait=8.0):
             time.sleep(0.02)
 
 
-_item = {"t": 0.0, "id": None}
+_item = {"t": 0.0, "id": None, "it": None, "tl": None}
 
 
 def current_item_id():
     # comps of different clips can share the name "Composition 1": use the timeline item's id too
     t = now()
     if t - _item["t"] > 0.5:
-        _item["t"] = t
         try:
             tl = resolve.GetProjectManager().GetCurrentProject().GetCurrentTimeline()
             it = tl.GetCurrentVideoItem() if tl else None
             _item["id"] = it.GetUniqueId() if it else None
+            _item["it"], _item["tl"] = it, tl
         except Exception:
-            _item["id"] = None
+            _item["id"] = _item["it"] = _item["tl"] = None
+        _item["t"] = t
     return _item["id"]
 
 
@@ -777,7 +779,8 @@ def lua_request(c, job, body):
 
 
 def lua_inside(c, job, body):
-    # the one script that has to run inside Resolve itself: the button text, once per start. It does not use the comp.
+    # the scripts that have to run inside Resolve itself, once per start: the button text and the helper for the Keyframes
+    # view. They don't use the comp.
     _lua_tok[0] += 1
     tok = _lua_tok[0]
     f = lua_file(job)
@@ -2051,14 +2054,14 @@ def dock_held(mypids):
     return dict(_dock_last or {"visible": False}, **w) if w else {"visible": False}
 
 
-def dock_info(c, mypids):
+def dock_info(c, mypids, rect=True):
     global _dock_last
-    r = dock_look(c, mypids)
+    r = dock_look(c, mypids, rect)
     _dock_last = r
     return r
 
 
-def dock_look(c, mypids):
+def dock_look(c, mypids, rect=True):
     import ctypes
     u = ctypes.windll.user32
     r = {"visible": False}
@@ -2077,6 +2080,8 @@ def dock_look(c, mypids):
         r["page"] = None
     if not r["visible"]:
         _kview["v"] = None   # shown again it may be another view object
+        return r
+    if not rect:             # the panel sits inside the view: Resolve places it
         return r
     a = None
     v = _kview["v"]
@@ -2358,7 +2363,9 @@ def plain_window(our):
 #   version is left alone from then on.
 # The interface thread gets a Lua state of its own: Fusion's shared one must never run on two threads. A message hook
 # hands it over: a few bytes of native code pass every message on, except ours, which calls lua_pcall there.
-BUTTON_LUA = r"""
+# HWND = the window whose thread runs it, JOB = the job, which gets HWND, its own Lua state and the number of the window
+# message NAME (only if a name is given). A job that returns a function stays: its state is not closed.
+HAND_LUA = r"""
 local ok, answer = pcall(function()
   jit.off(true, true)   -- this script only, not Fusion's whole Lua state
   local ffi = require("ffi")
@@ -2383,6 +2390,7 @@ local ok, answer = pcall(function()
   local openlibs = fn(LUA, "luaL_openlibs", "void(*)(void*)")
   local load = fn(LUA, "luaL_loadstring", "int(*)(void*, const char*)")
   local pushnumber = fn(LUA, "lua_pushnumber", "void(*)(void*, double)")
+  local typeOf = fn(LUA, "lua_type", "int(*)(void*, int)")
   local tolstring = fn(LUA, "lua_tolstring", "const char*(*)(void*, int, size_t*)")
   local close = fn(LUA, "lua_close", "void(*)(void*)")
   local pcallAt, nextHook = address(LUA, "lua_pcall"), address(USER, "CallNextHookEx")
@@ -2396,14 +2404,15 @@ local ok, answer = pcall(function()
   local pid = ffi.new("uint32_t[1]")
   local thread = threadOf(h, pid)
   if thread == 0 or pid[0] ~= C.kfp_pid() then return "not Resolve's window" end
-  local message = register("KeyframesPlus.Button")
-  if message == 0 then return "no message" end
+  local message = register("KeyframesPlus.Button" .. (NAME or ""))      -- one per job: two scripts may run at the same time
+  local ours = NAME and register(NAME) or 0
+  if message == 0 or (NAME and ours == 0) then return "no message" end
 
   local L = newstate()
   if L == nil then return "no Lua state" end
   openlibs(L)
   if load(L, JOB) ~= 0 then close(L) return "job does not compile" end
-  pushnumber(L, HWND)
+  pushnumber(L, HWND) pushnumber(L, tonumber(ffi.cast("uintptr_t", L))) pushnumber(L, ours)
 
   local b = {}
   local function add(...) for _, v in ipairs{...} do b[#b + 1] = v end end
@@ -2419,7 +2428,7 @@ local ok, answer = pcall(function()
   add(0x75, 47)                                      -- jne next
   add(0x48, 0x83, 0xEC, 0x28)                        -- sub rsp, 28h
   add(0x48, 0xB9) addPtr(L)                          -- mov rcx, L
-  add(0xBA) add32(1)                                 -- mov edx, 1   (arguments)
+  add(0xBA) add32(3)                                 -- mov edx, 3   (arguments)
   add(0x41, 0xB8) add32(1)                           -- mov r8d, 1   (results)
   add(0x45, 0x31, 0xC9)                              -- xor r9d, r9d
   add(0x48, 0xB8) addPtr(pcallAt) add(0xFF, 0xD0)    -- mov rax, lua_pcall / call rax
@@ -2439,6 +2448,7 @@ local ok, answer = pcall(function()
   local done = send(h, message, 0, 0, 0, 2000, nil)
   unhook(hook)                                       -- the 4 KB stay: a message may still be passing through
   if done == 0 then return "busy" end                -- L stays too: the job may still be running
+  if typeOf(L, -1) == 6 then return "ready" end
   local s = tolstring(L, -1, nil)
   local r = s ~= nil and ffi.string(s) or "no answer"
   close(L)
@@ -2492,7 +2502,7 @@ free(name) free(native) free(ours)
 return answer
 """
 
-BUTTON_MARK = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "vizion1y-keyframes", "button-rename.txt")
+BUTTON_MARK = os.path.join(DATA_DIR, "button-rename.txt")
 # state: "new" (not tried), "ask" (waiting for the answer), "check" (answered, does Resolve go on?), "done"
 _button = {"state": "new", "since": None, "tok": 0, "t": 0.0}
 
@@ -2534,19 +2544,28 @@ def button_tick(c, r):
                 b["since"] = None
                 return
             b["state"] = "done"   # whatever happens below: only this one try
-            v = resolve_version()
-            if not v:
-                return
+            marked = False
             try:
-                with open(BUTTON_MARK, encoding="utf-8") as fh:
-                    if fh.read().strip() == v:
-                        log.info("Keyframes button: left alone, Resolve %s did not survive the last rename", v)
-                        return
-            except FileNotFoundError:
-                pass
-            with open(BUTTON_MARK, "w", encoding="utf-8") as fh:
-                fh.write(v)
-            b["tok"] = lua_inside(c, "button", "local HWND = %d\nlocal JOB = [==[%s]==]\n" % (int(r["rh"]), BUTTON_JOB) + BUTTON_LUA)
+                v = resolve_version()
+                if not v or int(r["rh"]) >> 31:      # (Lua has no room for such a window number)
+                    return
+                try:
+                    with open(BUTTON_MARK, encoding="utf-8") as fh:
+                        was = fh.read().split() + [""]
+                        if was[0] == v and was[1] != str(_win.get("pid")):      # the same process is still there: it survived
+                            log.info("Keyframes button: left alone, Resolve %s did not survive the last rename", v)
+                            return
+                except FileNotFoundError:
+                    pass
+                with open(BUTTON_MARK, "w", encoding="utf-8") as fh:
+                    fh.write("%s %s" % (v, _win.get("pid")))
+                marked = True
+                b["tok"] = lua_inside(c, "button", "local HWND = %d\nlocal JOB = [==[%s]==]\n" % (int(r["rh"]), BUTTON_JOB) + HAND_LUA)
+            except Hold:              # Resolve is busy, nothing was sent: later
+                if marked:
+                    os.remove(BUTTON_MARK)
+                b.update(state="new", since=None)
+                raise
             b["t"] = t
             b["state"] = "ask"
         elif b["state"] == "ask":
@@ -2564,6 +2583,810 @@ def button_tick(c, r):
         log.warning("Keyframes button: %s", e)
 
 
+# ---------------- the panel inside Fusion's Keyframes view ----------------
+# The panel's window is a child window in Resolve's window, over the Keyframes view and only as far as that reaches (see
+# the sheet below): it moves, is cut off, goes and comes together with the view. For that the view needs a window handle of
+# its own, which Resolve's views don't have. INSIDE_JOB is a small helper that lives on Resolve's interface thread from
+# then on, in a Lua state of its own. Asked by a window message (from inside.js) it looks for the Keyframes views (every
+# comp has one), has Qt give each a handle and answers with the handle of the one that is visible, or with all of them.
+# In between it only hears of what happens to these views and to Resolve's window.
+# - Put there once per Resolve session, when the Fusion page is showing and Resolve is idle, the same way as the button
+#   text above. A second panel start finds it there and uses it again.
+# - Everything is looked up first (Qt 5.15, the classes, every function). If anything is missing nothing is touched and
+#   the panel lies on top of the view, as it does without all this.
+# - INSIDE_MARK exists while it is being put there. Found by another Resolve process, that one did not survive it: this
+#   helper leaves this Resolve version alone from then on.
+# - When Resolve closes, the panel's window would be destroyed with it: the sheet hands it to the desktop first.
+# - Qt places a view with a handle of its own by where the widgets around it are at that moment and forgets it when they
+#   move later. The helper compares and corrects: whenever the view itself moved, and when main.js asks (settleView).
+INSIDE_JOB = r"""
+local hwnd, state, message = ...
+jit.off()
+local ffi = require("ffi")
+ffi.cdef [[
+  void* GetModuleHandleA(const char*); void* GetProcAddress(void*, const char*);
+  void* VirtualAlloc(void*, size_t, uint32_t, uint32_t); int VirtualProtect(void*, size_t, uint32_t, uint32_t*);
+]]
+local function address(dll, name)
+  local m = ffi.C.GetModuleHandleA(dll)
+  local p = m ~= nil and ffi.C.GetProcAddress(m, name) or nil
+  if p == nil then error("missing " .. name, 0) end
+  return p
+end
+-- every C type is parsed once: a state has room for 65536 and never frees one
+local function fn(dll, name, sig) return ffi.cast(sig, address(dll, name)) end
+local CORE, GUI, WIDGETS, USER, LUA = "Qt5Core.dll", "Qt5Gui.dll", "Qt5Widgets.dll", "user32.dll", "lua5.1.dll"
+local version = fn(CORE, "qVersion", "const char*(*)(void)")
+if not ffi.string(version()):match("^5%.15%.") then return "other Qt" end
+if fn(USER, "SendMessageW", "intptr_t(*)(uintptr_t, uint32_t, uintptr_t, intptr_t)")(hwnd, message, 0, 0) == 0x4B46 then return "ready" end      -- it is here already
+local allWidgets = fn(WIDGETS, "?allWidgets@QApplication@@SA?AV?$QList@PEAVQWidget@@@@XZ", "void*(*)(void*)")
+local topLevels = fn(WIDGETS, "?topLevelWidgets@QApplication@@SA?AV?$QList@PEAVQWidget@@@@XZ", "void*(*)(void*)")
+local findChildren = fn(CORE, "?qt_qFindChildren_helper@@YAXPEBVQObject@@AEBVQString@@AEBUQMetaObject@@PEAV?$QList@PEAX@@V?$QFlags@W4FindChildOption@Qt@@@@@Z",
+  "void(*)(const void*, const void*, const void*, void**, int)")
+local empty = ffi.cast("void*", address(CORE, "?shared_null@QListData@@2UData@1@B"))      -- a QList without anything
+local noName = ffi.new("void*[1]", address(CORE, "?shared_null@QArrayData@@2QBU1@B"))      -- a null QString
+local dispose = fn(CORE, "?dispose@QListData@@SAXPEAUData@1@@Z", "void(*)(void*)")
+local className = fn(CORE, "?className@QMetaObject@@QEBAPEBDXZ", "const char*(*)(const void*)")
+local parentOf = fn(CORE, "?parent@QObject@@QEBAPEAV1@XZ", "void*(*)(const void*)")
+local isVisible = fn(WIDGETS, "?isVisible@QWidget@@QEBA_NXZ", "bool(*)(const void*)")
+local windowOf = fn(WIDGETS, "?window@QWidget@@QEBAPEAV1@XZ", "void*(*)(const void*)")
+local toGlobal = fn(WIDGETS, "?mapToGlobal@QWidget@@QEBA?AVQPoint@@AEBV2@@Z", "void*(*)(const void*, int*, const int*)")
+local setAttribute = fn(WIDGETS, "?setAttribute@QWidget@@QEAAXW4WidgetAttribute@Qt@@_N@Z", "void(*)(void*, int, bool)")
+local winId = fn(WIDGETS, "?winId@QWidget@@QEBA_KXZ", "uintptr_t(*)(const void*)")
+local handleOf = fn(WIDGETS, "?windowHandle@QWidget@@QEBAPEAVQWindow@@XZ", "void*(*)(const void*)")
+local setGeometry = fn(GUI, "?setGeometry@QWindow@@QEAAXAEBVQRect@@@Z", "void(*)(void*, const int*)")
+local geometry = fn(GUI, "?geometry@QWindow@@QEBA?AVQRect@@XZ", "void*(*)(const void*, int*)")
+local widgetOf = fn(WIDGETS, "?find@QWidget@@SAPEAV1@_K@Z", "void*(*)(uintptr_t)")
+local windowRect = fn(USER, "GetWindowRect", "int(*)(uintptr_t, int*)")
+local showWindow = fn(USER, "ShowWindow", "int(*)(uintptr_t, int)")
+local movePos = fn(USER, "SetWindowPos", "int(*)(uintptr_t, uintptr_t, int, int, int, int, unsigned)")
+local repaint = fn(WIDGETS, "?repaint@QWidget@@QEAAXHHHH@Z", "void(*)(void*, int, int, int, int)")
+local appTest = fn(CORE, "?testAttribute@QCoreApplication@@SA_NW4ApplicationAttribute@Qt@@@Z", "bool(*)(int)")
+local appSet = fn(CORE, "?setAttribute@QCoreApplication@@SAXW4ApplicationAttribute@Qt@@_N@Z", "void(*)(int, bool)")
+local childOf = fn(USER, "GetWindow", "uintptr_t(*)(uintptr_t, unsigned)")
+local ancestor = fn(USER, "GetAncestor", "uintptr_t(*)(uintptr_t, unsigned)")
+local findWindow = fn(USER, "FindWindowExA", "uintptr_t(*)(uintptr_t, uintptr_t, const char*, const char*)")
+local getProp = fn(USER, "GetPropA", "void*(*)(uintptr_t, const char*)")
+local setProp = fn(USER, "SetPropA", "int(*)(uintptr_t, const char*, void*)")
+local GDI = "gdi32.dll"
+local rectRegion = fn(GDI, "CreateRectRgn", "void*(*)(int, int, int, int)")
+local getDC, releaseDC = fn(USER, "GetDCEx", "void*(*)(uintptr_t, void*, uint32_t)"), fn(USER, "ReleaseDC", "int(*)(uintptr_t, void*)")
+local putBits = fn(GDI, "StretchDIBits", "int(*)(void*, int, int, int, int, int, int, int, int, const void*, const void*, uint32_t, uint32_t)")
+local storeOf = fn(WIDGETS, "?backingStore@QWidget@@QEBAPEAVQBackingStore@@XZ", "void*(*)(const void*)")
+local imageOf = fn(GUI, "?paintDevice@QBackingStore@@QEAAPEAVQPaintDevice@@XZ", "void*(*)(void*)")
+local storeSize = fn(GUI, "?size@QBackingStore@@QEBA?AVQSize@@XZ", "int*(*)(const void*, int*)")
+local bitsOf = fn(GUI, "?constBits@QImage@@QEBAPEBEXZ", "const char*(*)(const void*)")
+local depthOf, wideOf = fn(GUI, "?depth@QImage@@QEBAHXZ", "int(*)(const void*)"), fn(GUI, "?width@QImage@@QEBAHXZ", "int(*)(const void*)")
+local highOf, lineOf = fn(GUI, "?height@QImage@@QEBAHXZ", "int(*)(const void*)"), fn(GUI, "?bytesPerLine@QImage@@QEBAHXZ", "int(*)(const void*)")
+local fillRect = fn(USER, "FillRect", "int(*)(void*, const int*, void*)")
+local grey = fn(GDI, "CreateSolidBrush", "void*(*)(uint32_t)")(0x282828)
+local compatible, section = fn(GDI, "CreateCompatibleDC", "void*(*)(void*)"), fn(GDI, "CreateDIBSection", "void*(*)(void*, const void*, uint32_t, void**, void*, uint32_t)")
+local selectObject, deleteObject, deleteDC = fn(GDI, "SelectObject", "void*(*)(void*, void*)"), fn(GDI, "DeleteObject", "int(*)(void*)"), fn(GDI, "DeleteDC", "int(*)(void*)")
+local blend = fn(GDI, "GdiAlphaBlend", "int(*)(void*, int, int, int, int, void*, int, int, int, int, uint32_t)")
+local flushDC = fn(GDI, "GdiFlush", "int(*)(void)")
+local minimized = fn(USER, "IsIconic", "int(*)(uintptr_t)")
+local keyState = fn(USER, "GetKeyState", "int16_t(*)(int)")
+local tell = fn(USER, "PostMessageW", "int(*)(uintptr_t, uint32_t, uintptr_t, intptr_t)")
+local regionBox = fn(USER, "GetWindowRgnBox", "int(*)(uintptr_t, int*)")
+local setRegion = fn(USER, "SetWindowRgn", "int(*)(uintptr_t, void*, int)")
+local mapPoints = fn(USER, "MapWindowPoints", "int(*)(uintptr_t, uintptr_t, int*, unsigned)")
+local createWindow = fn(USER, "CreateWindowExA", "uintptr_t(*)(uint32_t, const char*, const char*, uint32_t, int, int, int, int, uintptr_t, uintptr_t, void*, void*)")
+local getLong = fn(USER, "GetWindowLongPtrW", "intptr_t(*)(uintptr_t, int)")
+local setLong = fn(USER, "SetWindowLongPtrW", "intptr_t(*)(uintptr_t, int, intptr_t)")
+local MetaFn, voidp, voidpp, voidppp = ffi.typeof("const void*(*)(const void*)"), ffi.typeof("void*"), ffi.typeof("void**"), ffi.typeof("void***")
+local charp, intp, intpp, uptrpp, intptr = ffi.typeof("char*"), ffi.typeof("int*"), ffi.typeof("int**"), ffi.typeof("uintptr_t**"), ffi.typeof("intptr_t")
+local widgetSet = ffi.cast(voidpp, address(WIDGETS, "?allWidgets@QWidgetPrivate@@2PEAV?$QSet@PEAVQWidget@@@@EA"))
+local zero, list, found = ffi.new("int[2]"), ffi.new("void*[1]"), ffi.new("void*[1]")
+local spot, base, box, is, rc = ffi.new("int[2]"), ffi.new("int[2]"), ffi.new("int[4]"), ffi.new("int[4]"), ffi.new("int[4]")
+
+local function code(write)      -- native code from a list of bytes
+  local b = {}
+  local function add(...) for _, v in ipairs{...} do b[#b + 1] = v end end
+  local function add32(v) for i = 0, 3 do add(math.floor(v / 256 ^ i) % 256) end end
+  local function add64(p)
+    local c = ffi.cast("uint8_t*", ffi.new("uintptr_t[1]", ffi.cast("uintptr_t", p)))
+    for i = 0, 7 do add(c[i]) end
+  end
+  local function call(p) add(0x48, 0xB8) add64(p) add(0xFF, 0xD0) end      -- mov rax, p / call rax
+  write(add, add32, add64, call, b)
+  local mem = ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04)
+  if mem == nil then error("no memory", 0) end
+  local p = ffi.cast("uint8_t*", mem)
+  for i, v in ipairs(b) do p[i - 1] = v end
+  if ffi.C.VirtualProtect(mem, 4096, 0x20, ffi.new("uint32_t[1]")) == 0 then error("not executable", 0) end
+  return mem
+end
+
+-- The panel's window sits on a sheet: a window as big as Resolve's, above the views, cut out to where the view that shows
+-- is. It is never seen itself (it draws nothing, clicks go through it). When a splitter moves an edge of the view only the
+-- cut changes: the panel's picture stands still, like the rest of Resolve. As a child of the view it would jump along with
+-- the view's left and top edge until the page is drawn again. The view goes on drawing Fusion's own keyframes behind it,
+-- so those are there at once when the panel isn't.
+ffi.cdef [[ typedef struct { uint32_t style; void* proc; int a, b; void* instance; void* icon; void* cursor; void* brush; const char* menu; const char* name; } KF_CLASS; ]]
+local SHEET = "KeyframesPlus.Sheet"      -- the class, and what a view calls its sheet
+local instance = ffi.C.GetModuleHandleA(nil)
+local GetWindow, ShowWindow, SetParent = address(USER, "GetWindow"), address(USER, "ShowWindow"), address(USER, "SetParent")
+do
+  local c = ffi.new("KF_CLASS")
+  c.proc = code(function(add, add32, add64, call)
+    add(0x81, 0xFA) add32(0x84) add(0x74, 0x16)             -- cmp edx, WM_NCHITTEST / je hit
+    add(0x83, 0xFA, 0x14) add(0x74, 0x19)                   -- cmp edx, WM_ERASEBKGND / je erase
+    add(0x83, 0xFA, 0x02) add(0x74, 0x1A)                   -- cmp edx, WM_DESTROY / je gone
+    add(0x48, 0xB8) add64(address(USER, "DefWindowProcA")) add(0xFF, 0xE0)
+    add(0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF, 0xC3)     -- hit: return HTTRANSPARENT
+    add(0xB8) add32(1) add(0xC3)                            -- erase: return 1
+    -- gone: Resolve closes. The panel's window is hidden and handed to the desktop
+    add(0x48, 0x83, 0xEC, 0x28)                             -- sub rsp, 28h
+    add(0xBA) add32(5) call(GetWindow)                      -- GetWindow(sheet, GW_CHILD)
+    add(0x48, 0x89, 0x44, 0x24, 0x20)                       -- mov [rsp+20h], rax
+    add(0x48, 0x85, 0xC0, 0x74, 0x24)                       -- test rax, rax / jz over
+    add(0x48, 0x89, 0xC1, 0x31, 0xD2) call(ShowWindow)      -- ShowWindow(panel, SW_HIDE)
+    add(0x48, 0x8B, 0x4C, 0x24, 0x20, 0x31, 0xD2) call(SetParent)      -- SetParent(panel, NULL)
+    add(0x31, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3)           -- over: return 0
+  end)
+  c.instance, c.name = instance, SHEET
+  fn(USER, "RegisterClassA", "unsigned short(*)(const KF_CLASS*)")(c)      -- fails if an earlier helper did it: the same one
+end
+local sheets = {}
+local function sheetOf(h) return findWindow(ancestor(h, 1), 0, SHEET, nil) end
+local function sheet(h)      -- gives a view its sheet
+  local s = sheetOf(h)
+  if s == 0 then s = createWindow(4, SHEET, "", 0x44000000, 0, 0, 32000, 32000, ancestor(h, 1), 0, instance, nil) end      -- NOPARENTNOTIFY; CHILD, CLIPSIBLINGS
+  setProp(h, SHEET, ffi.cast("void*", s))
+  sheets[tonumber(s)] = true
+  local style = tonumber(getLong(h, -16))
+  if childOf(s, 5) == 0 and bit.band(style, 0x04000000) ~= 0 then setLong(h, -16, bit.band(style, bit.bnot(0x04000000))) end      -- CLIPSIBLINGS: it draws under the sheet too
+end
+local corner, shows, strip = ffi.new("int[4]"), ffi.new("int[4]"), ffi.new("int[4]")
+local extent = ffi.new("int[2]")
+local bitmap, pixels = ffi.new("int[10]", { 40, 0, 0, 0x200001 }), ffi.new("void*[1]")      -- BITMAPINFOHEADER: one plane, 32 bits
+-- Windows makes what lies under the sheet black when the sheet goes or gets another cut, and when Resolve's window gets
+-- another size. Qt only draws it again some pictures of the screen later. This shows what Qt has drawn last, right now,
+-- also behind the windows on top of it (x0 y0 x1 y1 in the main window of view h). Its picture has holes where the graphics
+-- card draws (a timeline, a viewer): for a page that comes up (holes) those are filled with Resolve's grey
+local function imageUnder(h)
+  local w = widgetOf(h)
+  local store = w ~= nil and storeOf(windowOf(w)) or nil
+  if store == nil or storeSize(store, extent)[0] <= 0 then return end      -- nothing drawn yet: Qt mustn't be asked for the picture then
+  local image = imageOf(store)
+  if ffi.cast("uintptr_t", image) > 65536 and depthOf(image) == 32 then return image end
+end
+local function refill(h, x0, y0, x1, y1, holes)
+  local image, root = imageUnder(h), ancestor(h, 1)
+  if not image then return end
+  local wide, high, line = wideOf(image), highOf(image), lineOf(image)
+  local dc = getDC(root, nil, 2)                            -- DCX_CACHE, no CLIPCHILDREN
+  -- more than Qt has drawn so far: to the right of it, below it
+  if x1 > wide then strip[0], strip[1], strip[2], strip[3] = math.max(x0, wide), y0, x1, y1 fillRect(dc, strip, grey) end
+  if y1 > high then strip[0], strip[1], strip[2], strip[3] = x0, math.max(y0, high), x1, y1 fillRect(dc, strip, grey) end
+  x0, y0, x1, y1 = math.max(x0, 0), math.max(y0, 0), math.min(x1, wide), math.min(y1, high)
+  if x0 < x1 and y0 < y1 and holes then
+    local w, n, from = x1 - x0, y1 - y0, bitsOf(image) + y0 * line + x0 * 4
+    bitmap[1], bitmap[2] = w, -n                            -- negative: the first line is the top one
+    local mem, part = compatible(dc), section(dc, bitmap, 0, pixels, nil, 0)
+    if part ~= nil then
+      for y = 0, n - 1 do ffi.copy(ffi.cast(charp, pixels[0]) + y * w * 4, from + y * line, w * 4) end
+      local was = selectObject(mem, part)
+      strip[0], strip[1], strip[2], strip[3] = x0, y0, x1, y1 fillRect(dc, strip, grey)
+      blend(dc, x0, y0, w, n, mem, 0, 0, w, n, 0x1FF0000)      -- AC_SRC_OVER, all of it, AC_SRC_ALPHA
+      selectObject(mem, was)
+      deleteObject(part)
+    end
+    deleteDC(mem)
+  elseif x0 < x1 and y0 < y1 then
+    bitmap[1], bitmap[2] = line / 4, y0 - y1
+    putBits(dc, x0, y0, x1 - x0, y1 - y0, x0, 0, x1 - x0, y1 - y0, bitsOf(image) + y0 * line, bitmap, 0, 0xCC0020)      -- SRCCOPY
+  end
+  releaseDC(root, dc)
+  flushDC()
+end
+local function cut(s, h)      -- the sheet shows where the view is
+  if windowRect(h, corner) == 0 then return end
+  local root = ancestor(h, 1)
+  if minimized(root) ~= 0 then return end
+  mapPoints(0, root, corner, 2)
+  -- minimizing, restoring and maximizing Resolve pushes everything in its window a few pixels up and to the left; Qt puts
+  -- its own windows back, the sheet has to be put back here
+  if windowRect(s, shows) ~= 0 then
+    mapPoints(0, root, shows, 2)
+    if shows[0] ~= 0 or shows[1] ~= 0 then
+      movePos(s, 0, 0, 0, 0, 0, 0x15)                          -- NOSIZE, NOZORDER, NOACTIVATE
+      if childOf(s, 5) ~= 0 then tell(childOf(s, 5), message, 0, 0) end
+    end
+  end
+  local whole = regionBox(s, shows) ~= 2                       -- 2: one rectangle; else a new sheet: hidden, nothing is black
+  if whole then ffi.copy(shows, corner, 16) end
+  if whole or shows[0] ~= corner[0] or shows[1] ~= corner[1] or shows[2] ~= corner[2] or shows[3] ~= corner[3] then
+    setRegion(s, rectRegion(corner[0], corner[1], corner[2], corner[3]), 0)
+    refill(h, math.min(shows[0], corner[0]), math.min(shows[1], corner[1]), math.max(shows[2], corner[2]), math.max(shows[3], corner[3]))
+  end
+  if childOf(s, 3) ~= 0 then movePos(s, 0, 0, 0, 0, 0, 0x13) end                      -- to the top: NOSIZE, NOMOVE, NOACTIVATE
+  if bit.band(tonumber(getLong(s, -16)), 0x10000000) == 0 then showWindow(s, 8) end      -- SHOWNA
+end
+
+-- in front of a view's window procedure: when the view was moved, resized or shown, the panel's window gets our message to
+-- look at the view, and so does the main window for a look at the view's place once Qt is done (see settle). On WM_DESTROY the main window gets it too (see follow). It doesn't
+-- come up or go away yet when Qt says so, a moment before the page around it: another message does that (see paint).
+-- The byte that lets it through is the same one for every helper of this Resolve session, or they would stop each other.
+local SendMessage = address(USER, "SendMessageW")
+local PostMessage, GetProp, Visible, SetRegion = address(USER, "PostMessageW"), address(USER, "GetPropA"), address(USER, "IsWindowVisible"), address(USER, "SetWindowRgn")
+local prop = ffi.cast("char*", ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04)) ffi.copy(prop, SHEET)
+local open = ffi.cast("uint8_t*", getProp(hwnd, "KeyframesPlus.Open"))
+if open == nil then
+  open = ffi.cast("uint8_t*", ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04))
+  if open == nil then error("no memory", 0) end
+  setProp(hwnd, "KeyframesPlus.Open", open)
+end
+local PLACE, PAINT, FOLLOW, BACK = 2 ^ 32, 2 ^ 33, 2 ^ 34, 2 ^ 35
+-- When a view gets another place, that is only written down first (moves: the panel's window, x y, width height, the sheet,
+-- when, the view; the last one says if flushed() is there). The panel hears of it when Qt has drawn the page and is about to
+-- show it: flushed() stands in front of the function that does this. It waits until the panel has handed in its picture for
+-- the new place (the panel sets an event then: inside.js, drawn), cuts the sheet and lets Qt go on. Windows brings the cut
+-- and what Qt draws to the screen together, so the panel's edge is always where Resolve's is. The panel's picture takes a
+-- shorter way and comes a moment before that. It must not come at the same time: what Qt draws holds it up by several
+-- pictures then. A few misses in a row (late) and nobody waits for the panel any more, until settle() finds the mouse
+-- button up.
+local ResetEvent, Wait = address("kernel32.dll", "ResetEvent"), address("kernel32.dll", "WaitForSingleObject")
+local Ticks, KeyState = address("kernel32.dll", "GetTickCount"), address(USER, "GetKeyState")
+local ticks = ffi.cast("uint32_t(*)(void)", Ticks)
+local drawn = fn("kernel32.dll", "CreateEventA", "void*(*)(void*, int, int, const char*)")(nil, 0, 0, "Local\\KeyframesPlus.Drawn")
+local moves = ffi.cast("uintptr_t*", prop + 128)
+local late = ffi.cast("uint32_t*", prop + 64)
+local home = ffi.cast("uintptr_t*", prop + 192)      -- the main window's sheet
+local sized = ffi.cast("uint8_t*", prop + 72)       -- the main window has another size and Qt hasn't drawn since then
+local platformStore = fn(GUI, "?handle@QBackingStore@@QEBAPEAVQPlatformBackingStore@@XZ", "void*(*)(const void*)")
+local flushSlot      -- where flush() is in the function table of a backing store: the one before composeAndFlush()
+do
+  local ok, f = pcall(address, GUI, "?composeAndFlush@QPlatformBackingStore@@UEAAXPEAVQWindow@@AEBVQRegion@@AEBVQPoint@@PEAVQPlatformTextureList@@_N@Z")
+  local ok2, t = pcall(address, GUI, "??_7QPlatformBackingStore@@6B@")
+  if ok and ok2 then for i = 1, 12 do if ffi.cast(voidpp, t)[i] == f then flushSlot = i - 1 end end end
+end
+local RegionBox, SameRect, RegionOf = address(USER, "GetWindowRgnBox"), address(USER, "EqualRect"), address(GDI, "CreateRectRgnIndirect")
+local function flushed(old)
+  return code(function(add, add32, add64, call, b)
+    add(0x48, 0xB8) add64(moves) add(0x48, 0x83, 0x38, 0x00)      -- mov rax, moves / cmp qword [rax], 0
+    add(0x75, 0x0C)                                         -- jne moved
+    add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)              -- jmp old
+    -- moved:
+    add(0x48, 0x81, 0xEC) add32(0x88)                       -- sub rsp, 88h
+    add(0x48, 0x89, 0x4C, 0x24, 0x48, 0x48, 0x89, 0x54, 0x24, 0x50)      -- mov [rsp+48h], rcx / mov [rsp+50h], rdx
+    add(0x4C, 0x89, 0x44, 0x24, 0x58, 0x4C, 0x89, 0x4C, 0x24, 0x60)      -- mov [rsp+58h], r8 / mov [rsp+60h], r9
+    add(0x48, 0xB9) add64(drawn) call(ResetEvent)
+    add(0x48, 0xB8) add64(moves)
+    add(0x48, 0x8B, 0x08, 0x4C, 0x8B, 0x40, 0x08, 0x4C, 0x8B, 0x48, 0x10)      -- mov rcx, [rax] / mov r8, [rax+8] / mov r9, [rax+10h]
+    add(0x48, 0x83, 0x20, 0x00)                             -- and qword [rax], 0
+    add(0x48, 0xB8) add64(sized) add(0xC6, 0x00, 0x00)      -- mov byte [sized], 0
+    add(0xBA) add32(message) call(PostMessage)              -- PostMessage(panel, message, x y, width height)
+    -- [rsp+68h]: the cut as it is, [rsp+78h]: the new place
+    add(0x48, 0xB8) add64(moves)
+    add(0x48, 0x8B, 0x48, 0x08, 0x48, 0x89, 0x4C, 0x24, 0x78)      -- mov rcx, [rax+8] / mov [rsp+78h], rcx     x, y
+    add(0x8B, 0x50, 0x10, 0x01, 0xCA, 0x89, 0x94, 0x24) add32(0x80)      -- mov edx, [rax+10h] / add edx, ecx / mov [rsp+80h], edx     right
+    add(0x48, 0xC1, 0xE9, 0x20, 0x03, 0x48, 0x14, 0x89, 0x8C, 0x24) add32(0x84)      -- shr rcx, 20h / add ecx, [rax+14h] / mov [rsp+84h], ecx     bottom
+    add(0x48, 0x8B, 0x48, 0x18, 0x48, 0x8D, 0x54, 0x24, 0x68) call(RegionBox)      -- GetWindowRgnBox(sheet, [rsp+68h])
+    add(0x48, 0xB8) add64(late) add(0x83, 0x38, 0x03, 0x73, 49)      -- mov rax, late / cmp dword [rax], 3 / jae over
+    add(0x48, 0xB9) add64(drawn) add(0xBA) add32(40) call(Wait)      -- WaitForSingleObject(drawn, 40 ms)
+    add(0x48, 0xB9) add64(late)                             -- mov rcx, late
+    add(0x31, 0xD2, 0x85, 0xC0, 0x74, 0x04, 0x8B, 0x11, 0xFF, 0xC2, 0x89, 0x11)      -- 0 when it came, else one more
+    -- over:
+    add(0x48, 0x8D, 0x4C, 0x24, 0x78, 0x48, 0x8D, 0x54, 0x24, 0x68) call(SameRect)      -- EqualRect(new, cut)
+    add(0x85, 0xC0, 0x75, 0)                                -- jne same
+    local from = #b
+    add(0x48, 0x8D, 0x4C, 0x24, 0x78) call(RegionOf)        -- CreateRectRgnIndirect(new)
+    add(0x48, 0x89, 0xC2, 0x48, 0xB9) add64(moves) add(0x48, 0x8B, 0x49, 0x18, 0x45, 0x31, 0xC0) call(SetRegion)      -- SetWindowRgn(sheet, region, FALSE)
+    b[from] = #b - from                                     -- same:
+    add(0x48, 0xB9) add64(moves) add(0x49, 0xB8) add32(0) add32(1) add(0x4C, 0x03, 0x41, 0x28)      -- mov r8, PLACE / add r8, [rcx+28h]
+    add(0x48, 0xB9) add64(hwnd) add(0xBA) add32(message) add(0x45, 0x31, 0xC9) call(PostMessage)      -- PostMessage(main, message, PLACE + view, 0)
+    add(0x48, 0x8B, 0x4C, 0x24, 0x48, 0x48, 0x8B, 0x54, 0x24, 0x50)
+    add(0x4C, 0x8B, 0x44, 0x24, 0x58, 0x4C, 0x8B, 0x4C, 0x24, 0x60)
+    add(0x48, 0x81, 0xC4) add32(0x88)                       -- add rsp, 88h
+    add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)              -- jmp old
+  end)
+end
+-- a window's own backing store gets a copy of its function table with flushed() in it; the table itself stays as it is
+local tables, prop0 = {}, open      -- the copy for each original; the same mark for every helper
+local function watchFlush(w)
+  if not flushSlot then return false end
+  local store = storeOf(windowOf(w))
+  local p = store ~= nil and platformStore(store) or nil
+  if p == nil then return false end
+  local at = ffi.cast(voidppp, p)
+  local now = at[0]
+  for _, t in pairs(tables) do if now == t then return true end end
+  -- the original, also when an earlier helper of this Resolve session stands there (kept behind its copy)
+  local own = now
+  if now[41] == ffi.cast(voidp, prop0) then own = ffi.cast(voidpp, now[40]) end
+  local k = tostring(own)
+  if not tables[k] then
+    local mem = ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04)
+    if mem == nil then return false end
+    local t = ffi.cast(voidpp, mem) + 1
+    for i = -1, 23 do t[i] = own[i] end                     -- -1: the type
+    t[40], t[41] = own, ffi.cast(voidp, prop0)
+    for i = flushSlot, flushSlot + 1 do t[i] = flushed(own[i]) end
+    tables[k] = t
+  end
+  at[0] = tables[k]
+  return true
+end
+local guards = {}      -- one per window procedure; all of Qt's windows share the same one
+local function guard(old)
+  local k = tostring(old)
+  if not guards[k] then
+    guards[k] = code(function(add, add32, add64, call, b)
+      local function save()
+        add(0x48, 0x81, 0xEC) add32(0x88)                   -- sub rsp, 88h
+        add(0x48, 0x89, 0x4C, 0x24, 0x48)                   -- mov [rsp+48h], rcx
+        add(0x48, 0x89, 0x54, 0x24, 0x50)                   -- mov [rsp+50h], rdx
+        add(0x4C, 0x89, 0x44, 0x24, 0x58)                   -- mov [rsp+58h], r8
+        add(0x4C, 0x89, 0x4C, 0x24, 0x60)                   -- mov [rsp+60h], r9
+      end
+      local function restore()
+        add(0x48, 0x8B, 0x4C, 0x24, 0x48)
+        add(0x48, 0x8B, 0x54, 0x24, 0x50)
+        add(0x4C, 0x8B, 0x44, 0x24, 0x58)
+        add(0x4C, 0x8B, 0x4C, 0x24, 0x60)
+        add(0x48, 0x81, 0xC4) add32(0x88)                   -- add rsp, 88h
+      end
+      local function goOn() restore() add(0x48, 0xB8) add64(old) add(0xFF, 0xE0) end      -- jmp old
+      local function je()                                   -- je to where the returned function is called
+        add(0x0F, 0x84) add32(0)
+        local at = #b
+        return function() local d = #b - at b[at - 3], b[at - 2] = d % 256, math.floor(d / 256) end
+      end
+      local function post(high)                             -- PostMessage(main, message, high * 2^32 + view, 0)
+        add(0x49, 0xB8) add32(0) add32(high)                -- mov r8, high * 2^32
+        add(0x4C, 0x03, 0x44, 0x24, 0x48)                   -- add r8, [rsp+48h]
+        add(0x48, 0xB9) add64(hwnd)                         -- mov rcx, main window
+        add(0xBA) add32(message)
+        add(0x45, 0x31, 0xC9) call(PostMessage)
+        goOn()
+      end
+      local function view() add(0x48, 0x8B, 0x4C, 0x24, 0x48) end      -- mov rcx, [rsp+48h]
+      add(0x83, 0xFA, 0x02) local gone = je()               -- cmp edx, WM_DESTROY
+      add(0x83, 0xFA, 0x47) local moved = je()              -- cmp edx, WM_WINDOWPOSCHANGED
+      add(0x83, 0xFA, 0x46) local moving = je()             -- cmp edx, WM_WINDOWPOSCHANGING
+      add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)            -- jmp old
+      gone() save() post(2)                                 -- PAINT
+      local function sheetAndPanel()                        -- [rsp+68h], [rsp+70h]; the returned function: when there are none
+        view() call(Visible)                                -- IsWindowVisible(view)
+        add(0x85, 0xC0) local hidden = je()                 -- test eax, eax
+        view() add(0x48, 0xBA) add64(prop) call(GetProp)    -- GetProp(view, SHEET)
+        add(0x48, 0x89, 0x44, 0x24, 0x68)                   -- mov [rsp+68h], rax
+        add(0x48, 0x85, 0xC0) local noSheet = je()          -- test rax, rax
+        add(0x48, 0x89, 0xC1, 0xBA) add32(5) call(GetWindow)      -- GetWindow(sheet, GW_CHILD)
+        add(0x48, 0x89, 0x44, 0x24, 0x70)                   -- mov [rsp+70h], rax
+        add(0x48, 0x85, 0xC0) local noPanel = je()
+        return function() hidden() noSheet() noPanel() end
+      end
+      moved()
+      save()
+      local none = sheetAndPanel()
+      add(0x48, 0xB8) add64(sized) add(0x80, 0x38, 0x00, 0x75, 22)      -- cmp byte [sized], 0 / jne black
+      add(0xB9) add32(1) call(KeyState) add(0xF6, 0xC4, 0x80, 0x75, 0)      -- GetKeyState(VK_LBUTTON) / test ah, 80h / jnz drag
+      local drag = #b                                       -- black:
+      add(0x49, 0xB8) add32(0) add32(8) add(0x4C, 0x03, 0x44, 0x24, 0x48)      -- mov r8, BACK / add r8, [rsp+48h]
+      add(0x48, 0xB9) add64(hwnd) add(0xBA) add32(message)
+      add(0x45, 0x31, 0xC9) call(SendMessage)               -- SendMessage(main, message, BACK + view, 0)
+      b[drag] = #b - drag                                   -- drag:
+      add(0x48, 0x8B, 0x44, 0x24, 0x70)                     -- mov rax, [rsp+70h]     the panel's window
+      add(0x48, 0xB9) add64(moves) add(0x48, 0x83, 0x39, 0x00)      -- mov rcx, moves / cmp qword [rcx], 0
+      add(0x75, 0x1A)                                       -- jne: it hears it from flushed()
+      add(0x48, 0x89, 0xC1, 0xBA) add32(message)            -- mov rcx, rax / mov edx, message
+      add(0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9) call(PostMessage)      -- PostMessage(panel, message, 0, 0)
+      none()
+      post(1)                                               -- PLACE
+      -- About to get another place or size: written down for flushed(). Until then the screen stays as it is.
+      moving()
+      add(0x41, 0xF6, 0x41, 0x20, 0x03)                     -- test byte [r9+20h], SWP_NOSIZE | SWP_NOMOVE
+      add(0x0F, 0x85) add32(0)                              -- jnz staying
+      local from = #b
+      save()
+      none = sheetAndPanel()
+      add(0x48, 0xB9) add64(moves) add(0x48, 0x8B, 0x54, 0x24, 0x60)      -- mov rcx, moves / mov rdx, [rsp+60h]     (WINDOWPOS)
+      add(0x4C, 0x8B, 0x42, 0x10, 0x4C, 0x89, 0x41, 0x08)   -- x, y
+      add(0x4C, 0x8B, 0x42, 0x18, 0x4C, 0x89, 0x41, 0x10)   -- width, height
+      add(0x4C, 0x8B, 0x44, 0x24, 0x68, 0x4C, 0x89, 0x41, 0x18)      -- the sheet
+      add(0x48, 0x89, 0x01)                                 -- mov [rcx], rax         the panel's window
+      add(0x4C, 0x8B, 0x44, 0x24, 0x48, 0x4C, 0x89, 0x41, 0x28)      -- the view
+      -- while the mouse drags an edge the screen stays as it is until Qt draws. Otherwise (Resolve's window changes between
+      -- a part of the screen and all of it) that takes a while, and what isn't drawn yet would be black
+      add(0xB9) add32(1) call(KeyState)                     -- GetKeyState(VK_LBUTTON)
+      add(0xF6, 0xC4, 0x80, 0x74, 12)                       -- test ah, 80h / jz up
+      add(0x48, 0x8B, 0x54, 0x24, 0x60)                     -- mov rdx, [rsp+60h]
+      add(0x81, 0x4A, 0x20) add32(0x108)                    -- or dword [rdx+20h], SWP_NOREDRAW | SWP_NOCOPYBITS
+      -- up:
+      call(Ticks) add(0x48, 0xB9) add64(moves) add(0x89, 0x41, 0x20)      -- mov rcx, moves / mov [rcx+20h], eax     GetTickCount()
+      add(0x48, 0x83, 0x79, 0x30, 0x00, 0x75, 0x23)         -- cmp qword [rcx+30h], 0 / jne on
+      add(0x4C, 0x8B, 0x41, 0x08, 0x4C, 0x8B, 0x49, 0x10)   -- mov r8, [rcx+8] / mov r9, [rcx+10h]     no flushed(): right now
+      add(0x48, 0x8B, 0x01, 0x48, 0x83, 0x21, 0x00, 0x48, 0x89, 0xC1)      -- mov rax, [rcx] / and qword [rcx], 0 / mov rcx, rax
+      add(0xBA) add32(message) call(PostMessage)      -- PostMessage(panel, message, x y, width height)
+      none()
+      restore()
+      -- staying:
+      b[from - 3], b[from - 2] = (#b - from) % 256, math.floor((#b - from) / 256)
+      add(0x41, 0xF6, 0x41, 0x20, 0xC0)                     -- test byte [r9+20h], SWP_SHOWWINDOW | SWP_HIDEWINDOW
+      add(0x74, 0x0F)                                       -- jz on
+      add(0x48, 0xB8) add64(open)                           -- mov rax, open
+      add(0x80, 0x38, 0x00)                                 -- cmp byte [rax], 0
+      add(0x74, 0x0C)                                       -- je not yet
+      -- on:
+      add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)            -- jmp old
+      -- not yet:
+      add(0x41, 0x81, 0x61, 0x20, 0x3F, 0xFF, 0xFF, 0xFF)   -- and dword [r9+20h], ~(SWP_SHOWWINDOW | SWP_HIDEWINDOW)
+      save()
+      post(2)                                               -- PAINT
+    end)
+  end
+  return guards[k]
+end
+
+local function meta(o) return ffi.cast(MetaFn, ffi.cast(voidppp, o)[0][0])(o) end
+local function winidOf(w) return ffi.cast(uptrpp, ffi.cast(charp, w) + 40)[0][0] end
+local keyframes      -- the class of the Keyframes view, once one was seen
+local handles = {}   -- of all Keyframes views, from the last look
+local function on(h) return bit.band(tonumber(getLong(h, -16)), 0x10000000) ~= 0 end      -- WS_VISIBLE
+-- the sheet of a view that shows is cut out for it, one without such a view (or without the panel on it) is hidden
+local function follow()
+  local views = {}
+  for _, x in ipairs(handles) do
+    local s = on(x) and tonumber(sheetOf(x)) or 0
+    if s ~= 0 and childOf(s, 5) ~= 0 then views[s] = views[s] or x end
+  end
+  for s in pairs(sheets) do
+    if views[s] then cut(s, views[s])
+    elseif on(s) then
+      showWindow(s, 0)
+      for _, x in ipairs(handles) do                        -- the panel left a view that stays
+        if on(x) and tonumber(sheetOf(x)) == s and windowRect(x, corner) ~= 0 then
+          mapPoints(0, ancestor(x, 1), corner, 2)
+          refill(x, corner[0], corner[1], corner[2], corner[3])
+        end
+      end
+    end
+  end
+end
+local function each(l, f)      -- goes through a QList of pointers and lets it go
+  local d, at = ffi.cast(intp, l[0]), ffi.cast(voidpp, ffi.cast(charp, l[0]) + 16)
+  for i = d[2], d[3] - 1 do f(at[i]) end
+  if l[0] ~= empty then dispose(l[0]) end
+end
+local function widgetCount()      -- how many widgets there are in Resolve, without going through them (QHashData::size)
+  if widgetSet[0] == nil then return 0 end
+  return ffi.cast(intp, ffi.cast(charp, ffi.cast(voidpp, widgetSet[0])[0]) + 20)[0]
+end
+local count, looked = -1, 0
+local function find()
+  -- the search takes 0.02 s of Resolve's time: with no widget more or less since the last one there is no new view
+  local n, now = widgetCount(), ticks()
+  if n == count and now >= looked and now - looked < 3000 then
+    local same, answer = true, 0
+    for _, x in ipairs(handles) do
+      local w = widgetOf(x)
+      if w == nil or tonumber(sheetOf(x)) == 0 then same = false elseif answer == 0 and isVisible(w) then answer = x end
+    end
+    if same then return answer end
+  end
+  looked = now
+  local views = {}
+  local function add(o)
+    local p = parentOf(o)
+    if p ~= nil and ffi.string(className(meta(p))) == "Fusion::MultiView" then views[#views + 1] = p end
+  end
+  if keyframes ~= nil then                                  -- Qt itself looks for more of this class
+    topLevels(list)
+    each(list, function(o)
+      if parentOf(o) ~= nil then return end                 -- it is among the children of another one
+      found[0] = empty
+      findChildren(o, noName, keyframes, found, 1)          -- FindChildrenRecursively
+      each(found, add)
+    end)
+  else                                                      -- once: all of Resolve's widgets by name (0.07 s)
+    allWidgets(list)
+    each(list, function(o)
+      local m = meta(o)
+      if m == keyframes or (keyframes == nil and ffi.string(className(m)) == "Fusion::KeyFrameWindow") then keyframes = m add(o) end
+    end)
+  end
+  local answer = 0
+  handles = {}
+  for _, w in ipairs(views) do
+    local h, seen = winidOf(w), isVisible(w)
+    if h == 0 then
+      -- measured before it has a handle: Qt places the new window wrong when the widgets around it have none
+      toGlobal(w, spot, zero) toGlobal(windowOf(w), base, zero)
+      local r = ffi.cast(intpp, ffi.cast(charp, w) + 40)[0]
+      local wide, high = r[7] - r[5], r[8] - r[6]
+      local before = appTest(4)
+      if not before then appSet(4, true) end                -- AA_DontCreateNativeWidgetSiblings
+      setAttribute(w, 101, true)                            -- WA_DontCreateNativeAncestors
+      h = winId(w)
+      if not before then appSet(4, false) end
+      local win = handleOf(w)
+      if seen and win ~= nil then
+        box[0], box[1] = spot[0] - base[0], spot[1] - base[1]
+        box[2], box[3] = box[0] + wide, box[1] + high
+        setGeometry(win, box)
+      end
+    end
+    local now = getLong(h, -4)
+    local mine = false
+    for _, g in pairs(guards) do if now == ffi.cast(intptr, g) then mine = true end end
+    -- Windows' numbers for windows have 32 bits and are handed out with the sign: the messages have no room for that
+    if tonumber(h) >= 2 ^ 31 or tonumber(sheetOf(h)) >= 2 ^ 31 then return -2 end
+    if h ~= 0 and not mine then
+      -- the view's own procedure, also when an earlier helper of this Resolve session stands in front of it
+      local own = getProp(h, "KeyframesPlus.Proc")
+      if own == nil then own = ffi.cast("void*", now) setProp(h, "KeyframesPlus.Proc", own) end
+      setLong(h, -4, ffi.cast(intptr, guard(ffi.cast(intptr, own))))
+    end
+    if h ~= 0 then sheet(h) if tonumber(ancestor(h, 1)) == tonumber(hwnd) then home[0] = sheetOf(h) end end
+    handles[#handles + 1] = tonumber(h)
+    if seen and answer == 0 then answer = tonumber(h) end
+  end
+  follow()
+  count = widgetCount()
+  return answer
+end
+
+-- Qt works out a view's place from the widgets around it at that moment; when one of those moves afterwards, a view with
+-- a handle of its own stays behind. Is it where its widget is? If not it is put there. A hidden one goes where Qt thinks
+-- it is: minimizing and restoring Resolve shifts the hidden ones, and Qt doesn't notice.
+local tried = {}
+local function settle(h)
+  local w = widgetOf(h)
+  if w == nil then return 0 end
+  local win = handleOf(w)
+  if win == nil then return 0 end
+  toGlobal(windowOf(w), base, zero)
+  if not isVisible(w) then
+    geometry(win, is)
+    if windowRect(h, rc) == 0 or rc[2] - rc[0] ~= is[2] - is[0] + 1 then return 0 end
+    if rc[0] == is[0] + base[0] and rc[1] == is[1] + base[1] then return 0 end
+    movePos(h, 0, is[0], is[1], 0, 0, 0x15)                 -- NOSIZE, NOZORDER, NOACTIVATE
+    return 5
+  end
+  if late[0] ~= 0 and keyState(1) >= 0 then late[0] = 0 end
+  moves[6] = watchFlush(w) and 1 or 0
+  if moves[0] ~= 0 then                                     -- not drawn yet: flushed() asks again
+    local age = ticks() - tonumber(moves[4])
+    if age >= 0 and age < 60 then return 0 end
+    tell(moves[0], message, moves[1], ffi.cast(intptr, moves[2]))      -- it doesn't draw now: the panel hears it from here
+    moves[0] = 0
+  end
+  sized[0] = 0
+  toGlobal(w, spot, zero)
+  local r = ffi.cast(intpp, ffi.cast(charp, w) + 40)[0]
+  box[0], box[1] = spot[0] - base[0], spot[1] - base[1]
+  box[2], box[3] = box[0] + r[7] - r[5], box[1] + r[8] - r[6]
+  geometry(win, is)
+  local known = is[0] == box[0] and is[1] == box[1] and is[2] == box[2] and is[3] == box[3]
+  -- the real window: Qt can think it is right when it isn't. (Only compared when a Qt pixel is a screen pixel.)
+  local real = windowRect(h, rc) == 0 or rc[2] - rc[0] ~= is[2] - is[0] + 1 or (rc[0] == spot[0] and rc[1] == spot[1])
+  local place = box[0] .. " " .. box[1] .. " " .. box[2] .. " " .. box[3]
+  local t = tried[h]
+  if known and real then t = nil
+  elseif not t or t.place ~= place then t = { place = place, n = 0 } end
+  tried[h] = t
+  if t then t.n = t.n + 1 end
+  local again = t ~= nil and t.n <= 5                        -- when it doesn't take it: no endless tries
+  if again and known then movePos(h, 0, box[0], box[1], 0, 0, 0x15) end      -- NOSIZE, NOZORDER, NOACTIVATE
+  local s = sheetOf(h)
+  if s ~= 0 and on(h) and childOf(s, 5) ~= 0 then
+    cut(s, h)
+  elseif s ~= 0 and on(s) then      -- the panel is gone without a word: nothing may lie over the view
+    showWindow(s, 0)
+    if windowRect(h, rc) ~= 0 then
+      mapPoints(0, ancestor(h, 1), rc, 2)
+      refill(h, rc[0], rc[1], rc[2], rc[3])
+    end
+  end
+  if not t then return 1 end
+  if not again then return 3 end
+  if known then return 4 end
+  setGeometry(win, box)
+  return 2
+end
+
+-- A view that comes up or goes away: the page around it is drawn first, then the view follows, so both change together.
+-- Drawn right now, because Qt would only do it after Fusion has rebuilt its menus (0.3 s): it draws at once when Windows
+-- asks the view to draw itself, but the panel covers the view and Windows never asks.
+local hasFlush, dwmFlush = pcall(fn, "dwmapi.dll", "DwmFlush", "long(*)(void)")
+if not hasFlush then dwmFlush = nil end
+local function paint(h)
+  local w = widgetOf(h)
+  if w == nil then follow() return 0 end                    -- it is gone
+  if on(h) == isVisible(w) then return 0 end
+  pcall(repaint, windowOf(w), 0, 0, 1, 1)                   -- one pixel, now: all that waits is drawn along with it
+  open[0] = 1
+  local left
+  for _, want in ipairs{ true, false } do                   -- another comp: its view first, then the old one goes
+    for _, x in ipairs(handles) do
+      w = widgetOf(x)
+      if w ~= nil and isVisible(w) == want and on(x) ~= want then
+        local s = want and sheetOf(x) or 0
+        if s ~= 0 and childOf(s, 5) ~= 0 then cut(s, x) end      -- the panel first, or Fusion's own view flashes up
+        if not want and windowRect(x, rc) ~= 0 then
+          mapPoints(0, ancestor(x, 1), rc, 2)
+          left = { x, rc[0], rc[1], rc[2], rc[3], true }
+        end
+        showWindow(x, want and 8 or 0)                           -- SHOWNA, HIDE
+      end
+    end
+  end
+  open[0] = 0
+  if left then
+    refill(unpack(left))                                    -- what comes to light when the sheet goes ...
+    local s = sheetOf(left[1])
+    if dwmFlush and s ~= 0 and on(s) then dwmFlush() end    -- right after a picture of the screen: the next one gets all of it
+  end
+  follow()
+  if left then                                              -- ... and what the graphics card draws there
+    w = widgetOf(left[1])
+    if w ~= nil then pcall(repaint, windowOf(w), 0, 0, 1, 1) end
+  end
+  return 1
+end
+
+-- Resolve's window has another size (h = 0) or a view another place without a splitter: Qt takes its time to draw that
+local function back(h)
+  if h ~= 0 then
+    if windowRect(h, rc) == 0 then return end
+    mapPoints(0, ancestor(h, 1), rc, 2)
+    return refill(h, rc[0], rc[1], rc[2], rc[3])
+  end
+  for _, x in ipairs(handles) do
+    local s = on(x) and sheetOf(x) or 0
+    if s ~= 0 and on(s) and tonumber(ancestor(x, 1)) == tonumber(hwnd) then return refill(x, 0, 0, 32000, 32000) end      -- no panel there: nothing is black
+  end
+end
+
+local page = ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04)      -- first byte: ask() is running; at 8: what was asked for
+if page == nil then error("no memory", 0) end
+local wanted = ffi.cast("int64_t*", page) + 1
+local told = false
+local function ask()
+  local n = tonumber(wanted[0])
+  local ok, r
+  if n >= BACK then ok, r = pcall(back, n - BACK) if ok then r = 0 end
+  elseif n >= FOLLOW then ok, r = pcall(follow) if ok then r = 0 end
+  elseif n >= PAINT then ok, r = pcall(paint, n - PAINT)
+  elseif n >= PLACE then ok, r = pcall(settle, n - PLACE)
+  elseif n >= 2 then return handles[n - 1] or 0
+  else ok, r = pcall(find) end
+  if ok then return r end
+  if not told then
+    told = true
+    local f = io.open((os.getenv("TEMP") or ".") .. "\\vizion1y_kf_inside_error.txt", "w")
+    if f then f:write(tostring(r)) f:close() end
+  end
+  return -1
+end
+
+-- in front of the main window's procedure: our message with wParam 0 is answered with a number (is it here?), with 1
+-- ask() looks for the views and answers with the visible one (-2 = can't be used), with 2, 3, ... it goes through all views of that look (0 =
+-- no more), with PLACE + a view it checks that view's place (0 and 1 = right, 3 = can't, others = put right), with PAINT + a view that comes
+-- up or goes away that happens, with FOLLOW the sheets are looked at again (the panel came or left), with BACK what Windows
+-- made black is drawn again. Every other message goes on untouched.
+local L = ffi.cast(voidp, ffi.cast("uintptr_t", state))
+local settop, pushvalue = address(LUA, "lua_settop"), address(LUA, "lua_pushvalue")
+local pcallAt, tointeger = address(LUA, "lua_pcall"), address(LUA, "lua_tointeger")
+local old = getLong(hwnd, -4)
+if old == 0 then error("no window procedure", 0) end
+local proc = code(function(add, add32, add64, call, b)
+  -- Every new size of the main window makes Windows push all windows in it a few pixels aside. Qt puts its own back, the
+  -- sheet goes back from here, before the screen is drawn again (cut() only gets to it later)
+  add(0x83, 0xFA, 0x47, 0x0F, 0x85) add32(0)                -- cmp edx, WM_WINDOWPOSCHANGED / jne other
+  local from = #b
+  add(0x48, 0x83, 0xEC, 0x68)                               -- sub rsp, 68h
+  add(0x48, 0x89, 0x4C, 0x24, 0x40, 0x48, 0x89, 0x54, 0x24, 0x48)      -- mov [rsp+40h], rcx / mov [rsp+48h], rdx
+  add(0x4C, 0x89, 0x44, 0x24, 0x50, 0x4C, 0x89, 0x4C, 0x24, 0x58)      -- mov [rsp+50h], r8 / mov [rsp+58h], r9
+  add(0x48, 0xB9) add64(home) add(0x48, 0x8B, 0x09)         -- mov rcx, home / mov rcx, [rcx]
+  add(0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9)       -- xor edx, edx / xor r8d, r8d / xor r9d, r9d
+  add(0xC7, 0x44, 0x24, 0x20) add32(0) add(0xC7, 0x44, 0x24, 0x28) add32(0)
+  add(0xC7, 0x44, 0x24, 0x30) add32(0x51D)                  -- NOSIZE, NOZORDER, NOREDRAW, NOACTIVATE, NOCOPYBITS, NOSENDCHANGING
+  call(address(USER, "SetWindowPos"))                       -- SetWindowPos(sheet, 0, 0, 0, 0, 0, flags); no sheet: it only fails
+  add(0x48, 0x8B, 0x44, 0x24, 0x58, 0xF6, 0x40, 0x20, 0x01, 0x75, 0)      -- mov rax, [rsp+58h] / test byte [rax+20h], SWP_NOSIZE / jnz same
+  local same = #b
+  add(0x48, 0xB8) add64(sized) add(0xC6, 0x00, 0x01)        -- mov byte [sized], 1
+  add(0x49, 0xB8) add32(0) add32(8) add(0x48, 0xB9) add64(hwnd) add(0xBA) add32(message)
+  add(0x45, 0x31, 0xC9) call(SendMessage)                   -- SendMessage(main, message, BACK, 0)
+  b[same] = #b - same                                       -- same:
+  add(0x48, 0x8B, 0x4C, 0x24, 0x40, 0x48, 0x8B, 0x54, 0x24, 0x48)
+  add(0x4C, 0x8B, 0x44, 0x24, 0x50, 0x4C, 0x8B, 0x4C, 0x24, 0x58)
+  add(0x48, 0x83, 0xC4, 0x68)                               -- add rsp, 68h
+  b[from - 3] = #b - from
+  -- other:
+  add(0x81, 0xFA) add32(message)                            -- cmp edx, message
+  add(0x74, 0x0C)                                           -- je ours
+  add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)                -- jmp old
+  -- ours:
+  add(0x4D, 0x85, 0xC0)                                     -- test r8, r8
+  add(0x75, 0x06)                                           -- jnz work
+  add(0xB8) add32(0x4B46) add(0xC3)                         -- return 4B46h
+  -- work:
+  add(0x48, 0x83, 0xEC, 0x28)                               -- sub rsp, 28h
+  add(0x48, 0xB8) add64(page)                               -- mov rax, page
+  add(0x80, 0x38, 0x00)                                     -- cmp byte [rax], 0
+  add(0x74, 0x07)                                           -- je go
+  add(0x31, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3)             -- return 0
+  -- go:
+  add(0xC6, 0x00, 0x01)                                     -- mov byte [rax], 1
+  add(0x4C, 0x89, 0x40, 0x08)                               -- mov [rax+8], r8
+  local function withL() add(0x48, 0xB9) add64(L) end       -- mov rcx, L
+  withL() add(0xBA) add32(1) call(settop)                   -- keep only ask()
+  withL() add(0xBA) add32(1) call(pushvalue)
+  withL() add(0x31, 0xD2, 0x41, 0xB8) add32(1) add(0x45, 0x31, 0xC9) call(pcallAt)
+  withL() add(0xBA, 0xFF, 0xFF, 0xFF, 0xFF) call(tointeger)
+  add(0x48, 0xB9) add64(page) add(0xC6, 0x01, 0x00)         -- mov byte [page], 0
+  add(0x48, 0x83, 0xC4, 0x28, 0xC3)                         -- return its result
+end)
+setLong(hwnd, -4, ffi.cast(intptr, proc))
+return ask
+"""
+INSIDE_NAME = "KeyframesPlus.Inside.%08x" % (zlib.crc32(INSIDE_JOB.encode("utf-8")) & 0xffffffff)
+INSIDE_MARK = os.path.join(DATA_DIR, "inside.txt")
+
+
+_inside = {"check": None}      # when to look if Resolve is still fine and the mark can go; 0 = no mark, None = not looked yet
+
+
+def inside_install(c, h):
+    """puts the helper into Resolve; answers "ready" or why not"""
+    v = resolve_version()
+    if not v:
+        return "no version"
+    mark, me = v + " " + INSIDE_NAME, str(_win.get("pid"))
+    try:
+        with open(INSIDE_MARK, encoding="utf-8") as fh:
+            was = fh.read().rsplit(" ", 1)
+        if was[0] == mark and was[1] != me:      # the same process is still there: it survived
+            return "Resolve %s did not survive it last time" % v
+    except (FileNotFoundError, IndexError):
+        pass
+    if int(h) >> 31:              # Windows' numbers for windows are 32 bits with a sign: no room for that in Lua's
+        return "the number of Resolve's window is too big"
+    if not button_idle(h):
+        return "busy"
+    with open(INSIDE_MARK, "w", encoding="utf-8") as fh:
+        fh.write(mark + " " + me)
+    try:
+        tok = inside_send(c, h)
+    except Hold:                  # nothing was sent
+        os.remove(INSIDE_MARK)
+        raise
+    except Exception:
+        _inside["check"] = now() + 0.3
+        raise
+    t0, lines = now(), None
+    while lines is None and now() - t0 < 6.0:
+        time.sleep(0.01)
+        lines = lua_collect("inside", tok)
+    r = lines[0].split("\t")[-1] if lines else "no answer"
+    log.info("inside Fusion: %s", r)
+    _inside["check"] = now() + 0.3
+    return r
+
+
+def inside_tick(h):
+    """called with every dock answer: the mark goes as soon as Resolve is seen to go on"""
+    if _inside["check"] is None:      # one that an earlier worker left behind, with this same Resolve still there
+        try:
+            with open(INSIDE_MARK, encoding="utf-8") as fh:
+                _inside["check"] = now() + 0.3 if fh.read().rsplit(" ", 1)[-1] == str(_win.get("pid")) else 0.0
+        except OSError:
+            _inside["check"] = 0.0
+    if _inside["check"] and now() > _inside["check"] and button_idle(h or 0):
+        _inside["check"] = 0.0
+        try:
+            os.remove(INSIDE_MARK)
+        except FileNotFoundError:
+            pass
+
+
+def inside_send(c, h):
+    return lua_inside(c, "inside", "local HWND = %d\nlocal NAME = %r\nlocal JOB = [==[%s]==]\n" % (int(h), INSIDE_NAME, INSIDE_JOB) + HAND_LUA)
+
+
 # ---------------- commands ----------------
 def marker_colors(ms):
     # Fusion's comp markers have no colour: it lives on the Resolve markers they come from (timeline markers, or
@@ -2571,18 +3394,13 @@ def marker_colors(ms):
     need = [m for m in ms if not m["color"]]
     if not need:
         return
-    srcs = []
-    try:
-        tl = resolve.GetProjectManager().GetCurrentProject().GetCurrentTimeline()
-        if tl:
-            srcs.append(tl.GetMarkers() or {})
-            it = tl.GetCurrentVideoItem()
-            if it:
-                srcs.append(it.GetMarkers() or {})
-    except Exception:
-        pass
+    current_item_id()
     same_len = lambda a, b: a == b or (a <= 1 and b <= 1)   # a single marker is 0 frames in Fusion, 1 in Resolve
-    for src in srcs:
+    for owner in (_item["tl"], _item["it"]):
+        try:
+            src = owner.GetMarkers() or {}
+        except Exception:
+            continue
         rm = {}
         for k, v in src.items():
             try:
@@ -2608,6 +3426,53 @@ def marker_colors(ms):
     for m in ms:
         if not m["color"]:
             m["color"] = "Blue"
+
+
+_clip = {"key": None, "mine": False, "ratio": 1.0}
+
+
+def clip_markers(c, rng, have):
+    # The markers on the comp's clip: Fusion only hands over the timeline's. Their frames count from the start of the
+    # clip's media, in frames of the timeline; the comp counts in frames of the media.
+    iid, it = current_item_id(), _item["it"]
+    if not it or not rng or None in rng[2:4]:
+        return []
+    src = it.GetMarkers()
+    if not src:
+        return []
+    off, dur, first = float(it.GetLeftOffset() or 0), float(it.GetDuration() or 0), None
+    try:
+        first = it.GetSourceStartFrame()      # None: a Fusion composition, it has no media
+    except Exception:
+        pass
+    key = (iid, comp_tag(c), first, off, dur, rng[2], rng[3])
+    if key != _clip["key"]:
+        mine = any(comp_tag(it.GetFusionCompByIndex(i + 1)) == key[1] for i in range(int(it.GetFusionCompCount() or 0)))
+        ratio = 1.0
+        if first is not None and dur > 1:
+            try:
+                ratio = float(it.GetMediaPoolItem().GetClipProperty("FPS")) / float(_item["tl"].GetSetting("timelineFrameRate"))
+                real = (float(it.GetSourceEndFrame()) - first + 1) / dur
+                if real > 0 and abs(real - ratio) * dur > 2:      # another speed
+                    ratio = real
+            except Exception:
+                pass
+        _clip.update(key=key, mine=mine, ratio=ratio)
+    if not _clip["mine"]:
+        return []
+    r = _clip["ratio"]
+    start = off if first is None else float(first)
+    if abs((rng[3] - rng[2]) - (dur - 1) * r) <= 2 * r:      # the comp shows the whole clip: its range starts there
+        start = rng[2]
+    ms = []
+    for k, v in src.items():
+        f, d = float(k) - off, float(v.get("duration") or 1)
+        if not 0 <= f < dur:       # in a part of the media that is cut off
+            continue
+        m = {"t": start + round(f * r), "d": round(d * r) if d > 1 else 0.0, "name": v.get("name") or "", "color": v.get("color") or "Blue"}
+        if not any(x["name"] == m["name"] and x["t"] is not None and abs(x["t"] - m["t"]) < 1 for x in have):
+            ms.append(m)
+    return ms
 
 
 SEL_LUA = r"""
@@ -2644,16 +3509,23 @@ def meta_apply(c, lines, t, res):
             S.scan = None
             scan_start(c, t, S.count_sig is not None)
     if S.meta_send or t - S.t_marks > 1.0:
-        S.meta_send = False
+        quiet = S.playing and not S.meta_send      # while Fusion plays every question to Resolve takes long: the page keeps its markers
         S.t_marks = t
         if rng is not None:
             res["range"] = rng
-        ms.sort(key=lambda x: x["t"] if x["t"] is not None else 0)
+        if quiet:
+            return
         try:
             marker_colors(ms)
         except Exception:
             pass
+        try:
+            ms += clip_markers(c, rng, ms)
+        except Exception:
+            pass
+        ms.sort(key=lambda x: x["t"] if x["t"] is not None else 0)
         res["markers"] = ms
+        S.meta_send = False      # only now: a dialog can end this pass before (Hold)
 
 
 def tick(m, res):
@@ -2971,6 +3843,8 @@ def write_keys(c, m):
             sp.DeleteKeyFrames(t)
         except Exception:
             pass
+    if stray:
+        sp.SetKeyFrames(d, True)      # deleting a key gave its neighbours other handles (an undo would bring those back)
     fd = dict((float(k[0]), {1: float(k[1]), "Flags": dict((f, True) for f in k[6] if not str(f).startswith("__"))})
               for k in m["keys"] if len(k) > 6 and k[6])
     if fd:
@@ -3884,6 +4758,8 @@ def handle(m):
         return {"x": rc.left / sc, "y": rc.top / sc, "w": (rc.right - rc.left) / sc, "h": (rc.bottom - rc.top) / sc}
     if cmd == "own":
         return set_owner(m["hwnd"])
+    if cmd == "insidename":
+        return {"name": INSIDE_NAME}
     if cmd == "redrawframe":
         # Windows paints a classic caption into the frameless panel window when it is activated or deactivated
         # (WM_NCACTIVATE). The docked window is transparent and covers the display, so that caption stayed visible
@@ -3917,14 +4793,17 @@ def handle(m):
             c = get_comp()
             if c is None:
                 raise RuntimeError("no current comp")
-            r = dock_info(c, m.get("pids"))
+            r = dock_info(c, m.get("pids"), not m.get("light"))
             button_tick(c, r)
+            inside_tick(r.get("rh"))
             return r
         except Hold:
             return dock_held(m.get("pids"))
     c = comp_now(edit=True)
     if c is None:
         raise RuntimeError("no current comp")
+    if cmd == "inside":
+        return {"state": inside_install(c, resolve_window())}
     _mode.edit = True      # from here on it waits for Resolve; the main loop ends it
     # edits carry the comp they were made in: curve names repeat across comps, so never write into another one
     if cmd in EDIT_CMDS and (not m.get("comp") or m.get("comp") != S.comp_name):

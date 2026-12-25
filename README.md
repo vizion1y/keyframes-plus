@@ -1,6 +1,6 @@
 # Keyframes+ for DaVinci Resolve
 
-A keyframes editor for the Fusion page in DaVinci Resolve Studio. It docks over Fusion's Keyframes view and
+A keyframes editor for the Fusion page in DaVinci Resolve Studio. It sits inside Fusion's Keyframes view and
 matches Resolve's look.
 
 ![Keyframes+ on the Fusion page](docs/panel.png)
@@ -28,12 +28,16 @@ Resolve does not include Python scripting or Workflow Integrations, which Keyfra
 
 1. Download `KeyframesPlus-Setup-x.y.z.exe` from [Releases](../../releases) and run it.
 2. In Resolve, set Preferences > System > General > **External scripting using** to **Local**, then restart Resolve.
-3. Open the Keyframes view on the Fusion page. Keyframes+ opens over it. It is also in
+3. Open the Keyframes view on the Fusion page. Keyframes+ opens in it. It is also in
    Workspace > Workflow Integrations > Keyframes+.
 
 The installer option "Open Keyframes+ automatically whenever Resolve starts" (on by default) lets Resolve
 start the panel, so it opens with the Keyframes view without going through the Workflow Integrations menu. It closes
 together with Resolve. "Start with Resolve" in the panel's settings turns it on or off.
+
+To sit inside the view, Keyframes+ adds a small helper to the running Resolve. No file of Resolve is changed, and the
+helper is gone when Resolve closes. Where that isn't possible (for example in another version of Resolve) Keyframes+ is a
+window that lies on top of the view instead.
 
 While Keyframes+ runs, the Keyframes button above the Fusion page reads "Keyframes+". This only happens in an English
 Resolve, and Resolve shows its own name again after a restart without Keyframes+.
@@ -43,14 +47,17 @@ Without the installer: extract the release zip into
 
 To update, run the new installer. To uninstall, use Windows Settings > Apps > **Keyframes+ for DaVinci Resolve**.
 
-Settings: `%APPDATA%\vizion1y-keyframes`. Log: `%LOCALAPPDATA%\vizion1y-keyframes\worker.log`.
+Settings: `%APPDATA%\vizion1y-keyframes`. Logs: `%LOCALAPPDATA%\vizion1y-keyframes\worker.log` and `%APPDATA%\vizion1y-keyframes\inside.log`.
+
+If the panel lies on top of the view instead of inside it, `inside.log` says why. If Resolve crashed while the panel was
+being put there, delete `%LOCALAPPDATA%\vizion1y-keyframes\inside.txt` to have it try again.
 
 Shortcuts can be changed in Settings. They are stored in `%APPDATA%\vizion1y-keyframes\shortcuts.json`: copy that
 file to share your shortcuts, or replace it with someone else's. The panel picks up the new file while it runs.
 
 Other tools can read which keys are selected, see [docs/selection-file.md](docs/selection-file.md).
 
-Report bugs in [Issues](../../issues) and attach the log.
+Report bugs in [Issues](../../issues) and attach the logs.
 
 ## Building
 

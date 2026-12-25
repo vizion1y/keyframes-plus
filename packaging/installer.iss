@@ -41,7 +41,7 @@ RestartApplications=no
 [Messages]
 WelcomeLabel2=Keyframes+ is a live keyframes editor for the Fusion page.%n%nIt is made for DaVinci Resolve Studio 21.1 and later. Resolve can stay open while you install.
 SelectTasksDesc=How should the panel start?
-SelectTasksLabel2=Without this option you open the panel yourself on the Fusion page: Workspace > Workflow Integrations > Keyframes+.%n%nWith it, Resolve opens the panel every time it starts, docked over Fusion's Keyframes view. It closes when Resolve closes. You can change this later in the panel's Settings ("Start with Resolve").
+SelectTasksLabel2=Without this option you open the panel yourself on the Fusion page: Workspace > Workflow Integrations > Keyframes+.%n%nWith it, Resolve opens the panel every time it starts, inside Fusion's Keyframes view. It closes when Resolve closes. You can change this later in the panel's Settings ("Start with Resolve").
 FinishedLabel=Open the Fusion page in DaVinci Resolve and choose Workspace > Workflow Integrations > Keyframes+.%n%nOne-time setting: Preferences > System > General > External scripting using: Local (then restart Resolve).
 FinishedLabelNoIcons=Open the Fusion page in DaVinci Resolve and choose Workspace > Workflow Integrations > Keyframes+.%n%nOne-time setting: Preferences > System > General > External scripting using: Local (then restart Resolve).
 WizardSelectTasks=Starting the panel
@@ -121,7 +121,8 @@ procedure StopPanel();
 var
   Code: Integer;
 begin
-  Exec('powershell.exe', PanelPs('$p | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }'), '', SW_HIDE, ewWaitUntilTerminated, Code);
+  { the panel first: winwatch.py then uncovers Fusion's own view before it goes too }
+  Exec('powershell.exe', PanelPs('$stop = { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; $p | Where-Object { $_.Name -eq ''electron.exe'' } | ForEach-Object $stop; Start-Sleep -Milliseconds 800; $p | ForEach-Object $stop'), '', SW_HIDE, ewWaitUntilTerminated, Code);
   Sleep(700);   { let Windows release koffi.node }
 end;
 

@@ -19,8 +19,8 @@ function openCtx(items, x, y) {
   cmenu._items = items;
   cmenu.classList.add('open');
   const r = cmenu.getBoundingClientRect();
-  cmenu.style.left = Math.max(2 - OX, Math.min(x - OX, SW() - r.width - 2)) + 'px';
-  cmenu.style.top = Math.max(2 - OY, Math.min(y - OY, SH() - r.height - 2)) + 'px';
+  cmenu.style.left = Math.max(SL() + 2, Math.min(x - OX, SW() - r.width - 2)) + 'px';
+  cmenu.style.top = Math.max(ST() + 2, Math.min(y - OY, SH() - r.height - 2)) + 'px';
 }
 function closeCtx() { cmenu.classList.remove('open'); }
 cmenu.addEventListener('mousedown', (e) => e.stopPropagation());
@@ -196,7 +196,7 @@ window.kf.version().then((v) => {
 });
 function openSettings() {
   closeMenu(); renderSettings(); setp.classList.add('open');
-  window.kf.autoGet().then((v) => { autoOn = !!v; const c = document.getElementById('autostart'); if (c) c.checked = autoOn; });
+  window.kf.autoGet().then((v) => { autoOn = !!v; const c = $('autostart'); if (c) c.checked = autoOn; });
 }
 function closeSettings() { recording = null; setp.classList.remove('open'); }
 $('gear').onclick = () => (setp.classList.contains('open') ? closeSettings() : openSettings());
@@ -266,7 +266,7 @@ window.addEventListener('blur', () => {
 // the main process releases focus to Resolve when the cursor leaves the panel, unless we are busy
 let lastBusy = null;
 setInterval(() => {
-  const typing = typingIn(document.activeElement);   // a text field keeps focus; a used slider or checkbox does not
+  const typing = typingIn(activeEl());   // a text field keeps focus; a used slider or checkbox does not
   const b = !!(mouseDown || act || easeAct || recording || typing || menu.classList.contains('open') || cmenu.classList.contains('open') || setp.classList.contains('open'));
   if (b !== lastBusy) { lastBusy = b; window.kf.busy(b); }
 }, 80);

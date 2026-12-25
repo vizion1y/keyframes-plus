@@ -1,5 +1,11 @@
 const { contextBridge, ipcRenderer } = require('electron/renderer');
 contextBridge.exposeInMainWorld('kf', {
+    // inside Fusion's Keyframes view (main.js), not a window on top of it (main-overlay.js)
+    inside: process.argv.includes('--kf-inside'),
+    grab: () => ipcRenderer.invoke('kf:grab'),
+    onFocused: (fn) => ipcRenderer.on('kf:focused', (_e, on) => fn(on)),
+    onPop: (fn) => ipcRenderer.on('kf:pop', (_e, r) => fn(r)),
+    popFocus: (on) => ipcRenderer.invoke('kf:popFocus', on),
     ask: (cmd, extra) => ipcRenderer.invoke('kf:ask', cmd, extra),
     setDock: (on, openView) => ipcRenderer.invoke('kf:setDock', on, openView),
     focus: (on) => ipcRenderer.invoke('kf:focus', on),
@@ -11,6 +17,7 @@ contextBridge.exposeInMainWorld('kf', {
     autoGet: () => ipcRenderer.invoke('kf:autoGet'),
     autoSet: (on) => ipcRenderer.invoke('kf:autoSet', on),
     onDockState: (fn) => ipcRenderer.on('kf:dockState', (_e, s) => fn(s)),
+    placed: () => ipcRenderer.send('kf:placed'),
     onPlace: (fn) => ipcRenderer.on('kf:place', (_e, r) => fn(r)),
     onWake: (fn) => ipcRenderer.on('kf:wake', () => fn()),
     onHint: (fn) => ipcRenderer.on('kf:hint', (_e, on) => fn(on)),
