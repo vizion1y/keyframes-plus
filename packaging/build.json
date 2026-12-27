@@ -1,0 +1,10 @@
+{
+    "name": "Keyframes+ for DaVinci Resolve",
+    "ui_name": "Keyframes+",
+    "version": "1.0.5",
+    "publisher": "vizion1y",
+    "license": "MIT",
+    "repo_url": "https://github.com/vizion1y/keyframes-plus",
+    "plugin_id": "com.vizion1y.keyframes",
+    "file_name": "KeyframesPlus"
+}

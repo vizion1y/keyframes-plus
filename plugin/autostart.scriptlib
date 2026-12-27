@@ -1,0 +1,40 @@
+-- Keyframes+ for DaVinci Resolve: opens the panel together with Resolve.
+-- Resolve runs every .scriptlib in Fusion\Scripts when it starts. This file is put there by the installer or by the
+-- panel's "Start with Resolve" setting; without the plugin it does nothing and can be deleted.
+pcall(function()
+    local ffi = require("ffi")
+    ffi.cdef [[
+        typedef struct {
+            uint32_t cb; char *reserved, *desktop, *title;
+            uint32_t x, y, w, h, cw, ch, fill, flags;
+            uint16_t show, reserved2; void *reserved3, *hin, *hout, *herr;
+        } KFP_STARTUPINFO;
+        typedef struct { void *process, *thread; uint32_t pid, tid; } KFP_PROCESSINFO;
+        uint32_t GetModuleFileNameA(void *module, char *buf, uint32_t size);
+        int CreateProcessA(const char *app, char *cmd, void *pa, void *ta, int inherit, uint32_t flags,
+                           void *env, const char *cwd, void *si, void *pi);
+        int CloseHandle(void *h);
+    ]]
+    local C = ffi.C
+
+    -- Resolve also runs this file in fuscript.exe, each time it starts a script: only Resolve itself opens the panel
+    local buf = ffi.new("char[1024]")
+    C.GetModuleFileNameA(nil, buf, 1023)
+    local resolveDir = ffi.string(buf):match("^(.*\\)[Rr]esolve%.exe$")
+    if not resolveDir then return end
+
+    local plugin = (os.getenv("PROGRAMDATA") or "C:\\ProgramData") ..
+        "\\Blackmagic Design\\DaVinci Resolve\\Support\\Workflow Integration Plugins\\com.vizion1y.keyframes"
+    local f = io.open(plugin .. "\\main.js", "r")
+    if not f then return end   -- plugin removed
+    f:close()
+
+    local electron = resolveDir .. "Electron\\electron.exe"
+    local cmd = '"' .. electron .. '" "' .. plugin .. '\\main.js" --standalone --autostart'
+    local si, pi = ffi.new("KFP_STARTUPINFO"), ffi.new("KFP_PROCESSINFO")
+    si.cb = ffi.sizeof(si)
+    -- 0x08000000 = no console window
+    if C.CreateProcessA(electron, ffi.new("char[?]", #cmd + 1, cmd), nil, nil, 0, 0x08000000, nil, plugin, si, pi) ~= 0 then
+        C.CloseHandle(pi.process); C.CloseHandle(pi.thread)
+    end
+end)
