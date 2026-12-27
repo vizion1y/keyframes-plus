@@ -3,11 +3,11 @@
 'use strict';
 
 const $ = (id) => document.getElementById(id) || (POP.win && POP.win.document.getElementById(id));
-const cv = $('cv'), ctx = cv.getContext('2d');
+const cv = $('cv'), ctx = NATIVE ? new DrawList() : cv.getContext('2d');      // NATIVE: Fusion draws it, see native.js
 
 // ---------------- look ----------------
 const C = {
-  bg: '#282828', ruler: '#1d1d1d', divider: '#1a1a1a', grid: '#2f2f2f', gridMajor: '#343434',
+  bg: '#282828', ruler: '#1d1d1d', divider: '#090909', grid: '#2f2f2f', gridMajor: '#343434',
   outside: 'rgba(0,0,0,0.16)', rowSel: '#313131', rowHover: '#2d2d2d',
   name: '#c6c6c6', nameDim: '#949494', nameSel: '#ececec', via: '#7d7d7d', rulerText: '#8a8a8a',
   key: '#c8c8c8', keySum: '#8e8e8e', keySel: '#e5483b', keySelPart: '#8f3a33', keyStroke: '#161616',
@@ -17,6 +17,7 @@ const C = {
   playShadow: '#0f0f0f', playHeadStroke: '#070707', faintKey: '#5e5e5e', expr: '#c9c9c9', mod: '#8c8c8c',
   nav: '#9a9a9a', navKey: '#8a8a8a', keyOnBar: '#d6d6d6', stepFill: '#2b2b2b', ghost: '#6a6a6a', ghostSel: '#9a9a9a',
   ghostText: '#8a8a8a', barText: '#e2e2e2', scroll: '#4a4a4a', scrollActive: '#6a6a6a', barDefault: '#6b6b6b', rowAlt: 'rgba(255,255,255,0.028)',
+  stretchFill: 'rgba(255,255,255,0.06)', stretchLine: '#c8c8c8', stretchGrip: '#d8d8d8',      // Time stretch: the area, its lines and their handles
   // skin options for layout and drawing (all off = the Resolve look)
   toolBold: false,       // tool names semibold
   toolTile: false,       // small node-colour tile before each tool name
@@ -84,6 +85,8 @@ const saveShy = () => { try { localStorage.setItem('kf.shy.' + M.comp, JSON.stri
 // hidden control rows (per comp), keyed by tool + control so they survive curve rebuilds
 let hidCtl = new Set();
 const ctlKey = (tool, r) => tool.name + '|' + (r.via ? r.label + '>' + r.sub : (r.oid || r.label));
+// what follows the control's name when a modifier's control is shown: a path's Displacement goes without saying
+const viaSub = (r) => { const s = r.via ? (r.path ? r.mid : r.sub) : ''; return s ? ' › ' + s : ''; };
 const loadHid = () => { try { hidCtl = new Set(JSON.parse(localStorage.getItem('kf.hid.' + M.comp)) || []); } catch (e) { hidCtl = new Set(); } };
 const saveHid = () => { try { localStorage.setItem('kf.hid.' + M.comp, JSON.stringify([...hidCtl])); } catch (e) {} };
 const ctlHidden = (tool, r) => hidCtl.has(ctlKey(tool, r));
@@ -94,6 +97,7 @@ const SB = 8;   // scrollbar thickness
 function applyKeySize() { V.ROW = Math.max(C.rowMin || 24, Math.round(KEY_R() * 2 + 8)); }
 const UI = load('ui', { onlySel: false, snap: true, dock: true, mode: 'time', keySize: 'M', follow: true, hoverFocus: false, miniCurves: true, markers: true });
 delete UI.smoothPlay; delete UI.hiSel;   // removed setting: the playhead always moves smoothly
+UI.stretch = false;   // Time stretch is a mode for the moment, off at every start
 const DEFAULT_KEYS = {
   smooth: ['Shift+S'], flat: ['Shift+F'], linear: ['Shift+L'], hold: ['Shift+H'],
   del: ['Delete', 'Backspace'], all: ['Ctrl+A'], fit: ['F'], undo: ['Ctrl+Z'], redo: ['Ctrl+Y', 'Ctrl+Shift+Z'], deselect: ['Escape'],
@@ -101,7 +105,8 @@ const DEFAULT_KEYS = {
   play: ['Space'], playRev: [], prevFrame: ['ArrowLeft'], nextFrame: ['ArrowRight'], search: ['Ctrl+F'],
   shuttleRev: ['J'], stop: ['K'], shuttleFwd: ['L'], goStart: ['Home'], goEnd: ['End'],   // Resolve's transport keys
   prevKey: ['['], nextKey: [']'], nudgeL: ['Alt+ArrowLeft'], nudgeR: ['Alt+ArrowRight'], nudgeL10: ['Alt+Shift+ArrowLeft'], nudgeR10: ['Alt+Shift+ArrowRight'],
-  viewSwitch: [], zoomSel: ['Z'], rename: ['F2'], reveal: ['U'], expand: ['E'],
+  viewSwitch: [], zoomSel: ['Z'], rename: ['F2'], reveal: ['U'], expand: ['E'], rowKeys: [], toFusion: [],
+  trimStart: ['Shift+['], trimEnd: ['Shift+]'], keysAfter: ['Alt+Y'],   // Resolve's Trim Start / Trim End and Select Clips Forward On All Tracks
   rowUp: ['ArrowUp'], rowDown: ['ArrowDown'], rowUpExt: ['Shift+ArrowUp'], rowDownExt: ['Shift+ArrowDown'],
   rowTop: ['Ctrl+ArrowUp'], rowBottom: ['Ctrl+ArrowDown'], rowTopExt: ['Ctrl+Shift+ArrowUp'], rowBottomExt: ['Ctrl+Shift+ArrowDown'],
 };
@@ -113,7 +118,8 @@ const ACTION_NAMES = {
   shuttleRev: 'Play reverse', stop: 'Stop', shuttleFwd: 'Play forward', goStart: 'Go to start', goEnd: 'Go to end',
   prevKey: 'Jump to previous key', nextKey: 'Jump to next key', nudgeL: 'Nudge keys -1 frame', nudgeR: 'Nudge keys +1 frame',
   nudgeL10: 'Nudge keys -10 frames', nudgeR10: 'Nudge keys +10 frames', zoomSel: 'Zoom to selection', rename: 'Rename tool',
-  reveal: 'Animated controls only', expand: 'Expand / collapse',
+  reveal: 'Animated controls only', expand: 'Expand / collapse', rowKeys: 'Select keys of selected rows', toFusion: 'Select tool in Fusion',
+  trimStart: 'Trim start to playhead', trimEnd: 'Trim end to playhead', keysAfter: 'Select keys after playhead',
   rowUp: 'Select row above', rowDown: 'Select row below', rowUpExt: 'Extend selection up', rowDownExt: 'Extend selection down',
   rowTop: 'Select first row', rowBottom: 'Select last row', rowTopExt: 'Extend selection to the top', rowBottomExt: 'Extend selection to the bottom',
 };
@@ -140,7 +146,7 @@ function keysToFile() {
 // only known actions with a list of combinations count (an old or broken value must not stop the panel)
 function setBindings(raw) {
   for (const k in BIND) delete BIND[k];
-  if (raw && typeof raw === 'object') for (const k in raw) if (DEFAULT_KEYS[k] && Array.isArray(raw[k])) BIND[k] = raw[k].filter((c) => typeof c === 'string');
+  if (raw && typeof raw === 'object') for (const k in raw) if (DEFAULT_KEYS[k] && Array.isArray(raw[k])) BIND[k] = raw[k].filter((c) => typeof c === 'string').map((c) => c.replace(/\+\{$/, '+[').replace(/\+\}$/, '+]'));   // before 1.1 a bracket with Shift was stored as { or }
 }
 // actions missing from the bindings get their default keys only where those are not used already
 function completeBindings() {
@@ -216,15 +222,34 @@ let rowSel = new Set(), rowAnchor = null, rowCur = null;   // selected rows in t
 const rowKey = (row) => row.type === 'ctrl' ? 'ctrl:' + (row.r.s || ('in:' + row.r.own + ':' + row.r.oid)) : 'tool:' + row.tool.name;
 // rows are rebuilt every few seconds: find a row captured earlier (e.g. by an open menu) in the current list
 function rowIndexOf(row) { const i = rows.indexOf(row); if (i >= 0) return i; const k = rowKey(row); return rows.findIndex((r) => rowKey(r) === k); }
-// clicked = the row that was clicked last (becomes Fusion's active tool)
-function syncFusionSelection(clicked) {
-  const tools = []; for (const row of rows) if (rowSel.has(rowKey(row)) && !tools.includes(row.tool.name)) tools.push(row.tool.name);
-  if (UI.onlySel) {
-    // the list is built from Fusion's selection: don't change it, only make the clicked tool active (Inspector)
-    if (clicked) ask('select', { tool: clicked.tool.name });
-    return;
+// The tools of the selected rows and keys are selected in Fusion as well, next to what is selected there, and leave its selection
+// with their rows and keys (see pick_tick in kfworker.py). With "Show only selected" the list is Fusion's selection: left alone
+let pickSent = null, pickComp = null, curveTools = null;      // curveTools: curve -> its tool, for M.tools as it is
+function pickedTools() {
+  if (!curveTools || curveTools.of !== M.tools) { curveTools = { of: M.tools, by: new Map() }; for (const t of M.tools) for (const r of t.rows || []) if (r.s) curveTools.by.set(r.s, t); }
+  const out = new Set(), add = (s) => { const t = curveTools.by.get(s); if (t) out.add(t.name); };
+  for (const k of rowSel) {
+    if (k.startsWith('tool:')) out.add(k.slice(5)); else if (k.startsWith('ctrl:in:')) out.add(k.slice(8).split(':')[0]); else add(k.slice(5));
   }
-  if (clicked) { const i = tools.indexOf(clicked.tool.name); if (i >= 0) { tools.splice(i, 1); tools.push(clicked.tool.name); } }
+  let last = null;
+  for (const x of sel) { const s = x.slice(0, x.lastIndexOf('|')); if (s !== last) add(last = s); }
+  return [...out];
+}
+// clicked: the row just clicked; if its tool was selected in Fusion before, it becomes the active one (the Inspector shows it).
+// again: also when the panel's selection is the same as before, Fusion's may be another one by now
+function pickTools(clicked, again) {
+  if (!M.comp || (act && !act.nudge)) return;
+  if (M.comp !== pickComp) { pickComp = M.comp; pickSent = null; }
+  const tools = pickedTools(), now = tools.slice().sort().join();
+  if (now === pickSent && !again) return;
+  pickSent = now;
+  ask('pick', { tools, tool: clicked ? clicked.tool.name : undefined, keep: UI.onlySel, comp: M.comp });
+  wake();
+}
+// right-click > Select tool in Fusion
+function syncFusionSelection() {
+  const tools = []; for (const row of rows) if (rowSel.has(rowKey(row)) && !tools.includes(row.tool.name)) tools.push(row.tool.name);
+  if (UI.onlySel) return;   // the list is built from Fusion's selection: don't change it
   if (tools.length) ask('selectmany', { tools });
 }
 let act = null;                   // current mouse action
@@ -264,17 +289,22 @@ function ctrlRowsFor(tool, q) {
   const inp = INP[tool.name] && INP[tool.name].inputs;
   const match = (label) => !q || (label || '').toLowerCase().includes(q);
   const out = [], used = new Set();
+  // the modifiers inside this control's modifier; one with animated controls already shows by those
+  const inside = (i) => { for (const n of i.mods || []) {
+    const name = i.name + ' › ' + n.name;
+    if (match(name) && !anim.some((r) => r.via && r.label === i.name && r.sub.startsWith(n.name + ' › '))) out.push(extraRow(tool, { id: i.id + '>' + n.id, name, cr: n.cr, cn: n.cn }, 'mod'));
+  } };
   const list = inp || (q && TYPEINP[tool.regid] ? TYPEINP[tool.regid].map((i) => ({ id: i.id, name: i.name, cr: '', cn: '', expr: '' })) : null);
   if (list) for (const i of list) {
     const a = anim.filter((r) => !used.has(r) && ((!r.via && r.oid === i.id) || (r.via && r.label === i.name)));
     if (a.length && i.expr) { a.forEach((r) => used.add(r)); if (match(i.name)) out.push(extraRow(tool, i, 'expr')); continue; }
-    if (a.length) { for (const r of a) { used.add(r); if (match(r.label)) out.push({ type: 'ctrl', tool, r }); } continue; }
-    if (!match(i.name)) continue;
-    if (i.expr) out.push(extraRow(tool, i, 'expr'));
-    else if (i.cr && i.cr !== 'BezierSpline') out.push(extraRow(tool, i, 'mod'));
-    else if (!i.cr && (UI.nonAnim || q)) out.push(extraRow(tool, i, 'static'));
+    if (a.length) { for (const r of a) { used.add(r); if (match(r.label + viaSub(r))) out.push({ type: 'ctrl', tool, r }); } inside(i); continue; }
+    const hit = match(i.name);
+    if (i.expr) { if (hit) out.push(extraRow(tool, i, 'expr')); }
+    else if (i.cr && i.cr !== 'BezierSpline') { if (hit) out.push(extraRow(tool, i, 'mod')); inside(i); }
+    else if (hit && !i.cr && (UI.nonAnim || q)) out.push(extraRow(tool, i, 'static'));
   }
-  for (const r of anim) if (!used.has(r) && match(r.label)) out.push({ type: 'ctrl', tool, r });
+  for (const r of anim) if (!used.has(r) && match(r.label + viaSub(r))) out.push({ type: 'ctrl', tool, r });
   return UI.showShy ? out : out.filter((c2) => !ctlHidden(tool, c2.r));
 }
 // the expand arrow only where expanding shows something: shown animated controls, every tool while
@@ -284,6 +314,19 @@ function canOpen(tool, ctrls) {
   if ((tool.rows || []).some((r) => UI.showShy || !ctlHidden(tool, r))) return true;
   if (UI.nonAnim) return true;
   return !!(INP[tool.name] && ctrlRowsFor(tool, '').length);
+}
+// selects the rows from one to another, in that direction (Stagger goes by the order). A tool comes before its own
+// controls either way, so that it counts as a whole
+function pickRange(from, to) {
+  const d = to < from ? -1 : 1, a = Math.min(from, to);
+  for (let j = from; j !== to + d; j += d) {
+    if (!rows[j]) continue;
+    if (d < 0 && rows[j].type === 'ctrl') {
+      let t = j; while (t > a && rows[t].type === 'ctrl') t--;
+      if (rows[t].type === 'tool' && rows[t].tool.name === rows[j].tool.name) rowSel.add(rowKey(rows[t]));
+    }
+    rowSel.add(rowKey(rows[j]));
+  }
 }
 // keys of tools that are no longer listed (other selection, filter) stop being selected
 // the selected rows that are listed right now (a search or filter only hides rows; their selection stays)
@@ -339,7 +382,7 @@ function buildRowsInner() {
     for (const tool of M.tools) {
       if (!inReveal(tool.name)) continue;
       if (shy.has(tool.name) && !UI.showShy) continue;
-      for (const r of tool.rows || []) if (r.s && !exprOverrides(tool, r) && (UI.showShy || !ctlHidden(tool, r))) rows.push({ type: 'ctrl', tool, r, flat: true });
+      for (const r of tool.rows || []) if (r.s && !isPathXY(r.s) && !exprOverrides(tool, r) && (UI.showShy || !ctlHidden(tool, r))) rows.push({ type: 'ctrl', tool, r, flat: true });
       // controls driven by an expression count as animated too
       for (const i of (INP[tool.name] && INP[tool.name].inputs) || []) if (i.expr) {
         const er = extraRow(tool, i, 'expr'); er.flat = true;

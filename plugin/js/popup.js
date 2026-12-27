@@ -1,4 +1,4 @@
-// Keyframes panel (by vizion1y) - Menus and popups while the panel sits inside Fusion's Keyframes view
+// Keyframes panel (by vizion1y) - Menus and popups
 // loaded in order by index.html; all files share one scope
 'use strict';
 
@@ -6,18 +6,15 @@
 // transparent one over the whole display (main.js places it; clicks pass through wherever nothing is open). Both windows
 // share this page's code: the elements are moved over, and what listens on the page also listens there. Positions stay in
 // the panel's coordinates: the popup window's body lies exactly where the panel is (POP.x, POP.y).
-// Without kf.inside (the panel as a window on top of the view) nothing here is used.
 const POPUPS = ['menu', 'cmenu', 'settings', 'kedit', 'prompt', 'tip'];
 const POP = { win: null, x: 0, y: 0, down: false };
 const popHas = (el) => !!POP.win && el.ownerDocument === POP.win.document;
 // the element that has the keyboard, in whichever of the two windows is active
 const activeEl = () => (POP.win && POP.win.document.hasFocus() ? POP.win.document : document).activeElement;
 // where an element starts from the left, measured like a mouse event's clientX: in the panel's own window
-const leftOf = (el) => el.getBoundingClientRect().left + (popHas(el) ? OX - POP.x : 0);
+const leftOf = (el) => el.getBoundingClientRect().left + (popHas(el) ? -POP.x : 0);
 
-if (window.kf.inside) (() => {
-  document.documentElement.classList.add('inside');
-
+(() => {
   // Windows doesn't tell a window inside another program's window when the keyboard leaves it for that program:
   // main.js watches that, and its word counts for both windows together
   const listen = window.addEventListener;
@@ -32,7 +29,7 @@ if (window.kf.inside) (() => {
   const pd = pw.document, root = pd.documentElement, body = pd.body;
   POP.win = pw;
 
-  // look: the same styles (they change with the skin) and classes; 'placed' makes the page behind them transparent
+  // look: the same styles (they change with the skin) and classes; 'placed': transparent, and body lies where the panel is
   const base = pd.createElement('base'); base.href = document.baseURI; pd.head.append(base);
   const copies = new Map();
   const styles = () => {
@@ -42,7 +39,7 @@ if (window.kf.inside) (() => {
     }
   };
   const classes = () => {
-    root.className = document.documentElement.className; root.classList.add('placed'); root.classList.remove('inside');
+    root.className = document.documentElement.className; root.classList.add('placed');
     body.className = document.body.className;
   };
   styles(); classes();
@@ -64,7 +61,7 @@ if (window.kf.inside) (() => {
   }
   for (const P of [MouseEvent.prototype, pw.MouseEvent.prototype]) for (const [k, off] of [['clientX', 'x'], ['clientY', 'y']]) {
     const get = Object.getOwnPropertyDescriptor(P, k).get;
-    Object.defineProperty(P, k, { configurable: true, enumerable: true, get() { const v = get.call(this); return this.view === pw ? v - POP[off] + (off === 'x' ? OX : OY) : v; } });
+    Object.defineProperty(P, k, { configurable: true, enumerable: true, get() { const v = get.call(this); return this.view === pw ? v - POP[off] : v; } });
   }
   pw.addEventListener('mousedown', () => { POP.down = true; }, true);
   pw.addEventListener('mouseup', () => { POP.down = false; }, true);

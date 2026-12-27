@@ -15,8 +15,8 @@ AppPublisher={#AppPublisher}
 AppPublisherURL={#AppURL}
 AppSupportURL={#AppURL}
 VersionInfoVersion={#AppVersion}
-; Resolve only looks in this folder, so it is fixed. Every user may write there (Resolve sets it up that way),
-; so no admin prompt is needed.
+; The same folder as when it was a Workflow Integration (up to 1.0.5), so an update replaces the old copy. Every user may
+; write there (Resolve sets it up that way), so no admin prompt is needed.
 DefaultDirName=C:\Users\Public\Documents\kfbuild\preview_install
 DisableDirPage=yes
 DisableProgramGroupPage=yes
@@ -44,9 +44,9 @@ RestartApplications=no
 [Messages]
 WelcomeLabel2=Keyframes+ is a live keyframes editor for the Fusion page.%n%nIt needs DaVinci Resolve Studio 21.1 or later. Resolve can stay open while you install.
 SelectTasksDesc=How should the panel start?
-SelectTasksLabel2=Without this option you open the panel yourself on the Fusion page: Workspace > Workflow Integrations > Keyframes+.%n%nWith it, Resolve opens the panel every time it starts, inside Fusion's Keyframes view. It closes when Resolve closes. You can change this later in the panel's Settings ("Start with Resolve").
-FinishedLabel=Open the Fusion page in DaVinci Resolve and choose Workspace > Workflow Integrations > Keyframes+.%n%nOne-time setting: Preferences > System > General > External scripting using: Local (then restart Resolve).
-FinishedLabelNoIcons=Open the Fusion page in DaVinci Resolve and choose Workspace > Workflow Integrations > Keyframes+.%n%nOne-time setting: Preferences > System > General > External scripting using: Local (then restart Resolve).
+SelectTasksLabel2=Without this option you open the panel yourself on the Fusion page: Workspace > Scripts > Keyframes+.%n%nWith it, Resolve opens the panel every time it starts, inside Fusion's Keyframes view. It closes when Resolve closes. You can change this later in the panel's Settings ("Start with Resolve").
+FinishedLabel=On the Fusion page, choose Workspace > Scripts > Keyframes+.%n%nAfter a first install: set Preferences > System > General > External scripting using: Local, then restart Resolve.%n%nAfter an update from 1.0.5 or older: restart Resolve once, Keyframes+ then moves from the Workflow Integrations menu to Scripts.
+FinishedLabelNoIcons=On the Fusion page, choose Workspace > Scripts > Keyframes+.%n%nAfter a first install: set Preferences > System > General > External scripting using: Local, then restart Resolve.%n%nAfter an update from 1.0.5 or older: restart Resolve once, Keyframes+ then moves from the Workflow Integrations menu to Scripts.
 WizardSelectTasks=Starting the panel
 
 [Tasks]

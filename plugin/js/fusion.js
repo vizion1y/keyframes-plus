@@ -18,24 +18,25 @@ function applyTick(r) {
       if (performance.now() - scriptOffSince > 4000) { scriptHint = true; baseStatus('tick', ''); setStatus(shownStatus()); }
       return;
     }
-    baseStatus('tick', 'Fusion: ' + r.err); return;
+    baseStatus('tick', /^Python not found/.test(r.err || '') ? r.err : 'Fusion: ' + r.err); return;
   }
   if (scriptHint || scriptOffSince) { scriptHint = false; scriptOffSince = 0; setStatus(shownStatus()); }
   // Resolve is busy or switching comps: the worker leaves Fusion alone for a moment, everything stays as it is shown
   if (r.hold && r.comp === undefined) return;
-  let dirty = !!M.err;
+  let dirty = !!M.err, moved = false;
   if (r.comp === null) { if (M.comp !== null) { M.comp = null; M.tools = []; M.keys = {}; M.flags = {}; sel.clear(); resetCompState(); buildRows(); } baseStatus('tick', 'No Fusion comp open'); redraw(); return; }
   if (r.comp !== M.comp) { M.comp = r.comp; M.keys = {}; M.flags = {}; sel.clear(); fitted = false;
-    resetCompState(); for (const k in INP) delete INP[k]; loadShy(); loadHid(); }
+    resetCompState(); for (const k in INP) delete INP[k]; inpEdits++; loadShy(); loadHid(); setStatus(shownStatus()); }      // a message in the middle goes to the status line
   M.err = null;
   if (r.fps) fps = r.fps;
   if (typeof r.playing === 'boolean' && r.playing !== playing) { dirty = true; playing = r.playing; if (playing) { tRecv = performance.now(); requestAnimationFrame(playLoop); } }
   if (typeof r.time === 'number' && r.time !== M.time) {
     if (playing) { const d = r.time - M.time; if (Math.abs(d) < 5) playDir = d > 0 ? 1 : -1; }
-    M.time = r.time; tRecv = performance.now(); follow(); dirty = true;
+    M.time = r.time; tRecv = performance.now(); follow(); dirty = moved = true;
   }
   if (r.sel) M.sel = r.sel;
   if (r.struct) { const was = M.tools; M.tools = r.struct; followCurves(was); }
+  if (r.range) rangeKnown = true;
   if (r.range && JSON.stringify(r.range) !== JSON.stringify(M.range)) {
     // a comp that just opened has Fusion's own 0 to 1000 until Resolve sets the clip's length: show that one, unless someone zoomed
     if ((r.range[0] !== M.range[0] || r.range[1] !== M.range[1]) && V.ppf === fitPpf) fitted = false;
@@ -43,7 +44,7 @@ function applyTick(r) {
   }
   if (r.markers && JSON.stringify(r.markers) !== JSON.stringify(M.markers)) { M.markers = r.markers; dirty = true; }
   let tlChanged = false;
-  const tlBusy = (act && act.type === 'trim') || performance.now() - lastTrimLocal <= 500 || pendTrim.size || trimWriting;
+  const tlBusy = (act && act.type === 'trim') || performance.now() - lastTrimLocal <= 500 || pendTrim.size || trimWriting || trimCommits;      // or bars from before the trim would come back
   if (r.tl && !tlBusy) { M.tl = r.tl; tlChanged = true; regCache = null; tlMissed = false; }
   else if (r.tl) tlMissed = true;      // the worker sends bars only when they change: ask for these again
   else if (tlMissed && !tlBusy) { tlMissed = false; tlNow = true; }
@@ -72,8 +73,17 @@ function applyTick(r) {
   }
   // opening the panel or switching comps always shows the render range; only the vertical scroll is kept
   if (!fitted && M.range[0] != null && W > 0) { const y0 = restoreView() ? V.y0 : 0; fitRender(); V.y0 = y0; fitPpf = V.ppf; fitted = true; dirty = true; }
+  takeKept();
   baseStatus('tick', '');
-  if (dirty) redraw();
+  if (dirty || readT) redrawRead(r.reading && !moved);
+}
+// While a comp that just opened is being read, its keys come in many small parts. Each picture takes time of Resolve's
+// interface thread, which answers the reading too: ten a second are enough then. What the user does is drawn at once
+let readT = null, readAt = -Infinity;
+function redrawRead(reading) {
+  const wait = reading && !act ? readAt + 100 - performance.now() : 0;
+  if (wait > 0) { readT = readT || setTimeout(() => redrawRead(false), wait); return; }
+  clearTimeout(readT); readT = null; readAt = performance.now(); redraw();
 }
 
 // everything that belongs to the comp the panel was showing. Nothing queued for the old comp may reach the new one:
@@ -102,7 +112,10 @@ function follow() {
 
 // every 30 ms while Resolve or the panel is in use; while nobody touches them (the worker says so) or the panel is not
 // on screen only a few times a second, until the main process reports activity
+// while a new comp is read one answer follows the other (not when hidden, except for a page that has just started: it is about to show)
 let tlMissed = false;
+let rangeKnown = false;         // the comp's range has come, not only the one it starts with
+const PAGE = Math.random();     // the worker only sends what changed: a page it doesn't know has nothing yet and gets everything
 let msPoll = 0, loopT = null, lastLive = 0;   // lastLive: when Fusion could last have changed
 async function loop() {
   loopT = null;
@@ -112,13 +125,13 @@ async function loop() {
   const settled = askTl && !(act && act.type === 'trim') && !pendTrim.size && !trimWriting && !committing;
   tlNow = false;     // set again while the tick is on its way: the next one asks
   try {
-    const r = await ask('tick', { visible: visibleSplines(), timeline: isTL() || tlOnce, search: !!searchQ.trim(), tlNow: askTl, rows: isTL() ? visibleTools() : [], hidden: !panelShown, busy: !!(act || easeAct || writing || committing) });
+    const r = await ask('tick', { page: PAGE, visible: visibleSplines(), timeline: isTL() || tlOnce, search: !!searchQ.trim(), tlNow: askTl, rows: isTL() ? visibleTools() : [], hidden: !panelShown, busy: !!(act || easeAct || writing || committing) });
     if (!r.ok || r.hold) tlNow = tlNow || askTl;
     else if (settled && lastTrimLocal === trimAt) lastTrimLocal = -Infinity;
     applyTick(r);
     if (r.ok) {
       if (!r.idle) lastLive = performance.now();
-      wait = r.playing && panelShown ? 8 : !panelShown ? (r.due ? 100 : 1000) : r.idle && !r.due ? 250 : 30;
+      wait = r.reading && (panelShown || performance.now() < 10000) ? 5 : r.playing && panelShown ? 8 : !panelShown ? (r.due ? 100 : 1000) : r.idle && !r.due ? 250 : 30;
     }
     msPoll = msPoll * 0.9 + (performance.now() - t0) * 0.1;
     if (resyncNames.size && !(act && act.type === 'drag') && !writing && !pend.size) {
@@ -188,23 +201,25 @@ async function waitFlags(names) {
 // every panel action is written as ONE undoable Fusion step (worker "commit"); Ctrl+Z here = Ctrl+Z in Fusion
 const ser = (k) => [k.uid != null ? k.uid : null, k.t, k.v, k.lt, k.lv, k.rt, k.rv, (k.f || []).slice()];
 // commits still running: undo / redo waits for them, so it never reaches Fusion before the step it should undo
-let committing = 0;
-async function commit(name, before, touched, trims, restore) {
+let committing = 0, trimCommits = 0;      // trimCommits: those with trims
+async function commit(name, before, touched, trims, restore, places) {      // places: pasted Position keys (kfworker.py, path_paste)
   const items = [...new Set(touched)].map((s2) => ({ s: s2, orig: (before[s2] || []).map(ser), final: (M.keys[s2] || []).map(ser) }));
-  if (!items.length && !(trims && trims.length)) return;
+  if (!items.length && !(trims && trims.length) && !(places && places.length)) return;
   const comp = M.comp;   // the comp this edit was made in, taken before anything is awaited
-  committing++;
+  const cut = trims && trims.length ? 1 : 0;
+  committing++; trimCommits += cut;
   try {
   await flushWrites(); await flushTrims();
-  const r = await ask('commit', { name, items, trims: trims || [], restore: !!restore, comp });
+  const r = await ask('commit', { name, items, trims: trims || [], restore: !!restore, comp, ...(places && places.length ? { places } : {}) });
   if (M.comp !== comp) return;   // switched comps meanwhile: nothing here belongs to the comp now shown
   if (r.ok && r.renamed) { renameCurves(r.renamed); for (const it of items) if (r.renamed[it.s]) it.s = r.renamed[it.s]; }
   if (!r.ok) showWarn('Fusion refused "' + name + '": ' + r.err);
   else for (const it of items) expectFromFusion(it.s, name, it.final);
   const t = performance.now(); for (const it of items) lastLocal[it.s] = t;
   for (const it of items) { resyncNames.add(it.s); for (const k of M.keys[it.s] || []) if (k.uid == null) k.uid = ++uidCounter; }
-  if (trims && trims.length) { lastTrimLocal = t; tlNow = true; }
-  } finally { committing--; }
+  if (cut) { lastTrimLocal = t; tlNow = true; }
+  return r;
+  } finally { committing--; trimCommits -= cut; }
 }
 // a path curve the worker replaced by an edited copy (deleted keys, key types of Position keys) has a new name: Fusion's
 // undo brings the old curve back only under its own, free name. Keys, selections and rows follow it.
@@ -289,21 +304,24 @@ async function undoRedoNow(which, comp) {
   if (!r.ok) { showWarn(name + ' failed: ' + r.err); return; }
   // everything may have changed: take Fusion's state as it is now
   for (const k in lastLocal) delete lastLocal[k];
+  // the bars that moved come with the answer: the timeline pass that follows takes a moment
+  if (r.bars && !act && M.comp === comp) for (const e of M.tl) { const b = r.bars[e.name]; if (b) { if (b[2]) setLocalTrim(e, { s: b[0], e: b[1], gen: true }); else { [e.e0, e.e1] = b; regCache = null; } } }
   lastTrimLocal = -Infinity; tlNow = true; undoSel = { until: performance.now() + 3000 };   // keys stay selected (pruned when gone)
-  for (const k in INP) INP[k] = { at: -Infinity, stale: true, inputs: INP[k].inputs };   // read again; until then the arrows stay
+  staleInputs(Object.keys(INP));
   redraw();
 }
 const undo = () => undoRedo('undo'), redo = () => undoRedo('redo');
 
-async function edit(name, fn, names) {
+async function edit(name, fn, names, places) {
   if (names && !(await waitFlags(names))) return;
   await flushWrites();
   const before = snapshot(names || Object.keys(M.keys));
   const touched = fn();
   for (const s2 of touched) flagsFromKeys(s2);
   redraw();
-  await commit(name, before, touched, null, false);
+  const r = await commit(name, before, touched, null, false, places);
   redraw();
+  return r;
 }
 
 // expand / collapse: the selected tools (also the tools of selected control rows), or every tool if none is selected.
@@ -327,8 +345,7 @@ function moveRowSel(d, extend) {
   let to = d === -Infinity ? 0 : d === Infinity ? rows.length - 1 : cur < 0 ? (d > 0 ? 0 : rows.length - 1) : Math.max(0, Math.min(rows.length - 1, cur + d));
   if (extend) {
     if (rowAnchor == null || rowAnchor >= rows.length) rowAnchor = cur < 0 ? to : cur;
-    rowSel = new Set(); const [a, b] = [Math.min(rowAnchor, to), Math.max(rowAnchor, to)];
-    for (let j = a; j <= b; j++) rowSel.add(rowKey(rows[j]));
+    rowSel = new Set(); pickRange(rowAnchor, to);
   } else { rowSel = new Set([rowKey(rows[to])]); rowAnchor = to; }
   rowCur = to;
   focusS = TO_ROWS;

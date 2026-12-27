@@ -1,5 +1,57 @@
 # Changelog
 
+## 1.1 (2026-12-27)
+
+**What changes for you when you update**
+
+- Keyframes+ is no longer a Workflow Integration. Open it with Workspace > Scripts > Keyframes+. After updating, restart Resolve once to see it there
+- For a manual install, extract the zip into `C:\ProgramData\Blackmagic Design\DaVinci Resolve\`
+
+**Part of Fusion's view**
+
+- Fusion now draws the docked panel itself, as a part of its Keyframes view. The panel stays exactly in place while you drag the view's edges, dragged keys follow the mouse more closely, and playback takes less CPU
+- Undocking works like Fusion's own: at once, with selection, search and open rows as they were. Resolve's button for the Keyframes view opens and closes the undocked panel, and it stays undocked until you dock it
+- The icon and shortcut for the Spline view work while the panel is undocked too
+- The header shows Fusion's own icons and the menus look like Fusion's (Native skin). Tooltips are Fusion's in every skin
+- After switching between Spline and Keyframes+, the opened view has the keyboard
+- The plus on the Keyframes+ button is grey while the view is closed
+- If Fusion can't draw the panel, it opens in its own window and says why in the title bar. It no longer lies on top of the view
+
+**Keys and bars**
+
+- Shift+[ and Shift+] trim the start or the end of the selected bars to the playhead, like on the Edit page. Also in a bar's right-click menu
+- Alt+Y selects all keys after the playhead
+- Position (Center) keys can be copied and pasted with their ease, also onto a tool that has none yet
+- Stagger follows the order in which you selected the tools or rows. A range selected with Shift goes from the row you clicked first to the last one, also upwards
+- Single controls can be staggered in Timeline mode too: select their rows, and only their keys move
+- The scrollbar at the bottom covers the render range and a bit on each side, wherever the keys lie. The wheel and panning go further
+- Keys are easier to hit. Dragging up or down from right beside a key still starts a box select
+- Trims can be undone while Keyframes+ is closed too
+- Time stretch is off after a restart, and the pointer shows where its lines can be dragged
+
+**Rows and selection**
+
+- The tools of the rows and keys you select join Fusion's selection, so a Spline view that shows only selected tools shows them. They leave it when you deselect the rows and keys. What you selected in Fusion yourself stays selected
+- A click on the row of a tool that is already selected makes it the active one, so the Inspector shows it
+- In Keyframes mode, a click on an empty spot between the keys now deselects the rows too, as it already did in Timeline mode
+- Modifiers on text controls, such as Follower on Styled Text, show under their tool even without keys
+- Search also finds the controls of modifiers
+- The list of animated controls only (U) shows a path as one row, like the full list
+- Settings > Shortcuts has two new entries, without a key by default: select the keys of the selected rows, and select the tool in Fusion
+
+**Fixed**
+
+- Fusion's Console showed "Script execution blocked by preferences" in red for tools that were trimmed in the panel. Tools trimmed with an earlier version are cleaned up when their comp opens
+- Rows of a tool could swap places after an edit, for example Size and Angle after a time stretch
+- Modifiers inside another modifier, and their keys, didn't show under the tool they drive
+- Quick presses of the shortcut between Spline and Keyframes+ got lost
+- After an undo or redo, a moved bar showed its old place for a moment
+- A typed expression could take up to two seconds to show in its row
+
+**Known limit**
+
+- Text fields in the docked panel don't take dead keys (for example ^ on a German keyboard) or input methods for languages such as Japanese
+
 ## 1.0.5 (2026-12-27)
 
 - A new icon in the toolbar switches to Fusion's Spline view, and one in the Spline view's toolbar switches back. The other view opens in the same place at the same size. The icons are hidden while both views are open (needs Resolve 21.1.1)

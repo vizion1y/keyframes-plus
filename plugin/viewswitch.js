@@ -9,26 +9,29 @@ const NAMED = { Space: 0x20, Enter: 0x0D, Tab: 0x09, Backspace: 0x08, Escape: 0x
     PageUp: 0x21, PageDown: 0x22, ArrowLeft: 0x25, ArrowUp: 0x26, ArrowRight: 0x27, ArrowDown: 0x28 };
 
 // folder: the settings folder; send: a message to the page; give and take: the keyboard, to Resolve and to the panel (true once
-// the panel has it); pass: true if a key can be passed on now. Returns took(): to be called when the panel got the keyboard
-module.exports = ({ ipcMain, folder, send, give, take, pass }) => {
+// the panel has it); drawn: 1 while the panel is drawn inside the view, 2 while something is typed in it too
+module.exports = ({ ipcMain, folder, send, give, take, drawn }) => {
     let win = null, state = { on: false, both: false };
     try {
         const user = require('koffi').load('user32.dll'), H = 'uintptr_t', f = (name, ret, args) => user.func('__stdcall', name, ret, args);
-        win = { find: f('FindWindowExA', H, ['intptr_t', H, 'str', 'str']), prop: f('GetPropA', H, [H, 'str']), post: f('PostMessageA', 'bool', [H, 'uint32', H, 'intptr_t']), scan: f('VkKeyScanW', 'int16', ['uint16']) };
+        win = { find: f('FindWindowExA', H, ['intptr_t', H, 'str', 'str']), prop: f('GetPropA', H, [H, 'str']), setProp: f('SetPropA', 'bool', [H, 'str', H]), post: f('PostMessageA', 'bool', [H, 'uint32', H, 'intptr_t']), scan: f('VkKeyScanW', 'int16', ['uint16']) };
     } catch (e) {}      // no switch, then
     ipcMain.handle('kf:switchState', () => state);
-    // Which keys must not be passed on to Resolve. Read again when the panel gets the keyboard, at most every 5 s
+    // Which keys Resolve must not get while the panel has the keyboard (js/input.js). Read again when the panel gets the keyboard, at most every 5 s
     let keys = null, keysAt = 0;
     ipcMain.handle('kf:hotkeys', () => { if (!keys || Date.now() - keysAt > 5000) { keys = require('./hotkeys.js').read(process.env); keysAt = Date.now(); } return keys; });
     // Resolve's "Show focus indicators in the User Interface" (Preferences > User > UI Settings), asked each time the panel gets the keyboard
     ipcMain.handle('kf:focusBar', () => {
         try { return /<ShowFocusIndicators>true</.test(fs.readFileSync(path.join(process.env.APPDATA || '', 'Blackmagic Design', 'DaVinci Resolve', 'Preferences', 'config.user.xml'), 'utf8')); } catch (e) { return false; }
     });
-    if (!win) { ipcMain.handle('kf:passKey', () => false); return { took() {} }; }
+    if (!win) return { light() {} };
 
     // the helper: looked for once a second, asked ten times a second once it is there
     let h = 0, wait = 0, arrived = 0, taking = 0;
     const post = (msg, w) => { if (h) win.post(h, msg, w || 0, 0); };
+    let inside = 0, told = 0;      // the keyboard is Resolve's then, and the helper takes the shortcut, but not while something is typed
+    const tellDrawn = () => { const d = h && drawn ? Number(drawn()) : 0; if (h && (d !== inside || h !== told)) { inside = d; told = h; win.setProp(h, 'Drawn', d); } };
+    ipcMain.on('kf:typing', () => tellDrawn());      // at once: the next key may be it
     setInterval(() => {
         let both = h ? Number(win.prop(h, 'Both')) : 0;      // 0: it has ended
         if (!both) {
@@ -41,6 +44,7 @@ module.exports = ({ ipcMain, folder, send, give, take, pass }) => {
                 else h = 0;
             }
         }
+        tellDrawn();
         const a = h ? Number(win.prop(h, 'Arrived')) : arrived;
         if (a !== arrived) { arrived = a; taking = 10; }      // switched to the panel: the keyboard goes along, once it is there
         if (taking && (take() || !--taking)) taking = 0;
@@ -49,26 +53,10 @@ module.exports = ({ ipcMain, folder, send, give, take, pass }) => {
         send('kf:switchState', state);
     }, 100).unref();
     // curves: what the page has selected. Only these are ticked in the Spline view, or with none the ticks stay as they are
-    ipcMain.handle('kf:switchView', (_e, curves) => {
-        try { fs.writeFileSync(path.join(folder, 'view-switch-curves.txt'), (Array.isArray(curves) ? curves : []).map(String).join('\n')); } catch (e) { return; }
-        give();
-        post(0x8001);
+    ipcMain.on('kf:switchCurves', (_e, curves) => {
+        try { fs.writeFileSync(path.join(folder, 'view-switch-curves.txt'), (Array.isArray(curves) ? curves : []).map(String).join('\n')); } catch (e) {}
     });
-
-    // A key for Resolve while the panel has the keyboard, which stays here unless the key opened something that needs it. The
-    // helper says in "Passed" when it is through: 4 * our number + 1 or 2. false: there is no helper that can
-    let number = 0, passing = Promise.resolve();
-    ipcMain.handle('kf:passKey', (_e, vk, mods) => passing = passing.then(async () => {
-        if (!h || !Number(win.prop(h, 'Passed')) || !pass || !pass()) return false;
-        const mine = number = number % 1000000 + 1;
-        if (!win.post(h, 0x8006, (vk & 0xff) | (mods & 7) << 8, mine)) return false;
-        for (const end = Date.now() + 1000; Date.now() < end;) {
-            await new Promise((r) => setTimeout(r, 8));
-            const p = Number(win.prop(h, 'Passed'));
-            if (!p || p >> 2 === mine) break;
-        }
-        return true;
-    }).catch(() => false));
+    ipcMain.handle('kf:switchView', (_e, byKey) => { give(); post(0x8001, byKey ? 1 : 0); });
 
     // The shortcut works in the Spline view too, so the helper needs it as Windows knows it. One line per shortcut:
     // key number, 1 Shift + 2 Ctrl + 4 Alt, name
@@ -91,5 +79,6 @@ module.exports = ({ ipcMain, folder, send, give, take, pass }) => {
         try { fs.writeFileSync(file, text); } catch (e) { return; }
         post(0x8004);
     });
-    return { took: () => { if (h) post(0x8007); } };
+    // Resolve's button for the Keyframes view, after the panel has opened or closed it
+    return { light: (on) => post(0x8006, on ? 1 : 0) };
 };

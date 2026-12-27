@@ -1,0 +1,16 @@
+LIBRARY user32.dll
+EXPORTS
+RegisterClassA
+CreateWindowExA
+DefWindowProcA
+PostMessageA
+SetTimer
+KillTimer
+wsprintfA
+GetForegroundWindow
+GetFocus
+SetFocus
+SetWindowPos
+GetWindowRect
+GetAsyncKeyState
+MonitorFromRect

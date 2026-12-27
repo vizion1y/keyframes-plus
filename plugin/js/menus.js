@@ -13,6 +13,7 @@ const TIPS = {
 function syncTips() {
   for (const el in TIPS) { const [t, a] = TIPS[el], k = keyLabel(a), n = $(el); if (n) n.title = k ? `${t}  (${k})` : t; }
   if (window.kf.switchKeys) window.kf.switchKeys(BIND.viewSwitch);      // it works in the Spline view too
+  if (nativeKeys) nativeKeys();
 }
 function openCtx(items, x, y) {
   cmenu.innerHTML = items.map((it, i) => it === '-' ? '<div class="msep"></div>'
@@ -20,8 +21,8 @@ function openCtx(items, x, y) {
   cmenu._items = items;
   cmenu.classList.add('open');
   const r = cmenu.getBoundingClientRect();
-  cmenu.style.left = Math.max(SL() + 2, Math.min(x - OX, SW() - r.width - 2)) + 'px';
-  cmenu.style.top = Math.max(ST() + 2, Math.min(y - OY, SH() - r.height - 2)) + 'px';
+  cmenu.style.left = Math.max(SL() + 2, Math.min(x, SW() - r.width - 2)) + 'px';
+  cmenu.style.top = Math.max(ST() + 2, Math.min(y, SH() - r.height - 2)) + 'px';
 }
 function closeCtx() { cmenu.classList.remove('open'); }
 cmenu.addEventListener('mousedown', (e) => e.stopPropagation());
@@ -46,9 +47,9 @@ cv.addEventListener('contextmenu', (e) => {
     if (row && !rowSel.has(rowKey(row))) { rowSel = new Set([rowKey(row)]); rowAnchor = ri; redraw(); }
     if (row) {
       focusS = TO_ROWS;
-      items.push({ label: 'Select keys of selected rows', fn: () => { sel.clear(); for (const r2 of rows) if (rowSel.has(rowKey(r2))) for (const s2 of splinesOfRow(r2)) for (const k of M.keys[s2] || []) sel.add(id(s2, k.t)); redraw(); } });
+      items.push({ label: 'Select keys of selected rows', key: keyLabel('rowKeys'), fn: () => ACTIONS.rowKeys() });
       items.push({ label: 'Paste at playhead into selected rows', key: keyLabel('paste'), fn: () => pasteKeys(), dis: !clip });
-      items.push({ label: 'Select tool in Fusion', fn: () => syncFusionSelection() });
+      items.push({ label: 'Select tool in Fusion', key: keyLabel('toFusion'), fn: () => syncFusionSelection() });
       if (row.type === 'ctrl' && !row.r.s && row.r.kind !== 'mod') items.push({ label: row.r.kind === 'expr' ? 'Edit expression…' : 'Add expression…', fn: () => setTimeout(() => editExpr(row), 0) });
       { const kt = keyTargets(row); items.push({ label: 'Add key at playhead', key: keyLabel('addKey'), fn: () => addKeysAt(M.time, kt), dis: !kt.length }); }
       if (row.type === 'tool') items.push({ label: 'Rename', key: keyLabel('rename'), fn: () => setTimeout(() => startRename(row), 0) });
@@ -63,7 +64,7 @@ cv.addEventListener('contextmenu', (e) => {
         const on = !shy.has(row.tool.name);
         items.push({ label: on ? 'Hide' : 'Unhide', fn: () => { for (const n of names.length ? names : [row.tool.name]) { if (on) shy.add(n); else shy.delete(n); } saveShy(); if (on) rowSel.clear(); buildRows(); redraw(); } });
       }
-      if (row.type === 'tool' || !isTL()) items.push({ label: isTL() ? 'Stagger selected tools…' : 'Stagger selected rows…', fn: () => stagger(e.clientX, e.clientY), dis: staggerCount() < 2 });
+      items.push(staggerItem(e.clientX, e.clientY));
       items.push(resetItem(row));
       {
         // multi-selection: act on all selected tools, otherwise on this one
@@ -87,9 +88,11 @@ cv.addEventListener('contextmenu', (e) => {
   if (isTL() && row && row.type === 'tool' && row.tl && (barHit(row, x) || (ghostOf(row.tl) && !hitKey(x, y)))) {
     if (!rowSel.has(rowKey(row))) { rowSel = new Set([rowKey(row)]); rowAnchor = ri; redraw(); }
     focusS = TO_ROWS;
-    const names = shownSel().filter((k) => k.startsWith('tool:')).map((k) => k.slice(5));
-    openCtx([resetItem(row),
-      { label: 'Stagger selected tools…', fn: () => stagger(e.clientX, e.clientY), dis: names.length < 2 },
+    openCtx([
+      { label: 'Trim start to playhead', key: keyLabel('trimStart'), fn: () => trimToPlayhead('start') },
+      { label: 'Trim end to playhead', key: keyLabel('trimEnd'), fn: () => trimToPlayhead('end') },
+      resetItem(row),
+      staggerItem(e.clientX, e.clientY),
       { label: 'Zoom to selection', key: keyLabel('zoomSel'), fn: () => zoomToSelection() }], e.clientX, e.clientY);
     return;
   }
@@ -127,10 +130,10 @@ let recording = null;
 const setp = $('settings');
 const KEY_GROUPS = [
   ['Keys', ['addKey', 'smooth', 'flat', 'linear', 'hold', 'ease', 'reverse', 'stretch', 'del', 'copy', 'paste']],
-  ['Edit', ['undo', 'redo', 'all', 'deselect', 'rename']],
+  ['Edit', ['undo', 'redo', 'all', 'keysAfter', 'deselect', 'trimStart', 'trimEnd', 'rename']],
   ['Playback & navigation', ['play', 'playRev', 'shuttleRev', 'stop', 'shuttleFwd', 'prevFrame', 'nextFrame', 'goStart', 'goEnd', 'prevKey', 'nextKey', 'nudgeL', 'nudgeR', 'nudgeL10', 'nudgeR10']],
   ['View', ['fit', 'zoomSel', 'mode', 'viewSwitch', 'snap', 'search', 'reveal', 'expand']],
-  ['Rows', ['rowUp', 'rowDown', 'rowUpExt', 'rowDownExt', 'rowTop', 'rowBottom', 'rowTopExt', 'rowBottomExt']],
+  ['Rows', ['rowUp', 'rowDown', 'rowUpExt', 'rowDownExt', 'rowTop', 'rowBottom', 'rowTopExt', 'rowBottomExt', 'rowKeys', 'toFusion']],
 ];
 function renderSettings() {
   const opt = (k, label, hint) => `<label class="srow" title="${hint || ''}"><span>${label}</span><input type="checkbox" data-o="${k}" ${UI[k] ? 'checked' : ''}></label>`;
@@ -283,5 +286,5 @@ window.kf.hoverFocus(!!UI.hoverFocus);
 syncTips();
 window.addEventListener('resize', resize);
 resize();
-applyDock(false);   // startup: do not open or close anything in Fusion
+applyDock();
 loop();

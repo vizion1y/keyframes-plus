@@ -22,7 +22,7 @@ function editExpr(row) {
   row = rows[i];
   exprRow = row;
   const r = cv.getBoundingClientRect();
-  exprEd.style.left = (r.left - OX + TX() + 4) + 'px'; exprEd.style.top = (r.top - OY + yOfRow(i) + 2) + 'px';
+  exprEd.style.left = (r.left + TX() + 4) + 'px'; exprEd.style.top = (r.top + yOfRow(i) + 2) + 'px';
   exprEd.style.width = (TW() - 12) + 'px'; exprEd.style.height = (V.ROW - 4) + 'px';
   exprEd.value = row.r.expr || '';
   exprEd.hidden = false; exprEd.focus(); exprEd.select();
@@ -34,12 +34,21 @@ exprEd.addEventListener('keydown', async (e) => {
   const res = await ask('setexpr', { tool: row.r.own || row.tool.name, oid: row.r.oid, expr: exprEd.value.trim(), comp: M.comp });
   if (!res.ok) { showWarn('Expression failed: ' + res.err); return; }
   row.r.expr = res.after; if (!res.after && row.r.kind === 'expr') row.r.kind = 'static';
-  delete INP[row.r.own || row.tool.name]; redraw();
+  // the row shows it right away; the list is read again anyway
+  const n = row.r.own || row.tool.name, i = INP[n] && INP[n].inputs.find((x) => x.id === row.r.oid);
+  if (i) i.expr = res.after;
+  staleInputs([n]); buildRows(); redraw();
 });
 exprEd.addEventListener('blur', () => { exprEd.hidden = true; exprRow = null; });
 
 // fetch control states for the tool rows on screen, a few at a time (each read briefly occupies Fusion)
 let inpBusy = false, inpNext = 0;   // inpNext: reading pauses this long, so the lists never take more than a share of Fusion's time
+let inpEdits = 0;   // counts the edits that changed control states: an answer asked for before one is old
+// these tools' controls changed: the lists stay on screen and are read again soon after the last such edit
+function staleInputs(names) {
+  inpEdits++; inpNext = performance.now() + 200;
+  for (const n of names) if (INP[n]) INP[n] = { at: -Infinity, stale: true, inputs: INP[n].inputs };
+}
 // Not while Fusion plays: the worker waits for each read, and Fusion's busy thread makes that wait long enough to hold
 // up the playhead. Playing changes no control lists, so the reads simply resume after the stop.
 setInterval(async () => {
@@ -70,8 +79,12 @@ setInterval(async () => {
     // while searching, also read tools that are not on screen (their own controls, user controls included)
     if (!need.length && q) for (const e of M.tl) if (!known(e.name)) { need.push(e.name); if (need.length >= 2) break; }
     if (!need.length) return;
+    // open tools first: their rows take the Inspector's order once the list is there, and shouldn't jump long after they came up. Then the arrows, then news
+    const rank = (n) => known(n) ? 2 : expanded[n] || q ? 0 : 1;
+    need.sort((a, b) => rank(a) - rank(b));
     const batch = need.slice(0, 2), again = batch.every(known);
-    const r = await ask('inputs', { tools: batch });
+    const edits = inpEdits, r = await ask('inputs', { tools: batch });
+    if (edits !== inpEdits) return;
     inpNext = performance.now() + (performance.now() - now) * (again ? 9 : 1);
     if (r.ok) for (const t of r.tools) INP[t.name] = { at: performance.now(), inputs: t.inputs };
     for (const n of batch) if (!known(n)) INP[n] = { at: performance.now(), inputs: [] };

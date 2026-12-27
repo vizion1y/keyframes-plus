@@ -88,12 +88,12 @@ async function shiftTools(names, offsetOf, label, stagger) {
   if (trims.length) commit(label, ksnap, allS, trims, false);
 }
 
-// stagger: selected tools one after another, each N frames later than the one above
+// stagger: selected tools one after another, each N frames later than the one before
 const promptEl = $('prompt');
 function askNumber(label, def, x, y) {
   return new Promise((resolve) => {
     promptEl.innerHTML = `<span>${label}</span><input type="text" value="${def}">`;
-    promptEl.style.left = (x - OX) + 'px'; promptEl.style.top = (y - OY) + 'px'; promptEl.hidden = false;
+    promptEl.style.left = x + 'px'; promptEl.style.top = y + 'px'; promptEl.hidden = false;
     const inp = promptEl.querySelector('input'); inp.focus(); inp.select();
     numDrag(inp, { rate: (e) => 0.25 * numMul(e), begin: () => ({ v0: parseFloat(inp.value) || 0 }),
       apply: (st, total) => { inp.value = String(Math.round(st.v0 + total)); }, end: () => inp.select(), cancel: (st) => { inp.value = String(st.v0); } });
@@ -102,26 +102,34 @@ function askNumber(label, def, x, y) {
     inp.addEventListener('blur', () => done(null));
   });
 }
+// what Stagger moves, in the order it was selected: the first one stays, the next ones follow. A range (Shift+click) goes
+// from the row clicked first to the other end, a box from top to bottom.
+// Timeline mode with two or more tools: their bars, with the keys. Otherwise the selected rows, only their keys move: a
+// tool as a whole, or its controls one by one if there is nothing else to stagger
+function staggerSet() {
+  const by = new Map(rows.map((r) => [rowKey(r), r])), picked = [...rowSel].map((k) => by.get(k)).filter(Boolean);
+  const tools = isTL() ? picked.filter((r) => r.type === 'tool' && r.tl).map((r) => r.tool.name) : [];
+  if (tools.length > 1) return { tools };
+  const group = (list) => {
+    const out = [], seen = new Set();
+    for (const r of list) {
+      const ss = splinesOfRow(r).filter((s2) => s2 && !seen.has(s2) && (M.keys[s2] || []).length);
+      ss.forEach((s2) => seen.add(s2));
+      if (ss.length) out.push(ss);
+    }
+    return out;
+  };
+  const ctls = picked.filter((r) => r.type === 'ctrl');
+  let groups = group(isTL() ? ctls : picked);
+  if (groups.length < 2) groups = group(ctls);
+  return { groups };
+}
 async function stagger(x, y) {
-  if (isTL()) {
-    const names = rows.filter((r) => r.type === 'tool' && r.tl && rowSel.has(rowKey(r))).map((r) => r.tool.name);
-    if (names.length < 2) { flashStatus('Select at least two tools', 1200); return; }
-    const n = await askNumber('Stagger by frames', 5, x, y);
-    if (n == null || !isFinite(n)) return;
-    shiftTools(names, (i) => Math.round(i * n), 'Stagger tools', true);
-    return;
-  }
-  // keyframes mode: the selected rows (tools or controls) one after another, top to bottom; only their keys move
-  const groups = [], seen = new Set();
-  for (const r of rows) {
-    if (!rowSel.has(rowKey(r))) continue;
-    const ss = splinesOfRow(r).filter((s2) => s2 && !seen.has(s2) && (M.keys[s2] || []).length);
-    ss.forEach((s2) => seen.add(s2));
-    if (ss.length) groups.push(ss);
-  }
-  if (groups.length < 2) { flashStatus('Select at least two rows with keys', 1200); return; }
+  const { tools, groups } = staggerSet();
+  if (!tools && groups.length < 2) { flashStatus(isTL() ? 'Select at least two tools, or two controls with keys' : 'Select at least two rows with keys', 1200); return; }
   const n = await askNumber('Stagger by frames', 5, x, y);
   if (n == null || !isFinite(n)) return;
+  if (tools) { shiftTools(tools, (i) => Math.round(i * n), 'Stagger tools', true); return; }
   const all = groups.flat();
   edit('Stagger keys', () => {
     groups.forEach((ss, i) => {
@@ -132,7 +140,11 @@ async function stagger(x, y) {
     return all;
   }, all);
 }
-const staggerCount = () => (isTL() ? shownSel().filter((k) => k.startsWith('tool:')).length : shownSel().length);
+// the menu entry, named by what is selected, the same in both modes
+function staggerItem(x, y) {
+  const { tools, groups } = staggerSet(), ks = shownSel(), n = ks.filter((k) => k.startsWith('tool:')).length;
+  return { label: `Stagger selected ${!n ? 'controls' : n === ks.length ? 'tools' : 'rows'}…`, fn: () => stagger(x, y), dis: !tools && groups.length < 2 };
+}
 
 // hover info
 const tipEl = $('tip');
@@ -149,8 +161,8 @@ function showTip(e) {
   }
   if (!text) { tipEl.hidden = true; return; }
   tipEl.textContent = text; tipEl.hidden = false;
-  tipEl.style.left = Math.min(e.clientX - OX + 12, SW() - tipEl.offsetWidth - 4) + 'px';
-  tipEl.style.top = (e.clientY - OY + 16) + 'px';
+  tipEl.style.left = Math.min(e.clientX + 12, SW() - tipEl.offsetWidth - 4) + 'px';
+  tipEl.style.top = (e.clientY + 16) + 'px';
 }
 cv.addEventListener('mousemove', showTip);
 cv.addEventListener('mouseleave', () => { tipEl.hidden = true; });
@@ -165,7 +177,7 @@ function startRename(row) {
   renRow = row;
   const r = cv.getBoundingClientRect();
   const nx = NAME_X() + indentOf(row);
-  renEl.style.left = (r.left - OX + nx - 2) + 'px'; renEl.style.top = (r.top - OY + yOfRow(i) + 2) + 'px';
+  renEl.style.left = (r.left + nx - 2) + 'px'; renEl.style.top = (r.top + yOfRow(i) + 2) + 'px';
   renEl.style.width = (V.LW - nx - 4 - NAV_W) + 'px'; renEl.style.height = (V.ROW - 4) + 'px';
   renEl.value = row.tool.name; renEl.hidden = false; renEl.focus(); renEl.select();
 }
@@ -173,7 +185,7 @@ async function doRename(oldName, newName) {
   const r = await ask('rename', { old: oldName, new: newName, comp: M.comp });
   if (!r.ok) { showWarn('Rename failed: ' + r.err); return null; }
   if (expanded[oldName] != null) { expanded[r.name] = expanded[oldName]; delete expanded[oldName]; save('expanded', expanded); }
-  if (rowSel.delete('tool:' + oldName)) rowSel.add('tool:' + r.name);
+  if (rowSel.has('tool:' + oldName)) rowSel = new Set([...rowSel].map((k) => k === 'tool:' + oldName ? 'tool:' + r.name : k));      // in its place: Stagger goes by the order
   if (focusS === toolTarget(oldName)) focusS = toolTarget(r.name);
   // the Hide state follows the tool to its new name
   if (shy.delete(oldName)) { shy.add(r.name); saveShy(); }
@@ -202,6 +214,33 @@ function saveView() {
 function restoreView() {
   try { const v = JSON.parse(localStorage.getItem('kf.view.' + M.comp)); if (v && v.ppf) { V.f0 = v.f0; V.ppf = v.ppf; V.y0 = v.y0 || 0; return true; } } catch (e) {}
   return false;
+}
+
+// Undocked, or docked again, the page starts anew in the other window (main.js, rightWindow). What is selected, copied and searched
+// for goes along, and undocked also what the track shows (a view that opens shows the render range). The edits on their way
+// to Fusion are waited for: a drag's undo step comes last
+let kept = null;
+window.kfKeep = async () => {
+  if (act && act.nudge) finishAct();
+  for (const t = performance.now(); (committing || writing || pend.size || trimWriting || pendTrim.size) && performance.now() - t < 3500;) await new Promise((r) => setTimeout(r, 5));
+  if (clip) for (const it of clip.items) { if (it.wait) await it.wait; }
+  return { comp: M.comp, sel: [...sel], rows: [...rowSel], focusS, reveal, clip, q: searchQ, v: fitted ? [V.f0, V.ppf, V.y0, fitPpf] : null };
+};
+if (window.kf && window.kf.onKept) window.kf.onKept((k) => { kept = k; clip = clip || k.clip; kept.until = performance.now() + 5000; takeKept(); });
+function takeKept() {
+  if (!kept) return;
+  const late = performance.now() > kept.until;
+  if (!M.comp || !M.tools.length) { if (late) kept = null; return; }
+  if (kept.comp === M.comp && !sel.size && !rowSel.size && !searchQ) {
+    if (!late && (!fitted || !rangeKnown || kept.sel.some((x) => !M.keys[splitId(x)[0]]))) return;      // their keys are still on the way
+    for (const x of kept.sel) { const [s, t] = splitId(x); if ((M.keys[s] || []).some((k) => k.t === t)) sel.add(x); }
+    for (const r of kept.rows) rowSel.add(r);
+    focusS = kept.focusS; reveal = kept.reveal;
+    if (kept.q) { searchEl.value = kept.q; searchQ = kept.q; }
+    if (kept.v && !NATIVE && !late) [V.f0, V.ppf, V.y0, fitPpf] = kept.v;
+    buildRows(); redraw();
+  }
+  kept = null;
 }
 
 // mini curve behind the keys of a control row

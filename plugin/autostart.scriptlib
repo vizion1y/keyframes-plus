@@ -1,9 +1,11 @@
 -- Keyframes+ for DaVinci Resolve: opens the panel together with Resolve.
 -- Resolve runs every .scriptlib in Fusion\Scripts when it starts. This file is put there by the installer or by the
 -- panel's "Start with Resolve" setting; without the plugin it does nothing and can be deleted.
+-- Workspace > Scripts > Keyframes+ runs it too, from the plugin's folder, with the word "menu".
+local menu = (...) == "menu"
 pcall(function()
     local ffi = require("ffi")
-    ffi.cdef [[
+    pcall(ffi.cdef, [[
         typedef struct {
             uint32_t cb; char *reserved, *desktop, *title;
             uint32_t x, y, w, h, cw, ch, fill, flags;
@@ -14,13 +16,14 @@ pcall(function()
         int CreateProcessA(const char *app, char *cmd, void *pa, void *ta, int inherit, uint32_t flags,
                            void *env, const char *cwd, void *si, void *pi);
         int CloseHandle(void *h);
-    ]]
+    ]])   -- an error means that this Lua state knows them already
     local C = ffi.C
 
-    -- Resolve also runs this file in fuscript.exe, each time it starts a script: only Resolve itself opens the panel
+    -- Resolve also runs this file in fuscript.exe, each time it starts a script: only Resolve itself opens the panel.
+    -- A script from the menu may run in fuscript.exe, which is in the same folder
     local buf = ffi.new("char[1024]")
     C.GetModuleFileNameA(nil, buf, 1023)
-    local resolveDir = ffi.string(buf):match("^(.*\\)[Rr]esolve%.exe$")
+    local resolveDir = ffi.string(buf):match(menu and "^(.*\\)" or "^(.*\\)[Rr]esolve%.exe$")
     if not resolveDir then return end
 
     local plugin = (os.getenv("PROGRAMDATA") or "C:\\ProgramData") ..
@@ -30,7 +33,7 @@ pcall(function()
     f:close()
 
     local electron = resolveDir .. "Electron\\electron.exe"
-    local cmd = '"' .. electron .. '" "' .. plugin .. '\\main.js" --standalone --autostart'
+    local cmd = '"' .. electron .. '" "' .. plugin .. '\\main.js" --standalone ' .. (menu and "--open" or "--autostart")
     local si, pi = ffi.new("KFP_STARTUPINFO"), ffi.new("KFP_PROCESSINFO")
     si.cb = ffi.sizeof(si)
     -- 0x08000000 = no console window

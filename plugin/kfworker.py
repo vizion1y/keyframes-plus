@@ -23,10 +23,6 @@ except Exception:
     import logging
     log = logging.getLogger("kf")
     log.addHandler(logging.NullHandler())
-try:
-    sys.stdin.reconfigure(encoding="utf-8", errors="replace")   # the panel sends UTF-8 (tool names, expressions)
-except Exception:
-    pass
 
 
 def _finite(o):
@@ -141,7 +137,9 @@ def now():
 class S:
     comp = None
     comp_name = None
+    comp_key = None       # which attribute has its name
     comp_tag = None       # see comp_tag(); scripts carry it, so they never run on another comp
+    page = None           # which page asked last, see tick()
     no_comp = True        # the last look found no comp
     tools = []            # [{name, regid, rows:[{s, label, via, sub}]}] in comp order
     splines = {}          # spline name -> spline object
@@ -149,9 +147,15 @@ class S:
     flags = {}            # spline name -> {frame(str): [flag, ...]}
     paths = {}            # path curves (see add_mod_rows)
     renamed = {}          # curves a commit replaced: old name -> new name
+    made = []             # controls that got a pasted path: (comp, tool, input, first key's time, x, y, handles of its eased keys, all its
+                          # keys [(time, x, y)], the control's place before it, its curve, the path, the path the control had earlier)
+    had = {}              # (tool, input) -> the last path that a read of the structure found on it
+    gone = set()          # of those, (comp, tool, input) that a read of the structure found without a path
+    back = []             # and the ones that then had it again: [(entry, where the playhead was lately)], see path_repair
+    been = []             # where the ticks saw the playhead lately
     flags_pending = set()
     flags_token = 0
-    flags_wait = None     # (token, names, t0)
+    flags_wait = None     # (token, names, t0, kgen)
     count_sig = None
     t_struct = 0.0
     t_sel = 0.0
@@ -175,7 +179,7 @@ class S:
     conn = {}             # tool name -> (checked at, required image input connected, source tool names)
     warm = None           # Keyframes-mode prewarm of the timeline caches: None = not looked yet, {RegID: tool} = to read, True = done
     warm_wait = None      # pending prewarm pass: (token, asked at)
-    spare_wait = None     # pending clean-up of left-over path curves: (token, asked at)
+    spare_wait = None     # pending clean-up, see SPARE_LUA: (token, asked at)
     spare_done = set()    # comps cleaned up this session (kept across comp switches)
     warm_from = 1         # prewarm listing: index in the tool list to go on from (None = listing done)
     warm_part = {}        # RegID -> (next input index, required image ids so far) of a list read only in part
@@ -187,6 +191,10 @@ class S:
     t_idle = 0.0
     time = None
     sel = []
+    pick = None           # what the panel wants selected in Fusion, see pick_tick
+    pick_wait = None      # pending selection change: (token, asked at)
+    pick_sel = set()      # Fusion's selection right after the last one
+    mine = set()          # of those, the tools that are only selected because the panel has their rows or keys selected
     struct_ver = 0
     force = True
     keys_want = {}        # spline name -> True: curves to read by the next keys pass (in order asked)
@@ -195,15 +203,19 @@ class S:
     kgen = 0              # bumped by every edit / undo: a keys pass asked before it may hold old keys
     meta_wait = None      # pending meta pass (tool counts, range, markers): (token, asked at)
     meta_send = True      # send range + markers with the next meta pass
+    reading = False       # a comp that just opened is being read, see still_reading
+    t_read = 0.0          # since when
+    t_seen = 0.0
     t_change = 0.0        # when a tick last had news from Fusion
     rr_left = 0           # curves off screen still to be read once after the last activity
     cost = {}             # Lua job -> ms of Fusion's time its last pass took
     tl = []               # timeline entries last read, in comp order
     tl_run = None         # timeline sweep under way: {"from", "acc", "n", "send"}
     t_marks = 0.0
-    trims = {}            # comp -> trim steps for undo / redo, see trim_sync (kept across comp switches)
-    t_trims = 0.0
+    rows_seen = {}        # comp -> order of its rows, see keep_rows (kept across comp switches)
+    trimmed = {}          # comp -> {tool trimmed lately: True for a generator}, looked at after an undo (kept across comp switches)
     par = None            # tool name -> the group or macro it sits in, None = not read yet
+    cut = {}              # curves the running commit took off their controls: name -> the ids of those
     flags_look = []       # key types written by the running commit, looked at again at its end: (curve, object, entries)
     kids_wait = None
     kids_run = None
@@ -225,8 +237,10 @@ def reset():
     S.flags_pending = set(); S.flags_wait = None; S.count_sig = None; S.force = True; S.sel = []; S.tl_wait = None; S.gen = {}
     S.warm = None; S.warm_wait = None; S.scan_wait = None; S.sel_wait = None; S.warm_from = 1; S.warm_part = {}
     S.keys_want = {}; S.keys_force = set(); S.keys_wait = None; S.meta_wait = None; S.meta_send = True
-    S.par = None; S.kids_wait = None; S.kids_due = False
+    S.par = None; S.kids_wait = None; S.kids_due = False; S.reading = True; S.t_read = now()
     S.spare_wait = None; S.scan = None; S.scan_o = []; S.scan_s = []; S.tl = []; S.tl_run = None; S.cost = {}; S.rr_left = 0; S.tl_sig = None
+    S.gone = set(); S.back = []; S.had = {}
+    S.pick = None; S.pick_wait = None; S.pick_sel = set(); S.mine = set()
 
 
 def attr(o, k):
@@ -301,7 +315,9 @@ def gate(h, edit=False):
 
 class Mode(threading.local):
     edit = False      # this thread works on an edit, which waits for Resolve instead of giving up half-way
+    yields = False    # it answers a tick or a dock request, which stops when an edit is waiting, see incoming
     gone = False      # the comp went away meanwhile: nothing more is asked or written until the edit is over
+    look = False      # is it still the same comp? Asked before the next thing, see calm
 
     def __init__(self):
         self.old = []     # objects no longer used: letting go of one is a message to Resolve too, see calm
@@ -314,6 +330,10 @@ def calm():
     """in front of every question to Resolve"""
     if _mode.gone:
         raise RuntimeError("the comp was closed")
+    if _mode.yields and edit_waiting():
+        _mode.yields = False
+        _in["gave"] = True
+        raise Hold()
     t0 = now()
     while True:
         try:
@@ -326,8 +346,9 @@ def calm():
                 _mode.gone = True
                 raise RuntimeError("Resolve is busy")
             time.sleep(0.005)
-    if _mode.edit and now() - t0 > 0.4:
-        # a long wait in the middle of an edit: only go on when it is still the same comp
+    if _mode.edit and (now() - t0 > 0.4 or _mode.look):
+        # a long wait in the middle of an edit, or a script that couldn't run: only go on when it is still the same comp
+        _mode.look = False
         try:
             same = comp_tag(fu._o.GetCurrentComp()) == S.comp_tag
         except Exception:
@@ -372,7 +393,10 @@ class Live(object):
         setattr(self._o, k, bare(v))
 
     def __call__(self, *a):
-        calm()
+        # "tool.Method(...)" has just asked for the method, and each check waits for the interface thread: in an edit that
+        # one answer, if it is not a millisecond old, is good for the call too
+        if not _mode.edit or _mode.gone or now() - GATE["ok"] > 0.001:
+            calm()
         return live(self._o(*[bare(x) for x in a]))
 
     def __str__(self):
@@ -389,9 +413,6 @@ def comp_gone(why):
     log.info("comp %s is gone (%s)", S.comp_name, why)
     reset()
     _item.update(t=0.0, id=None, it=None, tl=None)
-    for h in S.trims.values():      # tool objects of a closed comp: found again by name
-        for st in h["log"]:
-            st["tools"] = {}
     hold(1.0)
 
 
@@ -402,13 +423,59 @@ def comp_tag(c):
     return m_.group(1) if m_ else None
 
 
+# ---------------- what the panel asks ----------------
+# Requests are answered in their order, but an edit goes in front of the ticks and dock requests that wait, and one that is
+# being answered stops for it (Hold: what it has is sent, the rest comes with the next one). Never twice in a row, or fast
+# edits would leave the panel without news. No thread for reading: while one waits in a read of this pipe, Windows can hold up
+# whatever else touches it, also a DLL that is being loaded.
+_in = {"buf": b"", "msgs": [], "gave": False}
+
+
+def incoming(wait):
+    """takes in what has arrived; wait: until there is something. False when the panel is gone"""
+    while True:
+        if not wait:
+            import ctypes, msvcrt
+            n = ctypes.c_ulong(0)
+            if not ctypes.windll.kernel32.PeekNamedPipe(ctypes.c_void_p(msvcrt.get_osfhandle(0)), None, 0, None, ctypes.byref(n), None) or not n.value:
+                return True
+        data = os.read(0, 1 << 16)
+        lines = (_in["buf"] + data).split(b"\n")
+        _in["buf"] = lines.pop() if data else b""
+        for ln in lines:
+            try:
+                _in["msgs"].append(json.loads(ln.decode("utf-8", "replace")))
+            except ValueError:
+                pass
+        if not data or not wait or _in["msgs"]:
+            return bool(data or _in["msgs"])
+
+
+def first_edit():
+    # where the first edit is, if nothing but ticks and dock requests is in front of it
+    for i, m in enumerate(_in["msgs"]):
+        if m.get("cmd") in EDIT_CMDS or m.get("cmd") in ("undo", "redo"):
+            return i
+        if m.get("cmd") not in ("tick", "dock"):
+            break
+    return None
+
+
+def edit_waiting():
+    try:
+        incoming(False)
+    except Exception:
+        _mode.yields = False
+    return first_edit() is not None
+
+
 def comp_now(edit=False, wait=8.0):
     # the comp for a command that is not a background read: waits while Resolve is busy, like a call into it would
     t0 = now()
     while True:
         try:
             gate(resolve_window(), edit)
-            return get_comp()
+            return get_comp(edit)
         except Hold:
             if now() - t0 > wait:
                 raise RuntimeError("Resolve is busy")
@@ -418,10 +485,10 @@ def comp_now(edit=False, wait=8.0):
 _item = {"t": 0.0, "id": None, "it": None, "tl": None}
 
 
-def current_item_id():
+def current_item_id(age=0.5):
     # comps of different clips can share the name "Composition 1": use the timeline item's id too
     t = now()
-    if t - _item["t"] > 0.5:
+    if t - _item["t"] > age:
         try:
             tl = resolve.GetProjectManager().GetCurrentProject().GetCurrentTimeline()
             it = tl.GetCurrentVideoItem() if tl else None
@@ -459,7 +526,7 @@ def reconnect():
 resolve, fu = live(resolve), live(fu)
 
 
-def get_comp():
+def get_comp(edit=False):
     if now() < GATE["none"]:
         return None
     t0 = now()
@@ -485,7 +552,19 @@ def get_comp():
         raise Hold()
     if GATE["verify"]:
         _item["t"] = 0.0
-    nm = "%s|%s" % (attr(c, "COMPS_FileName") or attr(c, "COMPS_Name"), current_item_id())
+    # the very same comp as last time (and not one that was opened again meanwhile) is still the one of the same clip: an edit
+    # doesn't have to look the clip up first, which takes five questions. Another one is looked up at once, whatever its name
+    same = S.comp is not None and S.comp_tag is not None and comp_tag(c) == S.comp_tag
+    if S.comp is not None and not same:
+        _item["t"] = 0.0
+    name = attr(c, S.comp_key) if same and S.comp_key else None
+    if not name:
+        S.comp_key = "COMPS_FileName"
+        name = attr(c, S.comp_key)
+        if not name:
+            S.comp_key = "COMPS_Name"
+            name = attr(c, S.comp_key)
+    nm = "%s|%s" % (name, current_item_id(0.6 if same and edit else 0.5))
     if S.comp is not None and GATE["verify"] and nm == S.comp_name and comp_tag(c) != S.comp_tag:
         comp_gone("opened again")
         raise Hold()
@@ -497,6 +576,10 @@ def get_comp():
         S.comp_tag = comp_tag(c)
         hold(0.4 if S.no_comp else 0.15)   # it may still be loading
         S.no_comp = False
+        try:
+            host_up()                      # it starts while we wait; it asks Resolve nothing before its first script
+        except (Exception, Hold):
+            pass
         raise Hold()
     S.comp = c
     return c
@@ -729,7 +812,7 @@ def fuscript_exe():
     return None
 
 
-def host_run(tag, lua):
+def host_up():
     import subprocess
     p = HOST["p"]
     if p is None or p.poll() is not None:
@@ -744,6 +827,11 @@ def host_run(tag, lua):
         p = HOST["p"] = subprocess.Popen([exe, "-l", "lua", HOST_FILE], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                          stderr=subprocess.DEVNULL, creationflags=0x08000000)
         log.info("script helper started, pid %d", p.pid)
+    return p
+
+
+def host_run(tag, lua):
+    p = host_up()
     try:
         p.stdin.write((tag + " %d " % (_win.get("hwnd") or 0) + lua.replace("\r", "").replace("\n", "\1") + "\n").encode("utf-8"))
         p.stdin.flush()
@@ -760,8 +848,12 @@ def lua_send(c, lua, f=None, tok=0):
 
 
 def is_dead(lines):
-    # the answer of a script whose comp was gone
+    # the answer of a script whose comp was gone, or that found Resolve busy for too long. In an edit that is an error like
+    # any other: its undo step has to be closed, and the comp may well be there still
     if lines and lines[0] == "#dead":
+        if _mode.edit:
+            _mode.look = True
+            raise RuntimeError("the comp was closed, or Resolve is busy")
         comp_gone("a script found it closed or changed")
         raise Hold()
 
@@ -831,12 +923,13 @@ def lua_wait(c, job, body, timeout=5.0):
 # go, a visible hitch in the viewer). A slice stops at its time budget and says where to go on ("L"). Every slice also
 # reports the tool and curve counts ("N"), so a comp that changes in between is noticed.
 SLICE_MS = 20
+FIRST_MS = 250     # for a comp that just opened: a few long ones, there is nothing on screen yet and each one starts with the lists
 SCAN_N = r"""
 local tl, sl = sortedvals(comp:GetToolList(false)), sortedvals(comp:GetToolList(false, "BezierSpline"))
 out[#out + 1] = "N\t" .. #tl .. "\t" .. #sl .. "\t" .. esc(tl[1] and tl[#tl].Name) .. "\t" .. esc(sl[1] and sl[#sl].Name)
 local function tline(t)
   local a = t:GetAttrs()
-  out[#out + 1] = "O\t" .. esc(a.TOOLS_Name) .. "\t" .. esc(a.TOOLS_RegID) .. "\t" .. (a.TOOLB_Visible == false and "0" or "1")
+  out[#out + 1] = "O\t" .. esc(a.TOOLS_Name) .. "\t" .. esc(a.TOOLS_RegID) .. "\t" .. (a.TOOLB_Visible == false and "0" or "1") .. "\t" .. (a.TOOLI_ID or "")
 end
 """
 
@@ -875,9 +968,31 @@ while c <= #tl do
 end
 """
 
-# the curves and what they drive, from index `from`
+# the curves and what they drive, from index `from`. A curve on a modifier is shown under the tool that the modifier
+# drives, however many modifiers lie in between; `mid`: the controls of those in between, from the tool down. Each
+# modifier is passed once, so a loop ends. A modifier's further outputs count only for tools its earlier ones don't
+# reach (a path that drives Center and, by its Heading, Angle is one row).
 SCAN_CURVES_LUA = SCAN_N + r"""
 local function firstout(t) local ol = sortedvals(t:GetOutputList()) return ol[1] end
+local function climb(mod, mid, seen, skip, found)
+  seen[mod:GetAttrs().TOOLS_Name] = true
+  local mine = setmetatable({}, { __index = skip })
+  for _, o in ipairs(sortedvals(mod:GetOutputList())) do
+    local new = {}
+    for _, inp in ipairs(sortedvals(o:GetConnectedInputs())) do
+      local t = inp:GetTool()
+      local ta, ia = t:GetAttrs(), inp:GetAttrs()
+      if ta.TOOLB_Visible ~= false then
+        if not mine[ta.TOOLS_Name] then found(ta, ia, mid) new[ta.TOOLS_Name] = true end
+      elseif not seen[ta.TOOLS_Name] then
+        local nm = ia.INPS_Name
+        if not nm or nm == "" then nm = ia.INPS_ID end
+        climb(t, esc(nm) .. (mid ~= "" and " › " .. mid or ""), seen, mine, function(a, b, m) found(a, b, m) new[a.TOOLS_Name] = true end)
+      end
+    end
+    for n in pairs(new) do mine[n] = true end
+  end
+end
 for i = from, #sl do
   if i > from and over(budget) then out[#out + 1] = "L\t" .. i break end
   local s = sl[i]
@@ -889,14 +1004,10 @@ for i = from, #sl do
     local oa = owner:GetAttrs()
     local ia = inp:GetAttrs()
     if oa.TOOLB_Visible == false then
-      local oo = firstout(owner)
-      for _, tinp in ipairs(sortedvals(oo and oo:GetConnectedInputs() or {})) do
-        local real = tinp:GetTool()
-        local ra = real:GetAttrs()
-        local ta = tinp:GetAttrs()
+      climb(owner, "", {}, {}, function(ra, ta, mid)
         out[#out + 1] = "V\t" .. esc(ra.TOOLS_Name) .. "\t" .. esc(ra.TOOLS_RegID) .. "\t" .. esc(ta.INPS_ID) .. "\t" .. esc(ta.INPS_Name) ..
-          "\t" .. esc(oa.TOOLS_Name) .. "\t" .. esc(ia.INPS_ID) .. "\t" .. esc(ia.INPS_Name) .. "\t" .. esc(oa.TOOLS_RegID)
-      end
+          "\t" .. esc(oa.TOOLS_Name) .. "\t" .. esc(ia.INPS_ID) .. "\t" .. esc(ia.INPS_Name) .. "\t" .. esc(oa.TOOLS_RegID) .. "\t" .. mid
+      end)
     else
       out[#out + 1] = "D\t" .. esc(oa.TOOLS_Name) .. "\t" .. esc(oa.TOOLS_RegID) .. "\t" .. esc(ia.INPS_ID) .. "\t" .. esc(ia.INPS_Name)
     end
@@ -916,8 +1027,7 @@ def scan_start(c, t, diff=False):
 
 def scan_ask(c, t):
     r = S.scan
-    # the first read of a comp may take a bit longer per slice: there is nothing on screen yet
-    head = "local from, budget = %d, %d\n" % (r["from"], 120 if r["first"] else SLICE_MS)
+    head = "local from, budget = %d, %d\n" % (r["from"], FIRST_MS if r["first"] else SLICE_MS)
     if r["step"] == "diff":
         head += "local old = {%s}\n" % ",".join(json.dumps(ln.split("\t")[1], ensure_ascii=False) for ln in S.scan_o)
     body = {"diff": SCAN_DIFF_LUA, "tools": SCAN_TOOLS_LUA, "curves": SCAN_CURVES_LUA}[r["step"]]
@@ -992,6 +1102,7 @@ def scan_tick(c, t):
         names = set(ln.split("\t")[1] for ln in S.scan_o)
         S.reqimg = dict((k, v) for k, v in S.reqimg.items() if "#" not in k or k.split("#", 1)[1] in names)
     scan_from(c, S.scan_o + S.scan_s)
+    paths_back()
     return new
 
 
@@ -1100,12 +1211,12 @@ def warm_script():
             % (todo, req, gens, part, frm)) + WARM_LUA
 
 
+# What Keyframes+ itself left behind in a comp, taken out once per comp and session, while idle. No undo entry.
 # Undo / redo of a path point delete leave copies of the path's Displacement curve behind, connected to nothing
-# (see PSWAP_LUA). Once per comp and session, while idle, delete every BezierSpline that drives nothing and is named
-# like a path's Displacement curve ("...Displacement", "...Displacement1", "..._1"): a path's curve that drives
-# nothing does nothing. A mark (SetData) can't tell them apart: Fusion's undo brings a curve back without data set in
-# that step (measured). No undo entry. Measured: deleting them, even with undo history there, leaves undo / redo
-# intact (an undo past a point delete brings its copy back).
+# (see PSWAP_LUA). So every BezierSpline goes that drives nothing and is named like a path's Displacement curve
+# ("...Displacement", "...Displacement1", "..._1"): a path's curve that drives nothing does nothing. A mark (SetData)
+# can't tell them apart: Fusion's undo brings a curve back without data set in that step (measured). Measured: deleting
+# them, even with undo history there, leaves undo / redo intact (an undo past a point delete brings its copy back).
 SPARE_LUA = r"""
 local dead = {}
 for _, s in pairs(comp:GetToolList(false, "BezierSpline") or {}) do
@@ -1117,12 +1228,19 @@ for _, s in pairs(comp:GetToolList(false, "BezierSpline") or {}) do
     if string.find(s:GetAttrs().TOOLS_Name or "", "Displacement[%d_]*$") then dead[#dead + 1] = s end
   end
 end
-if #dead > 0 then
+-- Up to 1.0.5 a trim left spaces in the tool's End Render Script. Fusion takes them for a script, and says in its Console
+-- at every render that scripts are blocked (unless they are allowed in its settings).
+local blank = {}
+for _, t in pairs(comp:GetToolList(false) or {}) do
+  if string.find(tostring(t:GetInput("EndRenderScript") or ""), "^ +$") then blank[#blank + 1] = t end
+end
+if #dead + #blank > 0 then
   comp:StartUndo("Keyframes+ clean-up")
   for _, s in ipairs(dead) do s:Delete() end
+  for _, t in ipairs(blank) do t:SetInput("EndRenderScript", "") end
   comp:EndUndo(false)
 end
-out[#out + 1] = "D\t" .. #dead
+out[#out + 1] = "D\t" .. #dead .. "\t" .. #blank
 """
 
 
@@ -1132,12 +1250,13 @@ def spare_tick(c, m, t):
         if lines is None and t - S.spare_wait[1] < 5.0:
             return
         S.spare_wait = None
-        n = sum(int(ln.split("\t")[1]) for ln in (lines or []) if ln.startswith("D\t"))
+        n, blank = next((map(int, ln.split("\t")[1:]) for ln in lines or [] if ln.startswith("D\t")), (0, 0))
         if n:
-            log.info("removed %d left-over path curve(s) from %s", n, S.comp_name)
             S.count_sig = None
+        if n or blank:
+            log.info("removed %d left-over path curve(s) and %d blank script(s) from %s", n, blank, S.comp_name)
         return
-    if S.comp_name in S.spare_done or m.get("busy") or S.playing:
+    if S.comp_name in S.spare_done or m.get("busy") or S.playing or S.reading:
         return
     S.spare_done.add(S.comp_name)
     try:
@@ -1188,7 +1307,7 @@ def warm_tick(c, m, t, res):
             if not (m.get("timeline") or m.get("search")) and S.tl_wait is None and S.tl_run is None:
                 tl_sweep(c, t, True)
         return
-    if S.warm is True or S.force or m.get("timeline") or m.get("search") or res.get("playing") or S.tl_wait is not None or S.tl_run is not None:
+    if S.warm is True or S.force or S.reading or m.get("timeline") or m.get("search") or res.get("playing") or S.tl_wait is not None or S.tl_run is not None:
         return
     if t - S.t_warm > 0.25:
         S.t_warm = t
@@ -1205,7 +1324,7 @@ def fnum(x):
 def tl_sweep(c, t, send):
     # all tools, a slice per tick
     S.t_tl = t
-    S.tl_run = {"from": 1, "acc": [], "n": None, "send": send, "ms": 0.0}
+    S.tl_run = {"from": 1, "acc": [], "n": None, "send": send, "ms": 0.0, "kgen": S.kgen}
     try:
         S.tl_wait = (lua_request(c, "tl", tl_script()), t, "sweep")
     except Hold:
@@ -1217,7 +1336,9 @@ def tl_tick(c, m, t, res):
     """timeline bars, always read inside Fusion and picked up by a later tick. The rows on screen are read once a second;
     the whole comp in slices, less often the longer it takes"""
     want = m.get("timeline") or m.get("search")
-    if m.get("tlNow") or S.force:
+    if m.get("tlNow") and S.reading and S.tl_run is not None and S.tl_run["kgen"] == S.kgen:
+        S.tl_run["send"] = True      # the page asks for the bars of a new comp: they are being read, and no edit came since
+    elif m.get("tlNow") or S.force:
         S.tl_now = True
         S.tl_wait = None; S.tl_run = None       # a sweep under way may hold bars from before the edit: read again
     if S.tl_wait is not None:
@@ -1253,7 +1374,7 @@ def tl_tick(c, m, t, res):
         if sig != S.tl_sig or send:
             S.tl_sig = sig
             res["tl"] = S.tl
-    if not want or S.tl_wait is not None:
+    if not want or S.tl_wait is not None or S.reading and S.scan is not None:      # a new comp's list of tools comes first
         return
     every = max(1.0 if m.get("timeline") else 2.0, min(15.0, S.cost.get("tl_all", 0.0) * 0.015))   # at most ~7 % of Fusion's time
     if res["idle"]:
@@ -1275,7 +1396,7 @@ def tl_script(names=None):
     req = ",".join("[%s]={%s}" % (q(r), ",".join(q(i) for i in ids)) for r, ids in S.reqimg.items())
     gens = ",".join("[%s]=%s" % (q(n), "true" if v else "false") for n, v in S.gen.items())
     if names is None:
-        head = "local names, from, budget = nil, %d, %d\n" % (S.tl_run["from"], SLICE_MS if S.tl else 60)
+        head = "local names, from, budget = nil, %d, %d\n" % (S.tl_run["from"], SLICE_MS if S.tl else FIRST_MS)
     else:
         head = "local names, from, budget = {%s}, 1, %d\n" % (",".join(q(n) for n in names), SLICE_MS)
     return head + "local req = {%s}\nlocal gens = {%s}\n" % (req, gens) + TL_LUA
@@ -1320,21 +1441,40 @@ def cat_of(rid):
 # Fusion has two Path modifiers with the same points and locked keys: PolyPath (AddModifier) and Path (comp:Path() in
 # scripts). Taken for an ordinary curve, a key type written to a locked key unlocks it and Fusion moves the others.
 PATH_IDS = ("PolyPath", "Path")
+SUB_SEP = " › "
 
 
-def add_mod_rows(rows, sname, label, via, iid, iname, mod_regid, paths):
+def add_mod_rows(rows, sname, label, via, iid, iname, mod_regid, paths, mid=""):
+    # mid: the controls of the modifiers between the tool and this one, see SCAN_CURVES_LUA
     # a Path modifier keeps two kinds of keys on its Displacement curve: keys locked to the path's points (where the
     # position was keyed, LockedY) and free Displacement keys. They are shown as two rows of one curve: the locked
     # keys as "<curve>#xy" (their values come from the path and can't be edited), the free keys under the curve's name.
+    sub = lambda x: mid + SUB_SEP + x if mid else x
+    row = {"s": sname, "label": label, "via": via, "sub": sub(iname), "own": via, "oid": iid}
     if mod_regid in PATH_IDS and iid == "Displacement":
         paths[sname] = True
-        rows.append({"s": sname + XY, "label": label, "via": via, "sub": "Position", "own": via, "oid": iid, "path": "xy"})
-        rows.append({"s": sname, "label": label, "via": via, "sub": iname, "own": via, "oid": iid, "path": "d"})
+        rows.append(dict(row, s=sname + XY, sub=sub("Position"), path="xy", mid=mid))
+        rows.append(dict(row, path="d", mid=mid))
     else:
-        rows.append({"s": sname, "label": label, "via": via, "sub": iname, "own": via, "oid": iid})
+        rows.append(row)
+
+
+def keep_rows(tools, ids):
+    # Fusion puts a curve that an edit makes anew at the end of its list, and the rows are read in the order of that list.
+    # So the rows of a tool stay in the order they were first seen in. A tool is known by its name, or by its number in
+    # Fusion (ids) when it got another one.
+    seen = S.rows_seen.setdefault(S.comp_name, {})
+    for t in tools:
+        rank = {}
+        for r in t["rows"]:
+            keys = (r["own"], r["oid"]), (ids.get(r["own"]) or r["own"], r["oid"])
+            rank[keys[0]] = n = next((seen[k] for k in keys if k in seen), len(seen))
+            seen.update(dict.fromkeys(keys, n))
+        t["rows"].sort(key=lambda r: rank[r["own"], r["oid"]])
 
 
 def scan_from(c, lines):
+    _mode.yields = False      # nearly done: stopped here everything would be read again
     try:
         scan_apply(c, lines)
     except Hold:
@@ -1343,12 +1483,14 @@ def scan_from(c, lines):
 
 
 def scan_apply(c, lines):
-    order, regids, tools, splines, shown, paths = {}, {}, {}, [], [], {}
+    order, regids, ids, tools, splines, shown, paths = {}, {}, {}, {}, [], [], {}
     sname = None
     for ln in lines:
         p = ln.split("\t")
         if p[0] == "O" and len(p) >= 3:
             order.setdefault(p[1], len(order)); regids[p[1]] = p[2]
+            if len(p) > 4:
+                ids[p[1]] = p[4]
             if len(p) < 4 or p[3] != "0":   # modifiers (Visible false) show under the tool they drive
                 shown.append(p[1])
         elif p[0] == "S" and len(p) >= 2:
@@ -1358,23 +1500,20 @@ def scan_apply(c, lines):
             tools[p[1]]["rows"].append({"s": sname, "label": p[4] or p[3], "via": None, "sub": None, "own": p[1], "oid": p[3]})
         elif p[0] == "V" and len(p) >= 8 and sname:
             tools.setdefault(p[1], {"name": p[1], "regid": p[2], "cat": cat_of(p[2]), "rows": []})
-            add_mod_rows(tools[p[1]]["rows"], sname, p[4] or p[3], p[5], p[6], p[7] or p[6], p[8] if len(p) > 8 else None, paths)
-    # spline objects for reading keys / writing: a fresh lookup by name (a cached object can be stale)
+            add_mod_rows(tools[p[1]]["rows"], sname, p[4] or p[3], p[5], p[6], p[7] or p[6], p[8] if len(p) > 8 else None, paths,
+                         p[9] if len(p) > 9 else "")
+    # only the names: an edit looks its curve up itself, here that would be a question for every curve of the comp
     S.splines = {}
     for n in splines:
-        try:
-            sp = c.FindTool(n)
-        except Exception:
-            sp = None
-        if sp is not None:
-            S.splines[n] = sp
-            if n in paths:
-                S.splines[n + XY] = sp
+        S.splines[n] = None
+        if n in paths:
+            S.splines[n + XY] = None
     S.paths = paths
     # every tool of the comp is listed, animated or not, like Fusion's own Keyframes view
     for n in shown:
         if n not in tools:
             tools[n] = {"name": n, "regid": regids[n], "cat": cat_of(regids[n]), "rows": []}
+    keep_rows(tools.values(), ids)
     S.tools = sorted(tools.values(), key=lambda t: order.get(t["name"], 1e9))
     S.struct_ver += 1
     for n in list(S.sent):
@@ -1409,7 +1548,7 @@ def par_apply():
 
 def kids_ask(c, t, run):
     head = "local groups, from, budget, names = {%s}, %d, %d, %s\n" % (
-        ",".join(json.dumps(n, ensure_ascii=False) for n in run["groups"]), run["from"], SLICE_MS, "true" if run["full"] else "false")
+        ",".join(json.dumps(n, ensure_ascii=False) for n in run["groups"]), run["from"], FIRST_MS if S.reading else SLICE_MS, "true" if run["full"] else "false")
     S.kids_run = run
     try:
         S.kids_wait = (lua_request(c, "kids", head + KIDS_LUA), t)
@@ -1457,6 +1596,38 @@ def kids_tick(c, t, res):
             S.par = {}
 
 
+def driven_tools(mod, mid="", seen=None, skip=()):
+    # climb() of SCAN_CURVES_LUA, from outside: [(the tool's attributes, its control's attributes, mid)]
+    seen = seen if seen is not None else set()
+    seen.add(attr(mod, "TOOLS_Name"))
+    mine, out_ = set(skip), []
+    try:
+        ol = mod.GetOutputList() or {}
+    except Exception:
+        return out_
+    for k in sorted(ol):
+        new = []
+        try:
+            d = ol[k].GetConnectedInputs() or {}
+        except Exception:
+            continue
+        for j in sorted(d):
+            try:
+                t = d[j].GetTool()
+                ta, ia = t.GetAttrs() or {}, d[j].GetAttrs() or {}
+            except Exception:
+                continue
+            if ta.get("TOOLB_Visible") is not False:
+                if ta.get("TOOLS_Name") not in mine:
+                    new.append((ta, ia, mid))
+            elif ta.get("TOOLS_Name") not in seen:
+                nm = ia.get("INPS_Name") or ia.get("INPS_ID") or ""
+                new += driven_tools(t, nm + SUB_SEP + mid if mid else nm, seen, mine)
+        out_ += new
+        mine.update(x[0].get("TOOLS_Name") for x in new)
+    return out_
+
+
 def scan_slow(c):
     all_tools = c.GetToolList(False) or {}
     order = {}
@@ -1492,16 +1663,11 @@ def scan_slow(c):
             visible = attr(owner, "TOOLB_Visible")
             if visible is False:
                 # owner is a modifier (e.g. Path): show under the tool it drives
-                for tinp in connected_inputs(owner):
-                    try:
-                        real = tinp.GetTool()
-                        rname = attr(real, "TOOLS_Name")
-                        ta = tinp.GetAttrs() or {}
-                    except Exception:
-                        continue
-                    tools.setdefault(rname, {"name": rname, "regid": attr(real, "TOOLS_RegID"), "rows": []})
+                for ra, ta, mid in driven_tools(owner):
+                    rname = ra.get("TOOLS_Name")
+                    tools.setdefault(rname, {"name": rname, "regid": ra.get("TOOLS_RegID"), "rows": []})
                     add_mod_rows(tools[rname]["rows"], sname, ta.get("INPS_Name") or ta.get("INPS_ID"), oname, ia.get("INPS_ID"),
-                                 ia.get("INPS_Name") or ia.get("INPS_ID"), attr(owner, "TOOLS_RegID"), paths)
+                                 ia.get("INPS_Name") or ia.get("INPS_ID"), attr(owner, "TOOLS_RegID"), paths, mid)
                     if sname in paths:
                         S.splines[sname + XY] = sp
             else:
@@ -1513,6 +1679,7 @@ def scan_slow(c):
     for n in objs:
         if n not in tools and attr(objs[n], "TOOLB_Visible") is not False:
             tools[n] = {"name": n, "regid": attr(objs[n], "TOOLS_RegID"), "rows": []}
+    keep_rows(tools.values(), dict((n, attr(t, "TOOLI_ID")) for n, t in objs.items()))
     S.tools = sorted(tools.values(), key=lambda t: order.get(t["name"], 1e9))
     S.struct_ver += 1
     for n in list(S.sent):
@@ -1530,7 +1697,7 @@ def scan_slow(c):
 KEYS_LUA = r"""
 local paths = {%s}
 for i, n in ipairs({%s}) do
-  if i > 1 and over(20) then break end   -- the rest is asked for again (long curves take a few ms each)
+  if i > 1 and over(%d) then break end   -- the rest is asked for again (long curves take a few ms each)
   local s = comp:FindTool(n)
   if s then
     local k = s:GetKeyFrames() or {}
@@ -1641,27 +1808,31 @@ def keys_tick(c, t, res):
                     p = ln.split("\t")
                     if p[0] == "X" and len(p) >= 2 and p[1] in S.splines:
                         S.count_sig = None     # gone (e.g. Fusion's undo of a path edit brings the old name back): rescan
+                        # a pasted path that is undone and redone before the next read of the structure shows only here
+                        S.gone |= set(x[:3] for x in S.made if x[9] == p[1] and x[0] == S.comp_name)
                     if p[0] != "K" or len(p) < 2 or p[1] not in S.splines:
                         continue
                     n = p[1]
                     ks = parse_keys_line(p)
                     sig = json.dumps(ks)
                     if n in S.keys_force or S.sent.get(n) != sig:
+                        again = n in S.sent
                         S.sent[n] = sig
                         changed[n] = ks
-                        S.flags_pending.add(n)
+                        if again or not S.reading or n not in S.flags and n not in (S.flags_wait or (0, ()))[1]:
+                            S.flags_pending.add(n)
                     S.keys_force.discard(n)
                 if changed:
                     res.setdefault("keys", {}).update(changed)
     if S.keys_wait is None and S.keys_want:
         S.keys_want = {n: True for n in S.keys_want if n in S.splines}
-        names = list(S.keys_want)[:40]
+        names = list(S.keys_want)[:400 if S.reading else 40]
         for n in names:
             S.keys_want.pop(n)
         if names:
             real = list(dict.fromkeys(real_of(n) for n in names))
             body = LUA_G + LOCK_LUA + KEYS_LUA % (",".join("[%s]=true" % json.dumps(n) for n in real if n in S.paths),
-                                                   ",".join(json.dumps(n) for n in real))
+                                                   ",".join(json.dumps(n) for n in real), 100 if S.reading else SLICE_MS)
             try:
                 S.keys_wait = (lua_request(c, "keys", body), names, t, S.kgen)
             except (Exception, Hold):
@@ -1703,8 +1874,12 @@ def request_flags(c):
         'local f = io.open("%s.tmp", "w") if f then f:write(table.concat(out, "\\n")) f:close() os.remove("%s") os.rename("%s.tmp", "%s") end'
     ) % (lua_paths, lua_names, tok, FLAGS_FILE, FLAGS_FILE, FLAGS_FILE, FLAGS_FILE)
     try:
+        os.remove(FLAGS_FILE)
+    except OSError:
+        pass
+    try:
         lua_send(c, lua, FLAGS_FILE, tok)
-        S.flags_wait = (tok, names, now())
+        S.flags_wait = (tok, names, now(), S.kgen)
     except (Exception, Hold):
         S.flags_pending |= set(names)
 
@@ -1712,7 +1887,7 @@ def request_flags(c):
 def collect_flags(res):
     if S.flags_wait is None:
         return
-    tok, names, t0 = S.flags_wait
+    tok, names, t0, kg = S.flags_wait
     try:
         with open(FLAGS_FILE, "r", encoding="utf-8", errors="replace") as f:
             lines = f.read().split("\n")
@@ -1725,6 +1900,9 @@ def collect_flags(res):
         return
     is_dead(lines)
     S.flags_wait = None
+    if kg != S.kgen:      # an edit ran meanwhile: these may be the types from before it, read again
+        S.flags_pending |= set(n for n in names if n in S.splines)
+        return
     got = {}
     for ln in lines[:-1]:
         p = ln.split("\t")
@@ -1762,6 +1940,39 @@ local skip = { NestControl = true, SeparatorControl = true, SpacerControl = true
 local function esc(v) return (tostring(v or ""):gsub("[\t\r\n]", " ")) end
 local out = {}
 local more
+-- numbers and points, and a text (Styled Text) only if a modifier drives it, such as Follower
+local function isText(a) return a.INPS_DataType == "Text" end
+local function shown(a) return (a.INPS_DataType == "Number" or a.INPS_DataType == "Point" or isText(a)) and not a.INPB_Passive and (a.INPS_Name or "") ~= "" and not skip[a.INPID_InputControl or ""] end
+-- the controls of a modifier that have a modifier themselves; looked up once, a modifier can drive many controls
+local held = {}
+local function mods(m)
+  local n = m:GetAttrs().TOOLS_Name
+  if held[n] then return held[n] end
+  local r = {}
+  held[n] = r
+  local il = m:GetInputList() or {}
+  local ks = {} for k in pairs(il) do ks[#ks + 1] = k end table.sort(ks)
+  for _, k in ipairs(ks) do
+    local o = il[k]:GetConnectedOutput()
+    local t = o and o:GetTool()
+    local ta = t and t:GetAttrs()
+    if ta and ta.TOOLB_Visible == false and ta.TOOLS_RegID ~= "BezierSpline" then
+      local a = il[k]:GetAttrs()
+      if shown(a) then r[#r + 1] = { t, esc(a.INPS_Name), esc(n) .. "." .. esc(a.INPS_ID), esc(ta.TOOLS_RegID), esc(ta.TOOLS_Name) } end
+    end
+  end
+  return r
+end
+-- the modifiers inside a modifier: one "N" line for each, after the line of the control they belong to
+-- (each modifier is opened once, so a loop ends)
+local function inside(m, path, seen)
+  seen[m:GetAttrs().TOOLS_Name] = true
+  for _, x in ipairs(mods(m)) do
+    local p = path .. x[2]
+    out[#out + 1] = "N\t" .. p .. "\t" .. x[3] .. "\t" .. x[4] .. "\t" .. x[5]
+    if not seen[x[1]:GetAttrs().TOOLS_Name] then inside(x[1], p .. " › ", seen) end
+  end
+end
 for n = ti, #list do
   local t = list[n]
   local ta = t:GetAttrs()
@@ -1775,14 +1986,21 @@ for n = ti, #list do
       local inp = il[ks[j]]
       local a = inp:GetAttrs()
       local typ = a.INPS_DataType
-      if (typ == "Number" or typ == "Point") and not a.INPB_Passive and (a.INPS_Name or "") ~= "" and not skip[a.INPID_InputControl or ""] then
-        local cr, cn = "", ""
+      if shown(a) then
+        local cr, cn, mod = "", "", nil
         local o = inp:GetConnectedOutput()
-        if o then local ca = o:GetTool():GetAttrs() cr = ca.TOOLS_RegID or "" cn = ca.TOOLS_Name or "" end
+        if o then
+          local ct = o:GetTool()
+          local ca = ct:GetAttrs() cr = ca.TOOLS_RegID or "" cn = ca.TOOLS_Name or ""
+          if ca.TOOLB_Visible == false and cr ~= "BezierSpline" then mod = ct end
+        end
         local ex = ""
-        local okx, e = pcall(function() return inp:GetExpression() end)
-        if okx and e then ex = e end
-        out[#out + 1] = "I\t" .. esc(a.INPS_ID) .. "\t" .. esc(a.INPS_Name) .. "\t" .. typ .. "\t" .. esc(cr) .. "\t" .. esc(cn) .. "\t" .. esc(ex)
+        if not isText(a) then
+          local okx, e = pcall(function() return inp:GetExpression() end)
+          if okx and e then ex = e end
+        end
+        if mod or not isText(a) then out[#out + 1] = "I\t" .. esc(a.INPS_ID) .. "\t" .. esc(a.INPS_Name) .. "\t" .. typ .. "\t" .. esc(cr) .. "\t" .. esc(cn) .. "\t" .. esc(ex) end
+        if mod then inside(mod, "", {}) end
       end
     end
   end
@@ -1812,6 +2030,8 @@ def read_inputs(c, names, all_tools):
             tools.append({"name": p[1], "regid": p[2], "inputs": []})
         elif p[0] == "I" and len(p) >= 7 and tools:
             tools[-1]["inputs"].append({"id": p[1], "name": p[2], "type": p[3], "cr": p[4], "cn": p[5], "expr": p[6]})
+        elif p[0] == "N" and len(p) >= 5 and tools and tools[-1]["inputs"]:
+            tools[-1]["inputs"][-1].setdefault("mods", []).append({"name": p[1], "id": p[2], "cr": p[3], "cn": p[4]})
     return tools
 
 
@@ -1830,13 +2050,14 @@ def read_inputs_slice(c, names, all_tools, at):
         try:
             with open(INPUTS_FILE, "r", encoding="utf-8", errors="replace") as f:
                 ls = f.read().split("\n")
-            if ls and ls[-1] == "#token\t%d" % tok:
-                is_dead(ls)
-                return ls[:-1]
-        except Hold:
-            raise RuntimeError("the comp was closed")
         except Exception:
-            pass
+            ls = []
+        if ls and ls[-1] == "#token\t%d" % tok:
+            try:
+                is_dead(ls)
+            except Hold:
+                raise RuntimeError("the comp was closed")
+            return ls[:-1]
         time.sleep(0.003)
     raise RuntimeError("reading controls timed out")
 
@@ -1864,7 +2085,7 @@ def type_inputs(c, regids):
             out[rid] = []
             continue
         d = read_inputs(c, [sample], False)
-        names = [{"id": i["id"], "name": i["name"], "type": i["type"]} for i in (d[0]["inputs"] if d else [])]
+        names = [{"id": i["id"], "name": i["name"], "type": i["type"]} for i in (d[0]["inputs"] if d else []) if i["type"] != "Text"]
         _typeinp[rid] = names
         out[rid] = names
     return out
@@ -2002,52 +2223,15 @@ def resolve_window():
     return None
 
 
-# the Keyframes view object, looked up again only when the comp changes, the view was hidden, or every 5 s: the
-# table GetViewList() hands to Python is never freed (~1.7 KB a call; the dock check runs 10 times a second)
-_kview = {"v": None, "comp": None, "t": 0.0}
-
-
-_VIEWN = ("VIEWN_Left", "VIEWN_Top", "VIEWN_Right", "VIEWN_Bottom")
-
-
-def view_attrs(v, whole):
-    # a view's full GetAttrs() table is never freed either (~0.5 KB a call, and the dock checks run 10-20 times a
-    # second): read the four numbers one by one (no table, ~1.5 ms). While the mouse button is down (a splitter or
-    # the window being dragged) the one-call table is used, so the four edges always come from the same moment.
-    if whole:
-        return v.GetAttrs()
-    a = {}
-    for k in _VIEWN:
-        a[k] = v.GetAttrs(k)
-        if not isinstance(a[k], (int, float)):
-            return None
-    return a
-
-
-def mouse_down():
-    import ctypes
-    return bool(ctypes.windll.user32.GetAsyncKeyState(1) & 0x8000)
-
-
-def keyframes_view(c):
-    v = (c.CurrentFrame.GetViewList() or {}).get("Keyframes")
-    _kview.update(v=v, comp=S.comp_name, t=time.perf_counter())
-    return v
-
-
 def dock_window(mypids):
     # the part of dock_info that asks only Windows
     import ctypes
-    from ctypes import wintypes
     u = ctypes.windll.user32
     h = resolve_window()
     if not h:
         return None
     PANEL_PIDS.update(mypids or [])
-    fg = u.GetForegroundWindow()
-    pid = wintypes.DWORD()
-    u.GetWindowThreadProcessId(fg, ctypes.byref(pid))
-    return {"fg": pid.value == _win["pid"] or pid.value in (mypids or []), "minimized": bool(u.IsIconic(h)), "rh": int(h), "rpid": _win.get("pid")}
+    return {"minimized": bool(u.IsIconic(h)), "rh": int(h), "rpid": _win.get("pid")}
 
 
 _dock_last = {}
@@ -2056,24 +2240,24 @@ _dock_last = {}
 def dock_held(mypids):
     # Fusion is left alone for a moment (see gate): the panel stays where it was
     w = dock_window(mypids)
+    rest = GATE["until"] - now()
+    if w and not _dock_last and rest > 0.03:      # the panel has just started: it asks again as soon as this is over
+        w["again"] = int(rest * 1000) + 5
     return dict(_dock_last or {"visible": False}, **w) if w else {"visible": False}
 
 
-def dock_info(c, mypids, rect=True):
+def dock_info(c, mypids):
     global _dock_last
-    r = dock_look(c, mypids, rect)
+    r = dock_look(c, mypids)
     _dock_last = r
     return r
 
 
-def dock_look(c, mypids, rect=True):
-    import ctypes
-    u = ctypes.windll.user32
+def dock_look(c, mypids):
     r = {"visible": False}
     w = dock_window(mypids)
     if not w:
         return r
-    h = w["rh"]
     try:
         r["visible"] = bool(c.IsViewShowing("Keyframes"))
     except Exception:
@@ -2083,48 +2267,15 @@ def dock_look(c, mypids, rect=True):
         r["page"] = resolve.GetCurrentPage()
     except Exception:
         r["page"] = None
-    if not r["visible"]:
-        _kview["v"] = None   # shown again it may be another view object
-        return r
-    if not rect:             # the panel sits inside the view: Resolve places it
-        return r
-    a = None
-    v = _kview["v"]
-    if v is not None and _kview["comp"] == S.comp_name and time.perf_counter() - _kview["t"] < 5.0:
-        try:
-            a = view_attrs(v, mouse_down())
-        except Exception:
-            a = None
-    if not a or "VIEWN_Left" not in a:
-        v = keyframes_view(c)
-        if v is None:
-            r["visible"] = False
-            return r
-        a = view_attrs(v, mouse_down())
-        if not a:
-            r["visible"] = False
-            return r
-    dpi = 96
-    try:
-        dpi = u.GetDpiForWindow(h)
-    except Exception:
-        pass
-    s = dpi / 96.0
-    # Fusion's view rectangles are screen coordinates (maximized the window sits at 0,0, so it did not show)
-    r["rect"] = {"x": a["VIEWN_Left"] / s, "y": a["VIEWN_Top"] / s,
-                 "w": (a["VIEWN_Right"] - a["VIEWN_Left"] + 1) / s, "h": (a["VIEWN_Bottom"] - a["VIEWN_Top"] + 1) / s}
     return r
 
 
-# ---- dock watcher: follows the Keyframes view while Resolve's layout changes (splitter drags, window moves).
-# Runs on its own thread with its own scripting connection, so it never waits behind a Fusion read of the main loop.
-# ~1 ms per check: every 8 ms while something moves, every 50 ms for two seconds after a click or key in Resolve or
-# the panel (the layout only changes through one of those), otherwise twice a second. The mouse and keyboard are asked
-# of Windows only, every ~30 ms, which costs next to nothing.
-# While the view is closed it waits for it to open ("wait") and reports that at once, so the panel covers Fusion's own
-# view before or just as it is drawn. A view opens by a click or a key: only right after one of those in Resolve it is
-# asked for every ~10 ms, for five seconds every 100 ms, otherwise twice a second.
-DW = {"on": False, "wait": False, "th": None}
+# ---- dock watcher: while the Keyframes view is closed it waits for it to open and reports that at once, so the panel is there
+# just as the view is drawn. Runs on its own thread with its own scripting connection, so it never waits behind a Fusion read
+# of the main loop. The mouse and keyboard are asked of Windows only, which costs next to nothing. A view opens by a click or
+# a key: only right after one of those in Resolve it is asked for every ~10 ms, for five seconds every 100 ms, otherwise twice
+# a second.
+DW = {"on": False, "th": None}
 PANEL_PIDS = set()   # the panel's own processes (from the dock request)
 
 
@@ -2166,145 +2317,67 @@ class LastInput(object):
         return cur[2] != was[2] or (cur[0] != was[0] and (cur[1] == was[1] or self.pressed()))
 
 
-def watch_held(down):
-    # the watcher's questions wait too: returns None when it may ask, otherwise since when it had to wait. While the
-    # mouse button is down nothing is being closed, and a layout that is being dragged can keep Resolve busy: only a
-    # running hold counts then
-    held = False
-    if down:
-        held = now() < GATE["until"]
-    else:
-        try:
-            gate(_win.get("hwnd"))
-        except Hold:
-            held = True
-    DW["held"] = (DW.get("held") or now()) if held else None
-    return DW["held"]
+def watch_held():
+    # the watcher's questions wait too: True while it must not ask
+    try:
+        gate(_win.get("hwnd"))
+    except Hold:
+        return True
+    return False
 
 
 def dock_watch(gen):
     import ctypes
     u = ctypes.windll.user32
     wm = ctypes.windll.winmm
-    r2 = c2 = v = None
-    v_comp = None
-    t_view = 0.0
-    t_ref = 0.0
-    last = None
-    last_down = False
-    t_change = 0.0
+    r2 = c2 = None
     fine = False
-    s = 1.0
     inp = LastInput()
     t_act = t_ask = t_open = 0.0
     shown = False
     try:
         while DW["on"] and DW.get("gen") == gen:   # switched off and on quickly: the older thread stops
             t = time.perf_counter()
-            if DW["wait"]:
-                front = inp.front()
-                if inp.acted(front):
-                    t_act = t
-                burst = t - t_act < 0.5
-                if burst != fine:
-                    fine = burst
-                    (wm.timeBeginPeriod if fine else wm.timeEndPeriod)(1)
-                if not shown and not burst and t - t_ask < (0.1 if t - t_act < 5.0 else 0.5):
-                    time.sleep(0.01)   # nothing is asked of Resolve here
-                    continue
-                t_ask = t
-                if watch_held(False):
-                    time.sleep(0.02)
-                    continue
-                was = shown
-                try:
-                    if r2 is None:
-                        r2 = live(dvr.scriptapp("Resolve"))
-                    c2 = r2.Fusion().CurrentComp if r2 else None
-                    shown = bool(c2 is not None and c2.IsViewShowing("Keyframes") and r2.GetCurrentPage() == "fusion"
-                                 and not u.IsIconic(_win.get("hwnd") or 0))
-                except Hold:
-                    shown = was
-                    time.sleep(0.01)
-                    continue
-                except Exception:
-                    r2 = c2 = v = None
-                    shown = False
-                    time.sleep(0.5)
-                if not shown:
-                    time.sleep(0.01)
-                    continue
-                if not was:
-                    v = None      # shown again it may be another view object
-                    last = None
-            else:
-                shown = False
-                if inp.acted(inp.front()):
-                    t_act = t
-                if t - t_act > 2.0 and t - t_change > 2.0 and t - t_ask < 0.5 and not mouse_down():
-                    time.sleep(0.025)   # nothing is asked of Resolve here
-                    continue
-                t_ask = t
-                since = watch_held(mouse_down())
-                if since:
-                    if now() - since > 0.3:
-                        v = None          # another comp may come: look its view up again
-                    time.sleep(0.02)
-                    continue
+            if inp.acted(inp.front()):
+                t_act = t
+            burst = t - t_act < 0.5
+            if burst != fine:
+                # Windows sleeps in ~16 ms steps unless asked for 1 ms timing; ask only right after a click or a key
+                fine = burst
+                (wm.timeBeginPeriod if fine else wm.timeEndPeriod)(1)
+            if not shown and not burst and t - t_ask < (0.1 if t - t_act < 5.0 else 0.5):
+                time.sleep(0.01)   # nothing is asked of Resolve here
+                continue
+            t_ask = t
+            if watch_held():
+                time.sleep(0.02)
+                continue
             try:
                 if r2 is None:
                     r2 = live(dvr.scriptapp("Resolve"))
-                if v is None or t - t_ref > 0.5:
-                    # the comp / view objects and the scaling can change: check twice a second. The view list is
-                    # read again only for another comp or every 5 s (its table is never freed, see _kview)
-                    t_ref = t
-                    c2 = r2.Fusion().CurrentComp if r2 else None
-                    ck = attr(c2, "COMPS_FileName") or attr(c2, "COMPS_Name") if c2 else None
-                    if v is None or ck != v_comp or t - t_view > 5.0:
-                        v = (c2.CurrentFrame.GetViewList() or {}).get("Keyframes") if c2 else None
-                        v_comp = ck
-                        t_view = t
-                    h = _win.get("hwnd") or 0
-                    try:
-                        s = (u.GetDpiForWindow(h) if h else 96) / 96.0
-                    except Exception:
-                        s = 1.0
-                if v is not None:
-                    down = bool(u.GetAsyncKeyState(1) & 0x8000)
-                    a = view_attrs(v, down)
-                if v is not None and a:   # no numbers (view closed): skip the sample, the 5 s lookup finds it again
-                    rect = (a["VIEWN_Left"] / s, a["VIEWN_Top"] / s,
-                            (a["VIEWN_Right"] - a["VIEWN_Left"] + 1) / s, (a["VIEWN_Bottom"] - a["VIEWN_Top"] + 1) / s)
-                    # mouse button state: while a splitter / the window is dragged the panel follows the mouse itself
-                    # and uses these samples (sent on every poll while held) to correct it and to see the edge stop
-                    if DW["wait"] and t - t_open > 0.25:   # repeated until the panel says it follows the view
-                        t_open = t
-                        out({"id": None, "ev": "open", "rect": {"x": rect[0], "y": rect[1], "w": rect[2], "h": rect[3]}})
-                    if rect != last or down != last_down or (down and t - t_change < 1.0):
-                        if rect != last:
-                            t_change = t
-                        last = rect
-                        last_down = down
-                        out({"id": None, "ev": "rect", "down": down,
-                             "rect": {"x": rect[0], "y": rect[1], "w": rect[2], "h": rect[3]}})
+                c2 = r2.Fusion().CurrentComp if r2 else None
+                shown = bool(c2 is not None and c2.IsViewShowing("Keyframes") and r2.GetCurrentPage() == "fusion"
+                             and not u.IsIconic(_win.get("hwnd") or 0))
             except Hold:
-                pass
+                time.sleep(0.01)
+                continue
             except Exception:
-                r2 = c2 = v = None
+                r2 = c2 = None
+                shown = False
                 time.sleep(0.5)
-            moving = t - t_change < 1.0
-            if moving != fine:
-                # Windows sleeps in ~16 ms steps unless asked for 1 ms timing; ask only while following a drag
-                fine = moving
-                (wm.timeBeginPeriod if fine else wm.timeEndPeriod)(1)
-            time.sleep(0.008 if moving else 0.05)
+            if not shown:
+                time.sleep(0.01)
+                continue
+            if t - t_open > 0.25:   # repeated until the panel is there
+                t_open = t
+                out({"id": None, "ev": "open"})
+            time.sleep(0.05)
     finally:
         if fine:
             wm.timeEndPeriod(1)
 
 
-def set_dock_watch(on, wait=False):
-    DW["wait"] = wait
+def set_dock_watch(on):
     if on and not DW["on"]:
         DW["on"] = True
         DW["gen"] = DW.get("gen", 0) + 1
@@ -2337,24 +2410,6 @@ def set_owner(our):
     g.argtypes = [wintypes.HWND, ctypes.c_uint]
     owner = g(wintypes.HWND(int(our)), 4)                       # GW_OWNER
     return {"owned": bool(owner) and int(owner) == int(h), "rh": int(h)}
-
-
-def plain_window(our):
-    import ctypes
-    from ctypes import wintypes
-    res = {}
-    try:
-        dwm = ctypes.windll.dwmapi
-        h = wintypes.HWND(int(our))
-        v = ctypes.c_int(1)                       # DWMWCP_DONOTROUND
-        res["corners"] = dwm.DwmSetWindowAttribute(h, 33, ctypes.byref(v), 4)
-        b = ctypes.c_uint(0xFFFFFFFE)             # DWMWA_COLOR_NONE: no 1px border
-        res["border"] = dwm.DwmSetWindowAttribute(h, 34, ctypes.byref(b), 4)
-        n = ctypes.c_int(1)                       # DWMNCRP_DISABLED: no non-client shadow
-        res["ncrender"] = dwm.DwmSetWindowAttribute(h, 2, ctypes.byref(n), 4)
-    except Exception as e:
-        res["err"] = str(e)
-    return res
 
 
 # ---------------- Resolve's "Keyframes" button ----------------
@@ -2464,8 +2519,8 @@ end)
 out[#out + 1] = "B\t" .. esc(answer)
 """
 
-# The "+" is a drawing (raised, in the panel's accent colour): two labels on the button, one for the open view and one for
-# the closed. Qt itself shows the right one (the button's toggled signal), no
+# The "+" is a drawing (raised, in the panel's accent colour, grey while the view is closed): two labels on the button, one for the
+# open view and one for the closed. Qt itself shows the right one (the button's toggled signal), no
 # script is called for that. Spaces behind the name make room for it. Where the name ends is looked up in a picture of the
 # button. ACCENT = 0xRRGGBB, or nil for a plain "+" - also what it falls back to if anything about the drawing fails.
 BUTTON_JOB = r"""
@@ -2603,7 +2658,7 @@ local function prepare()      -- looks up everything the drawing needs before an
     local down = math.max(0, math.floor(top - topPt * ratio + 0.5))
     local wPt, hPt = math.ceil((inset + long) / ratio), math.ceil((down + long) / ratio)
     local wPx, hPx = math.floor(wPt * ratio + 0.5), math.floor(hPt * ratio + 0.5)
-    local function label(name, strong)                      -- strong: 0 to 1
+    local function label(name, color)                       -- color: 0xRRGGBB
       local img, pix = ffi.new("void*[8]"), ffi.new("void*[8]")
       newImage(img, wPx, hPx, 6)                            -- ARGB32_Premultiplied
       local d, bpl = bits(img), line(img)
@@ -2613,8 +2668,8 @@ local function prepare()      -- looks up everything the drawing needs before an
         for x = 0, long - 1 do
           if (x >= arm and x < arm + thick) or (y >= arm and y < arm + thick) then
             local at = (y + down) * bpl + (x + inset) * 4
-            for i = 0, 2 do d[at + i] = math.floor(ACCENT / 256 ^ i) % 256 * strong + 0.5 end      -- blue, green, red
-            d[at + 3] = 255 * strong + 0.5
+            for i = 0, 2 do d[at + i] = math.floor(color / 256 ^ i) % 256 end      -- blue, green, red
+            d[at + 3] = 255
           end
         end
       end
@@ -2634,7 +2689,7 @@ local function prepare()      -- looks up everything the drawing needs before an
       raise(w)
       return w
     end
-    local on, off = label(ON, 1), label(OFF, 0.8)
+    local on, off = label(ON, ACCENT), label(OFF, 0x929292)      -- closed: the grey Fusion gives the name
     local c = ffi.new("void*[2]")
     connect(c, button, "2toggled(bool)", on, "1setVisible(bool)", 0) connected(c)
     connect(c, button, "2toggled(bool)", off, "1setHidden(bool)", 0) connected(c)
@@ -2784,830 +2839,109 @@ def button_unmark():
         os.remove(BUTTON_MARK)
 
 
-# ---------------- the panel inside Fusion's Keyframes view ----------------
-# The panel's window is a child window in Resolve's window, over the Keyframes view and only as far as that reaches (see
-# the sheet below): it moves, is cut off, goes and comes together with the view. For that the view needs a window handle of
-# its own, which Resolve's views don't have. INSIDE_JOB is a small helper that lives on Resolve's interface thread from
-# then on, in a Lua state of its own. Asked by a window message (from inside.js) it looks for the Keyframes views (every
-# comp has one), has Qt give each a handle and answers with the handle of the one that is visible, or with all of them.
-# In between it only hears of what happens to these views and to Resolve's window.
-# - Put there once per Resolve session, when the Fusion page is showing and Resolve is idle, the same way as the button
-#   text above. A second panel start finds it there and uses it again.
-# - Everything is looked up first (Qt 5.15, the classes, every function). If anything is missing nothing is touched and
-#   the panel lies on top of the view, as it does without all this.
-# - INSIDE_MARK exists while it is being put there. Found by another Resolve process, that one did not survive it: this
-#   helper leaves this Resolve version alone from then on.
-# - When Resolve closes, the panel's window would be destroyed with it: the sheet hands it to the desktop first.
-# - Qt places a view with a handle of its own by where the widgets around it are at that moment and forgets it when they
-#   move later. The helper compares and corrects: whenever the view itself moved, and when main.js asks (settleView).
+# ---------------- the panel as a part of Fusion's Keyframes view ----------------
+# Fusion draws the panel itself: kfview.dll (its source is in native/) puts a widget of the panel's own over the Keyframes view, in
+# every comp. nativeview.js sends it what to draw and gets the mouse and the keys from it. Here it is only put into Resolve.
+# - Put there once per Resolve session, when the Fusion page is showing and Resolve is idle, the same way as the button text
+#   above. A second panel start finds it there and uses it again.
+# - It looks everything up first (Qt 5.15, every function, the order of the virtual ones). If anything is missing nothing is
+#   touched and the panel floats and says why (giveUp in main.js).
+# - INSIDE_MARK exists while it is being put there. Found by another Resolve process, that one ended meanwhile. After two in a
+#   row this DLL leaves this Resolve version alone.
+# - Resolve gets a copy of the file, named after what is in it: a file in use can't be replaced by an update, and two versions
+#   never meet under one name.
 INSIDE_JOB = r"""
-local hwnd, state, message = ...
-jit.off()
 local ffi = require("ffi")
 ffi.cdef [[
-  void* GetModuleHandleA(const char*); void* GetProcAddress(void*, const char*);
-  void* VirtualAlloc(void*, size_t, uint32_t, uint32_t); int VirtualProtect(void*, size_t, uint32_t, uint32_t*);
+  int MultiByteToWideChar(uint32_t, uint32_t, const char*, int, uint16_t*, int);
+  void* LoadLibraryW(const uint16_t*); uint32_t GetLastError(void);
+  void* GetProcAddress(void*, const char*);
 ]]
-local function address(dll, name)
-  local m = ffi.C.GetModuleHandleA(dll)
-  local p = m ~= nil and ffi.C.GetProcAddress(m, name) or nil
-  if p == nil then error("missing " .. name, 0) end
-  return p
-end
--- every C type is parsed once: a state has room for 65536 and never frees one
-local function fn(dll, name, sig) return ffi.cast(sig, address(dll, name)) end
-local CORE, GUI, WIDGETS, USER, LUA = "Qt5Core.dll", "Qt5Gui.dll", "Qt5Widgets.dll", "user32.dll", "lua5.1.dll"
-local version = fn(CORE, "qVersion", "const char*(*)(void)")
-if not ffi.string(version()):match("^5%.15%.") then return "other Qt" end
-if fn(USER, "SendMessageW", "intptr_t(*)(uintptr_t, uint32_t, uintptr_t, intptr_t)")(hwnd, message, 0, 0) == 0x4B46 then return "ready" end      -- it is here already
-local allWidgets = fn(WIDGETS, "?allWidgets@QApplication@@SA?AV?$QList@PEAVQWidget@@@@XZ", "void*(*)(void*)")
-local topLevels = fn(WIDGETS, "?topLevelWidgets@QApplication@@SA?AV?$QList@PEAVQWidget@@@@XZ", "void*(*)(void*)")
-local findChildren = fn(CORE, "?qt_qFindChildren_helper@@YAXPEBVQObject@@AEBVQString@@AEBUQMetaObject@@PEAV?$QList@PEAX@@V?$QFlags@W4FindChildOption@Qt@@@@@Z",
-  "void(*)(const void*, const void*, const void*, void**, int)")
-local empty = ffi.cast("void*", address(CORE, "?shared_null@QListData@@2UData@1@B"))      -- a QList without anything
-local noName = ffi.new("void*[1]", address(CORE, "?shared_null@QArrayData@@2QBU1@B"))      -- a null QString
-local dispose = fn(CORE, "?dispose@QListData@@SAXPEAUData@1@@Z", "void(*)(void*)")
-local className = fn(CORE, "?className@QMetaObject@@QEBAPEBDXZ", "const char*(*)(const void*)")
-local parentOf = fn(CORE, "?parent@QObject@@QEBAPEAV1@XZ", "void*(*)(const void*)")
-local isVisible = fn(WIDGETS, "?isVisible@QWidget@@QEBA_NXZ", "bool(*)(const void*)")
-local windowOf = fn(WIDGETS, "?window@QWidget@@QEBAPEAV1@XZ", "void*(*)(const void*)")
-local toGlobal = fn(WIDGETS, "?mapToGlobal@QWidget@@QEBA?AVQPoint@@AEBV2@@Z", "void*(*)(const void*, int*, const int*)")
-local setAttribute = fn(WIDGETS, "?setAttribute@QWidget@@QEAAXW4WidgetAttribute@Qt@@_N@Z", "void(*)(void*, int, bool)")
-local winId = fn(WIDGETS, "?winId@QWidget@@QEBA_KXZ", "uintptr_t(*)(const void*)")
-local handleOf = fn(WIDGETS, "?windowHandle@QWidget@@QEBAPEAVQWindow@@XZ", "void*(*)(const void*)")
-local setGeometry = fn(GUI, "?setGeometry@QWindow@@QEAAXAEBVQRect@@@Z", "void(*)(void*, const int*)")
-local geometry = fn(GUI, "?geometry@QWindow@@QEBA?AVQRect@@XZ", "void*(*)(const void*, int*)")
-local widgetOf = fn(WIDGETS, "?find@QWidget@@SAPEAV1@_K@Z", "void*(*)(uintptr_t)")
-local windowRect = fn(USER, "GetWindowRect", "int(*)(uintptr_t, int*)")
-local showWindow = fn(USER, "ShowWindow", "int(*)(uintptr_t, int)")
-local movePos = fn(USER, "SetWindowPos", "int(*)(uintptr_t, uintptr_t, int, int, int, int, unsigned)")
-local repaint = fn(WIDGETS, "?repaint@QWidget@@QEAAXHHHH@Z", "void(*)(void*, int, int, int, int)")
-local appTest = fn(CORE, "?testAttribute@QCoreApplication@@SA_NW4ApplicationAttribute@Qt@@@Z", "bool(*)(int)")
-local appSet = fn(CORE, "?setAttribute@QCoreApplication@@SAXW4ApplicationAttribute@Qt@@_N@Z", "void(*)(int, bool)")
-local childOf = fn(USER, "GetWindow", "uintptr_t(*)(uintptr_t, unsigned)")
-local ancestor = fn(USER, "GetAncestor", "uintptr_t(*)(uintptr_t, unsigned)")
-local findWindow = fn(USER, "FindWindowExA", "uintptr_t(*)(uintptr_t, uintptr_t, const char*, const char*)")
-local getProp = fn(USER, "GetPropA", "void*(*)(uintptr_t, const char*)")
-local setProp = fn(USER, "SetPropA", "int(*)(uintptr_t, const char*, void*)")
-local GDI = "gdi32.dll"
-local rectRegion = fn(GDI, "CreateRectRgn", "void*(*)(int, int, int, int)")
-local getDC, releaseDC = fn(USER, "GetDCEx", "void*(*)(uintptr_t, void*, uint32_t)"), fn(USER, "ReleaseDC", "int(*)(uintptr_t, void*)")
-local putBits = fn(GDI, "StretchDIBits", "int(*)(void*, int, int, int, int, int, int, int, int, const void*, const void*, uint32_t, uint32_t)")
-local storeOf = fn(WIDGETS, "?backingStore@QWidget@@QEBAPEAVQBackingStore@@XZ", "void*(*)(const void*)")
-local imageOf = fn(GUI, "?paintDevice@QBackingStore@@QEAAPEAVQPaintDevice@@XZ", "void*(*)(void*)")
-local storeSize = fn(GUI, "?size@QBackingStore@@QEBA?AVQSize@@XZ", "int*(*)(const void*, int*)")
-local bitsOf = fn(GUI, "?constBits@QImage@@QEBAPEBEXZ", "const char*(*)(const void*)")
-local depthOf, wideOf = fn(GUI, "?depth@QImage@@QEBAHXZ", "int(*)(const void*)"), fn(GUI, "?width@QImage@@QEBAHXZ", "int(*)(const void*)")
-local highOf, lineOf = fn(GUI, "?height@QImage@@QEBAHXZ", "int(*)(const void*)"), fn(GUI, "?bytesPerLine@QImage@@QEBAHXZ", "int(*)(const void*)")
-local fillRect = fn(USER, "FillRect", "int(*)(void*, const int*, void*)")
-local grey = fn(GDI, "CreateSolidBrush", "void*(*)(uint32_t)")(0x282828)
-local compatible, section = fn(GDI, "CreateCompatibleDC", "void*(*)(void*)"), fn(GDI, "CreateDIBSection", "void*(*)(void*, const void*, uint32_t, void**, void*, uint32_t)")
-local selectObject, deleteObject, deleteDC = fn(GDI, "SelectObject", "void*(*)(void*, void*)"), fn(GDI, "DeleteObject", "int(*)(void*)"), fn(GDI, "DeleteDC", "int(*)(void*)")
-local blend = fn(GDI, "GdiAlphaBlend", "int(*)(void*, int, int, int, int, void*, int, int, int, int, uint32_t)")
-local flushDC = fn(GDI, "GdiFlush", "int(*)(void)")
-local minimized = fn(USER, "IsIconic", "int(*)(uintptr_t)")
-local keyState = fn(USER, "GetKeyState", "int16_t(*)(int)")
-local tell = fn(USER, "PostMessageW", "int(*)(uintptr_t, uint32_t, uintptr_t, intptr_t)")
-local regionBox = fn(USER, "GetWindowRgnBox", "int(*)(uintptr_t, int*)")
-local setRegion = fn(USER, "SetWindowRgn", "int(*)(uintptr_t, void*, int)")
-local mapPoints = fn(USER, "MapWindowPoints", "int(*)(uintptr_t, uintptr_t, int*, unsigned)")
-local createWindow = fn(USER, "CreateWindowExA", "uintptr_t(*)(uint32_t, const char*, const char*, uint32_t, int, int, int, int, uintptr_t, uintptr_t, void*, void*)")
-local getLong = fn(USER, "GetWindowLongPtrW", "intptr_t(*)(uintptr_t, int)")
-local setLong = fn(USER, "SetWindowLongPtrW", "intptr_t(*)(uintptr_t, int, intptr_t)")
-local MetaFn, voidp, voidpp, voidppp = ffi.typeof("const void*(*)(const void*)"), ffi.typeof("void*"), ffi.typeof("void**"), ffi.typeof("void***")
-local charp, intp, intpp, uptrpp, intptr = ffi.typeof("char*"), ffi.typeof("int*"), ffi.typeof("int**"), ffi.typeof("uintptr_t**"), ffi.typeof("intptr_t")
-local widgetSet = ffi.cast(voidpp, address(WIDGETS, "?allWidgets@QWidgetPrivate@@2PEAV?$QSet@PEAVQWidget@@@@EA"))
-local zero, list, found = ffi.new("int[2]"), ffi.new("void*[1]"), ffi.new("void*[1]")
-local spot, base, box, is, rc = ffi.new("int[2]"), ffi.new("int[2]"), ffi.new("int[4]"), ffi.new("int[4]"), ffi.new("int[4]")
-
-local function code(write)      -- native code from a list of bytes
-  local b = {}
-  local function add(...) for _, v in ipairs{...} do b[#b + 1] = v end end
-  local function add32(v) for i = 0, 3 do add(math.floor(v / 256 ^ i) % 256) end end
-  local function add64(p)
-    local c = ffi.cast("uint8_t*", ffi.new("uintptr_t[1]", ffi.cast("uintptr_t", p)))
-    for i = 0, 7 do add(c[i]) end
-  end
-  local function call(p) add(0x48, 0xB8) add64(p) add(0xFF, 0xD0) end      -- mov rax, p / call rax
-  local function jump(op) add(op, 0) local at = #b return function() b[at] = #b - at end end      -- to where the returned function is called, at most 127 bytes
-  write(add, add32, add64, call, b, jump)
-  local mem = ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04)
-  if mem == nil then error("no memory", 0) end
-  local p = ffi.cast("uint8_t*", mem)
-  for i, v in ipairs(b) do p[i - 1] = v end
-  if ffi.C.VirtualProtect(mem, 4096, 0x20, ffi.new("uint32_t[1]")) == 0 then error("not executable", 0) end
-  return mem
-end
-
--- The panel's window sits on a sheet: a window as big as Resolve's, above the views, cut out to where the view that shows
--- is. It is never seen itself (it draws nothing, clicks go through it). When a splitter moves an edge of the view only the
--- cut changes: the panel's picture stands still, like the rest of Resolve. As a child of the view it would jump along with
--- the view's left and top edge until the page is drawn again. The view goes on drawing Fusion's own keyframes behind it,
--- so those are there at once when the panel isn't.
-ffi.cdef [[ typedef struct { uint32_t style; void* proc; int a, b; void* instance; void* icon; void* cursor; void* brush; const char* menu; const char* name; } KF_CLASS; ]]
-local SHEET = "KeyframesPlus.Sheet"      -- the class, and what a view calls its sheet
-local instance = ffi.C.GetModuleHandleA(nil)
-local GetWindow, ShowWindow, SetParent = address(USER, "GetWindow"), address(USER, "ShowWindow"), address(USER, "SetParent")
-do
-  local c = ffi.new("KF_CLASS")
-  c.proc = code(function(add, add32, add64, call)
-    add(0x81, 0xFA) add32(0x84) add(0x74, 0x16)             -- cmp edx, WM_NCHITTEST / je hit
-    add(0x83, 0xFA, 0x14) add(0x74, 0x19)                   -- cmp edx, WM_ERASEBKGND / je erase
-    add(0x83, 0xFA, 0x02) add(0x74, 0x1A)                   -- cmp edx, WM_DESTROY / je gone
-    add(0x48, 0xB8) add64(address(USER, "DefWindowProcA")) add(0xFF, 0xE0)
-    add(0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF, 0xC3)     -- hit: return HTTRANSPARENT
-    add(0xB8) add32(1) add(0xC3)                            -- erase: return 1
-    -- gone: Resolve closes. The panel's window is hidden and handed to the desktop
-    add(0x48, 0x83, 0xEC, 0x28)                             -- sub rsp, 28h
-    add(0xBA) add32(5) call(GetWindow)                      -- GetWindow(sheet, GW_CHILD)
-    add(0x48, 0x89, 0x44, 0x24, 0x20)                       -- mov [rsp+20h], rax
-    add(0x48, 0x85, 0xC0, 0x74, 0x24)                       -- test rax, rax / jz over
-    add(0x48, 0x89, 0xC1, 0x31, 0xD2) call(ShowWindow)      -- ShowWindow(panel, SW_HIDE)
-    add(0x48, 0x8B, 0x4C, 0x24, 0x20, 0x31, 0xD2) call(SetParent)      -- SetParent(panel, NULL)
-    add(0x31, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3)           -- over: return 0
-  end)
-  c.instance, c.name = instance, SHEET
-  fn(USER, "RegisterClassA", "unsigned short(*)(const KF_CLASS*)")(c)      -- fails if an earlier helper did it: the same one
-end
-local sheets = {}
-local function sheetOf(h) return findWindow(ancestor(h, 1), 0, SHEET, nil) end
-local function sheet(h)      -- gives a view its sheet
-  local s = sheetOf(h)
-  if s == 0 then s = createWindow(4, SHEET, "", 0x44000000, 0, 0, 32000, 32000, ancestor(h, 1), 0, instance, nil) end      -- NOPARENTNOTIFY; CHILD, CLIPSIBLINGS
-  setProp(h, SHEET, ffi.cast("void*", s))
-  sheets[tonumber(s)] = true
-  local style = tonumber(getLong(h, -16))
-  if childOf(s, 5) == 0 and bit.band(style, 0x04000000) ~= 0 then setLong(h, -16, bit.band(style, bit.bnot(0x04000000))) end      -- CLIPSIBLINGS: it draws under the sheet too
-end
-local corner, shows, strip = ffi.new("int[4]"), ffi.new("int[4]"), ffi.new("int[4]")
-local extent = ffi.new("int[2]")
-local bitmap, pixels = ffi.new("int[10]", { 40, 0, 0, 0x200001 }), ffi.new("void*[1]")      -- BITMAPINFOHEADER: one plane, 32 bits
--- Windows makes what lies under the sheet black when the sheet goes or gets another cut, and when Resolve's window gets
--- another size. Qt only draws it again some pictures of the screen later. This shows what Qt has drawn last, right now,
--- also behind the windows on top of it (x0 y0 x1 y1 in the main window of view h). Its picture has holes where the graphics
--- card draws (a timeline, a viewer): for a page that comes up (holes) those are filled with Resolve's grey
-local function imageUnder(h)
-  local w = widgetOf(h)
-  local store = w ~= nil and storeOf(windowOf(w)) or nil
-  if store == nil or storeSize(store, extent)[0] <= 0 then return end      -- nothing drawn yet: Qt mustn't be asked for the picture then
-  local image = imageOf(store)
-  if ffi.cast("uintptr_t", image) > 65536 and depthOf(image) == 32 then return image end
-end
-local function refill(h, x0, y0, x1, y1, holes)
-  local image, root = imageUnder(h), ancestor(h, 1)
-  if not image then return end
-  local wide, high, line = wideOf(image), highOf(image), lineOf(image)
-  local dc = getDC(root, nil, 2)                            -- DCX_CACHE, no CLIPCHILDREN
-  -- more than Qt has drawn so far: to the right of it, below it
-  if x1 > wide then strip[0], strip[1], strip[2], strip[3] = math.max(x0, wide), y0, x1, y1 fillRect(dc, strip, grey) end
-  if y1 > high then strip[0], strip[1], strip[2], strip[3] = x0, math.max(y0, high), x1, y1 fillRect(dc, strip, grey) end
-  x0, y0, x1, y1 = math.max(x0, 0), math.max(y0, 0), math.min(x1, wide), math.min(y1, high)
-  if x0 < x1 and y0 < y1 and holes then
-    local w, n, from = x1 - x0, y1 - y0, bitsOf(image) + y0 * line + x0 * 4
-    bitmap[1], bitmap[2] = w, -n                            -- negative: the first line is the top one
-    local mem, part = compatible(dc), section(dc, bitmap, 0, pixels, nil, 0)
-    if part ~= nil then
-      for y = 0, n - 1 do ffi.copy(ffi.cast(charp, pixels[0]) + y * w * 4, from + y * line, w * 4) end
-      local was = selectObject(mem, part)
-      strip[0], strip[1], strip[2], strip[3] = x0, y0, x1, y1 fillRect(dc, strip, grey)
-      blend(dc, x0, y0, w, n, mem, 0, 0, w, n, 0x1FF0000)      -- AC_SRC_OVER, all of it, AC_SRC_ALPHA
-      selectObject(mem, was)
-      deleteObject(part)
-    end
-    deleteDC(mem)
-  elseif x0 < x1 and y0 < y1 then
-    bitmap[1], bitmap[2] = line / 4, y0 - y1
-    putBits(dc, x0, y0, x1 - x0, y1 - y0, x0, 0, x1 - x0, y1 - y0, bitsOf(image) + y0 * line, bitmap, 0, 0xCC0020)      -- SRCCOPY
-  end
-  releaseDC(root, dc)
-  flushDC()
-end
-local function cut(s, h)      -- the sheet shows where the view is
-  if windowRect(h, corner) == 0 then return end
-  local root = ancestor(h, 1)
-  if minimized(root) ~= 0 then return end
-  mapPoints(0, root, corner, 2)
-  -- minimizing, restoring and maximizing Resolve pushes everything in its window a few pixels up and to the left; Qt puts
-  -- its own windows back, the sheet has to be put back here
-  if windowRect(s, shows) ~= 0 then
-    mapPoints(0, root, shows, 2)
-    if shows[0] ~= 0 or shows[1] ~= 0 then
-      movePos(s, 0, 0, 0, 0, 0, 0x15)                          -- NOSIZE, NOZORDER, NOACTIVATE
-      if childOf(s, 5) ~= 0 then tell(childOf(s, 5), message, 0, 0) end
-    end
-  end
-  local whole = regionBox(s, shows) ~= 2                       -- 2: one rectangle; else a new sheet: hidden, nothing is black
-  if whole then ffi.copy(shows, corner, 16) end
-  if whole or shows[0] ~= corner[0] or shows[1] ~= corner[1] or shows[2] ~= corner[2] or shows[3] ~= corner[3] then
-    setRegion(s, rectRegion(corner[0], corner[1], corner[2], corner[3]), 0)
-    refill(h, math.min(shows[0], corner[0]), math.min(shows[1], corner[1]), math.max(shows[2], corner[2]), math.max(shows[3], corner[3]))
-  end
-  if childOf(s, 3) ~= 0 then movePos(s, 0, 0, 0, 0, 0, 0x13) end                      -- to the top: NOSIZE, NOMOVE, NOACTIVATE
-  if bit.band(tonumber(getLong(s, -16)), 0x10000000) == 0 then showWindow(s, 8) end      -- SHOWNA
-end
-
--- in front of a view's window procedure: when the view was moved, resized or shown, the panel's window gets our message to
--- look at the view, and so does the main window for a look at the view's place once Qt is done (see settle). On WM_DESTROY the main window gets it too (see follow). It doesn't
--- come up or go away yet when Qt says so, a moment before the page around it: another message does that (see paint).
--- The byte that lets it through is the same one for every helper of this Resolve session, or they would stop each other.
-local SendMessage = address(USER, "SendMessageW")
-local PostMessage, GetProp, Visible, SetRegion = address(USER, "PostMessageW"), address(USER, "GetPropA"), address(USER, "IsWindowVisible"), address(USER, "SetWindowRgn")
-local prop = ffi.cast("char*", ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04)) ffi.copy(prop, SHEET)
-local open = ffi.cast("uint8_t*", getProp(hwnd, "KeyframesPlus.Open"))
-if open == nil then
-  open = ffi.cast("uint8_t*", ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04))
-  if open == nil then error("no memory", 0) end
-  setProp(hwnd, "KeyframesPlus.Open", open)
-end
-local PLACE, PAINT, FOLLOW, BACK = 2 ^ 32, 2 ^ 33, 2 ^ 34, 2 ^ 35
--- When a view gets another place, that is only written down first (moves: the panel's window, x y, width height, the sheet,
--- since when, the view; the last one says if flushed() is there). The panel hears of it when Qt starts to draw the page
--- (began), so both draw at the same time. When Qt is about to show the page, flushed() waits until the panel has drawn too
--- (the panel sets an event then: inside.js, drawn), lets Qt show it, and cuts the sheet after that. In this order the page,
--- the cut and the panel's picture come to the screen together: what Qt shows needs about 11 ms to get there, and a cut made
--- before it was seen that much too early. During a drag (inStep) the cut also waits for the next picture of the screen:
--- both are seen in the same one then, 9 times out of 10 instead of 6. A few misses in a row (late) and nobody waits for the
--- panel any more, until settle() finds the mouse button up.
-local ResetEvent, Wait = address("kernel32.dll", "ResetEvent"), address("kernel32.dll", "WaitForSingleObject")
-local Ticks, KeyState = address("kernel32.dll", "GetTickCount"), address(USER, "GetKeyState")
-local ticks = ffi.cast("uint32_t(*)(void)", Ticks)
-local drawn = fn("kernel32.dll", "CreateEventA", "void*(*)(void*, int, int, const char*)")(nil, 0, 0, "Local\\KeyframesPlus.Drawn")
-local moves = ffi.cast("uintptr_t*", prop + 128)
-local late = ffi.cast("uint32_t*", prop + 64)
-local home = ffi.cast("uintptr_t*", prop + 192)      -- the main window's sheet
-local sized = ffi.cast("uint8_t*", prop + 72)       -- the main window has another size and Qt hasn't drawn since then
-local platformStore = fn(GUI, "?handle@QBackingStore@@QEBAPEAVQPlatformBackingStore@@XZ", "void*(*)(const void*)")
-local told = ffi.cast("uintptr_t*", prop + 208)      -- 1 when the panel already knows a place, x y, width height
-local inStep = ffi.cast("uint8_t*", prop + 73)      -- an edge is being dragged (rest)
-local hasFlush, DwmFlush = pcall(address, "dwmapi.dll", "DwmFlush")
-local beginSlot
-local flushSlot      -- where flush() is in the function table of a backing store: the one before composeAndFlush()
-do
-  local ok, f = pcall(address, GUI, "?composeAndFlush@QPlatformBackingStore@@UEAAXPEAVQWindow@@AEBVQRegion@@AEBVQPoint@@PEAVQPlatformTextureList@@_N@Z")
-  local ok2, t = pcall(address, GUI, "??_7QPlatformBackingStore@@6B@")
-  if ok and ok2 then for i = 1, 12 do if ffi.cast(voidpp, t)[i] == f then flushSlot = i - 1 end end end
-  -- (the first one: endPaint() comes after it and can be the same empty function)
-  local ok3, g = pcall(address, GUI, "?beginPaint@QPlatformBackingStore@@UEAAXAEBVQRegion@@@Z")
-  if ok3 and ok2 then for i = 20, flushSlot and flushSlot + 2 or 21, -1 do if ffi.cast(voidpp, t)[i] == g then beginSlot = i end end end
-end
--- the panel hears of the place that waits, unless it knows that one already
-local function tellPanel(add, add32, add64, call, jump)
-  add(0x48, 0xB8) add64(moves) add(0x4C, 0x8B, 0x40, 0x08, 0x4C, 0x8B, 0x48, 0x10)      -- mov rax, moves / mov r8, [rax+8] / mov r9, [rax+10h]
-  add(0x48, 0xB9) add64(told)                               -- mov rcx, told
-  add(0x48, 0x83, 0x39, 0x00) local first = jump(0x74)      -- cmp qword [rcx], 0 / je tell
-  add(0x4C, 0x3B, 0x41, 0x08) local other = jump(0x75)      -- cmp r8, [rcx+8] / jne tell
-  add(0x4C, 0x3B, 0x49, 0x10) local knows = jump(0x74)      -- cmp r9, [rcx+10h] / je knows
-  first() other()                                           -- tell:
-  add(0x48, 0xC7, 0x01) add32(1)                            -- mov qword [rcx], 1
-  add(0x4C, 0x89, 0x41, 0x08, 0x4C, 0x89, 0x49, 0x10)       -- mov [rcx+8], r8 / mov [rcx+10h], r9
-  add(0x48, 0xB9) add64(drawn) call(ResetEvent)
-  add(0x48, 0xB8) add64(moves)
-  add(0x48, 0x8B, 0x08, 0x4C, 0x8B, 0x40, 0x08, 0x4C, 0x8B, 0x48, 0x10)      -- mov rcx, [rax] / mov r8, [rax+8] / mov r9, [rax+10h]
-  add(0xBA) add32(message) call(PostMessage)                -- PostMessage(panel, message, x y, width height)
-  knows()
-end
-local function unlessMoved(add, add64, jump, old)           -- no place waits: only what was there before
-  add(0x48, 0xB8) add64(moves) add(0x48, 0x83, 0x38, 0x00)      -- mov rax, moves / cmp qword [rax], 0
-  local moved = jump(0x75)                                  -- jne moved
-  add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)                -- jmp old
-  moved()
-end
--- Qt starts to draw: the place is final then, and the panel draws for it at the same time instead of after Qt
-local function began(old)
-  return code(function(add, add32, add64, call, b, jump)
-    unlessMoved(add, add64, jump, old)
-    add(0x48, 0x83, 0xEC, 0x48)                             -- sub rsp, 48h
-    add(0x48, 0x89, 0x4C, 0x24, 0x30, 0x48, 0x89, 0x54, 0x24, 0x38)      -- mov [rsp+30h], rcx / mov [rsp+38h], rdx
-    tellPanel(add, add32, add64, call, jump)
-    add(0x48, 0x8B, 0x4C, 0x24, 0x30, 0x48, 0x8B, 0x54, 0x24, 0x38, 0x48, 0x83, 0xC4, 0x48)
-    add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)              -- jmp old
-  end)
-end
-local RegionBox, SameRect, RegionOf = address(USER, "GetWindowRgnBox"), address(USER, "EqualRect"), address(GDI, "CreateRectRgnIndirect")
-local function flushed(old)
-  return code(function(add, add32, add64, call, b, jump)
-    unlessMoved(add, add64, jump, old)
-    add(0x48, 0x81, 0xEC) add32(0x88)                       -- sub rsp, 88h
-    add(0x48, 0x89, 0x4C, 0x24, 0x48, 0x48, 0x89, 0x54, 0x24, 0x50)      -- mov [rsp+48h], rcx / mov [rsp+50h], rdx
-    add(0x4C, 0x89, 0x44, 0x24, 0x58, 0x4C, 0x89, 0x4C, 0x24, 0x60)      -- mov [rsp+58h], r8 / mov [rsp+60h], r9
-    tellPanel(add, add32, add64, call, jump)                -- only what came after began()
-    add(0x31, 0xD2, 0x48, 0xB8) add64(told) add(0x48, 0x89, 0x10)      -- xor edx, edx / mov [told], rdx
-    add(0x48, 0xB8) add64(sized) add(0x88, 0x10)            -- mov [sized], dl
-    add(0x48, 0xB8) add64(moves) add(0x48, 0x89, 0x10)      -- mov rax, moves / mov [rax], rdx     nothing waits any more
-    -- [rsp+68h]: the cut as it is, [rsp+78h]: the new place
-    add(0x48, 0x8B, 0x48, 0x08, 0x48, 0x89, 0x4C, 0x24, 0x78)      -- mov rcx, [rax+8] / mov [rsp+78h], rcx     x, y
-    add(0x8B, 0x50, 0x10, 0x01, 0xCA, 0x89, 0x94, 0x24) add32(0x80)      -- mov edx, [rax+10h] / add edx, ecx / mov [rsp+80h], edx     right
-    add(0x48, 0xC1, 0xE9, 0x20, 0x03, 0x48, 0x14, 0x89, 0x8C, 0x24) add32(0x84)      -- shr rcx, 20h / add ecx, [rax+14h] / mov [rsp+84h], ecx     bottom
-    add(0x48, 0x8B, 0x48, 0x18, 0x48, 0x8D, 0x54, 0x24, 0x68) call(RegionBox)      -- GetWindowRgnBox(sheet, [rsp+68h])
-    add(0x48, 0xB8) add64(late) add(0x83, 0x38, 0x03) local over = jump(0x73)      -- mov rax, late / cmp dword [rax], 3 / jae over
-    add(0x48, 0xB9) add64(drawn) add(0xBA) add32(40) call(Wait)      -- WaitForSingleObject(drawn, 40 ms)
-    add(0x48, 0xB9) add64(late)                             -- mov rcx, late
-    add(0x31, 0xD2, 0x85, 0xC0, 0x74, 0x04, 0x8B, 0x11, 0xFF, 0xC2, 0x89, 0x11)      -- 0 when it came, else one more
-    over()                                                  -- Qt shows the page
-    add(0x48, 0x8B, 0x84, 0x24) add32(0xB0) add(0x48, 0x89, 0x44, 0x24, 0x20)      -- mov rax, [rsp+B0h] / mov [rsp+20h], rax     composeAndFlush()'s
-    add(0x48, 0x8B, 0x84, 0x24) add32(0xB8) add(0x48, 0x89, 0x44, 0x24, 0x28)      -- mov rax, [rsp+B8h] / mov [rsp+28h], rax     5th and 6th argument
-    add(0x48, 0x8B, 0x4C, 0x24, 0x48, 0x48, 0x8B, 0x54, 0x24, 0x50)
-    add(0x4C, 0x8B, 0x44, 0x24, 0x58, 0x4C, 0x8B, 0x4C, 0x24, 0x60) call(old)
-    add(0x48, 0x8D, 0x4C, 0x24, 0x78, 0x48, 0x8D, 0x54, 0x24, 0x68) call(SameRect)      -- EqualRect(new, cut)
-    add(0x85, 0xC0) local same = jump(0x75)                 -- jne same
-    if hasFlush then
-      add(0x48, 0xB8) add64(inStep) add(0x80, 0x38, 0x00) local alone = jump(0x74)      -- cmp byte [inStep], 0 / je alone
-      call(DwmFlush)                                        -- until the next picture of the screen
-      alone()
-    end
-    add(0x48, 0x8D, 0x4C, 0x24, 0x78) call(RegionOf)        -- CreateRectRgnIndirect(new)
-    add(0x48, 0x89, 0xC2, 0x48, 0xB9) add64(moves) add(0x48, 0x8B, 0x49, 0x18, 0x45, 0x31, 0xC0) call(SetRegion)      -- SetWindowRgn(sheet, region, FALSE)
-    same()
-    add(0x48, 0xB9) add64(moves) add(0x49, 0xB8) add32(0) add32(1) add(0x4C, 0x03, 0x41, 0x28)      -- mov r8, PLACE / add r8, [rcx+28h]
-    add(0x48, 0xB9) add64(hwnd) add(0xBA) add32(message) add(0x45, 0x31, 0xC9) call(PostMessage)      -- PostMessage(main, message, PLACE + view, 0)
-    add(0x48, 0x81, 0xC4) add32(0x88) add(0xC3)             -- add rsp, 88h / ret
-  end)
-end
--- a window's own backing store gets a copy of its function table with flushed() in it; the table itself stays as it is
-local tables, prop0 = {}, open      -- the copy for each original; the same mark for every helper
-local function watchFlush(w)
-  if not flushSlot then return false end
-  local store = storeOf(windowOf(w))
-  local p = store ~= nil and platformStore(store) or nil
-  if p == nil then return false end
-  local at = ffi.cast(voidppp, p)
-  local now = at[0]
-  for _, t in pairs(tables) do if now == t then return true end end
-  -- the original, also when an earlier helper of this Resolve session stands there (kept behind its copy)
-  local own = now
-  if now[41] == ffi.cast(voidp, prop0) then own = ffi.cast(voidpp, now[40]) end
-  local k = tostring(own)
-  if not tables[k] then
-    local mem = ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04)
-    if mem == nil then return false end
-    local t = ffi.cast(voidpp, mem) + 1
-    for i = -1, 23 do t[i] = own[i] end                     -- -1: the type
-    t[40], t[41] = own, ffi.cast(voidp, prop0)
-    for i = flushSlot, flushSlot + 1 do t[i] = flushed(own[i]) end
-    if beginSlot then t[beginSlot] = began(own[beginSlot]) end
-    tables[k] = t
-  end
-  at[0] = tables[k]
-  return true
-end
-local guards = {}      -- one per window procedure; all of Qt's windows share the same one
-local function guard(old)
-  local k = tostring(old)
-  if not guards[k] then
-    guards[k] = code(function(add, add32, add64, call, b, jump)
-      local function save()
-        add(0x48, 0x81, 0xEC) add32(0x88)                   -- sub rsp, 88h
-        add(0x48, 0x89, 0x4C, 0x24, 0x48)                   -- mov [rsp+48h], rcx
-        add(0x48, 0x89, 0x54, 0x24, 0x50)                   -- mov [rsp+50h], rdx
-        add(0x4C, 0x89, 0x44, 0x24, 0x58)                   -- mov [rsp+58h], r8
-        add(0x4C, 0x89, 0x4C, 0x24, 0x60)                   -- mov [rsp+60h], r9
-      end
-      local function restore()
-        add(0x48, 0x8B, 0x4C, 0x24, 0x48)
-        add(0x48, 0x8B, 0x54, 0x24, 0x50)
-        add(0x4C, 0x8B, 0x44, 0x24, 0x58)
-        add(0x4C, 0x8B, 0x4C, 0x24, 0x60)
-        add(0x48, 0x81, 0xC4) add32(0x88)                   -- add rsp, 88h
-      end
-      local function goOn() restore() add(0x48, 0xB8) add64(old) add(0xFF, 0xE0) end      -- jmp old
-      local function je()                                   -- je to where the returned function is called
-        add(0x0F, 0x84) add32(0)
-        local at = #b
-        return function() local d = #b - at b[at - 3], b[at - 2] = d % 256, math.floor(d / 256) end
-      end
-      local function post(high)                             -- PostMessage(main, message, high * 2^32 + view, 0)
-        add(0x49, 0xB8) add32(0) add32(high)                -- mov r8, high * 2^32
-        add(0x4C, 0x03, 0x44, 0x24, 0x48)                   -- add r8, [rsp+48h]
-        add(0x48, 0xB9) add64(hwnd)                         -- mov rcx, main window
-        add(0xBA) add32(message)
-        add(0x45, 0x31, 0xC9) call(PostMessage)
-        goOn()
-      end
-      local function view() add(0x48, 0x8B, 0x4C, 0x24, 0x48) end      -- mov rcx, [rsp+48h]
-      add(0x83, 0xFA, 0x02) local gone = je()               -- cmp edx, WM_DESTROY
-      add(0x83, 0xFA, 0x47) local moved = je()              -- cmp edx, WM_WINDOWPOSCHANGED
-      add(0x83, 0xFA, 0x46) local moving = je()             -- cmp edx, WM_WINDOWPOSCHANGING
-      add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)            -- jmp old
-      gone() save() post(2)                                 -- PAINT
-      local function sheetAndPanel()                        -- [rsp+68h], [rsp+70h]; the returned function: when there are none
-        view() call(Visible)                                -- IsWindowVisible(view)
-        add(0x85, 0xC0) local hidden = je()                 -- test eax, eax
-        view() add(0x48, 0xBA) add64(prop) call(GetProp)    -- GetProp(view, SHEET)
-        add(0x48, 0x89, 0x44, 0x24, 0x68)                   -- mov [rsp+68h], rax
-        add(0x48, 0x85, 0xC0) local noSheet = je()          -- test rax, rax
-        add(0x48, 0x89, 0xC1, 0xBA) add32(5) call(GetWindow)      -- GetWindow(sheet, GW_CHILD)
-        add(0x48, 0x89, 0x44, 0x24, 0x70)                   -- mov [rsp+70h], rax
-        add(0x48, 0x85, 0xC0) local noPanel = je()
-        return function() hidden() noSheet() noPanel() end
-      end
-      moved()
-      save()
-      local none = sheetAndPanel()
-      add(0x48, 0xB8) add64(sized) add(0x80, 0x38, 0x00, 0x75, 22)      -- cmp byte [sized], 0 / jne black
-      add(0xB9) add32(1) call(KeyState) add(0xF6, 0xC4, 0x80) local drag = jump(0x75)      -- GetKeyState(VK_LBUTTON) / test ah, 80h / jnz drag
-      -- black:
-      add(0x49, 0xB8) add32(0) add32(8) add(0x4C, 0x03, 0x44, 0x24, 0x48)      -- mov r8, BACK / add r8, [rsp+48h]
-      add(0x48, 0xB9) add64(hwnd) add(0xBA) add32(message)
-      add(0x45, 0x31, 0xC9) call(SendMessage)               -- SendMessage(main, message, BACK + view, 0)
-      drag()
-      add(0x48, 0x8B, 0x44, 0x24, 0x70)                     -- mov rax, [rsp+70h]     the panel's window
-      add(0x48, 0xB9) add64(moves) add(0x48, 0x83, 0x39, 0x00)      -- mov rcx, moves / cmp qword [rcx], 0
-      add(0x75, 0x1A)                                       -- jne: it hears it from flushed()
-      add(0x48, 0x89, 0xC1, 0xBA) add32(message)            -- mov rcx, rax / mov edx, message
-      add(0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9) call(PostMessage)      -- PostMessage(panel, message, 0, 0)
-      none()
-      post(1)                                               -- PLACE
-      -- About to get another place or size: written down for flushed(). Until then the screen stays as it is.
-      moving()
-      add(0x41, 0xF6, 0x41, 0x20, 0x03)                     -- test byte [r9+20h], SWP_NOSIZE | SWP_NOMOVE
-      add(0x0F, 0x85) add32(0)                              -- jnz staying
-      local from = #b
-      save()
-      none = sheetAndPanel()
-      add(0x48, 0xB9) add64(moves) add(0x48, 0x8B, 0x54, 0x24, 0x60)      -- mov rcx, moves / mov rdx, [rsp+60h]     (WINDOWPOS)
-      add(0x4C, 0x8B, 0x42, 0x10, 0x4C, 0x89, 0x41, 0x08)   -- x, y
-      add(0x4C, 0x8B, 0x42, 0x18, 0x4C, 0x89, 0x41, 0x10)   -- width, height
-      add(0x4C, 0x8B, 0x44, 0x24, 0x68, 0x4C, 0x89, 0x41, 0x18)      -- the sheet
-      add(0x4C, 0x8B, 0x01, 0x4C, 0x89, 0x44, 0x24, 0x78)   -- mov r8, [rcx] / mov [rsp+78h], r8     not 0: an earlier place still waits
-      add(0x48, 0x89, 0x01)                                 -- mov [rcx], rax         the panel's window
-      add(0x4C, 0x8B, 0x44, 0x24, 0x48, 0x4C, 0x89, 0x41, 0x28)      -- the view
-      -- while the mouse drags an edge the screen stays as it is until Qt draws. Otherwise (Resolve's window changes between
-      -- a part of the screen and all of it) that takes a while, and what isn't drawn yet would be black
-      add(0xB9) add32(1) call(KeyState)                     -- GetKeyState(VK_LBUTTON)
-      add(0xF6, 0xC4, 0x80, 0x74, 12)                       -- test ah, 80h / jz up
-      add(0x48, 0x8B, 0x54, 0x24, 0x60)                     -- mov rdx, [rsp+60h]
-      add(0x81, 0x4A, 0x20) add32(0x108)                    -- or dword [rdx+20h], SWP_NOREDRAW | SWP_NOCOPYBITS
-      -- up:
-      call(Ticks) add(0x48, 0xB9) add64(moves)              -- mov rcx, moves     GetTickCount()
-      add(0x48, 0x83, 0x7C, 0x24, 0x78, 0x00, 0x75, 0x03)   -- cmp qword [rsp+78h], 0 / jne waits
-      add(0x89, 0x41, 0x20)                                 -- mov [rcx+20h], eax     since when Qt has something to draw
-      -- waits:
-      add(0x48, 0x83, 0x79, 0x30, 0x00, 0x75, 0x23)         -- cmp qword [rcx+30h], 0 / jne on
-      add(0x4C, 0x8B, 0x41, 0x08, 0x4C, 0x8B, 0x49, 0x10)   -- mov r8, [rcx+8] / mov r9, [rcx+10h]     no flushed(): right now
-      add(0x48, 0x8B, 0x01, 0x48, 0x83, 0x21, 0x00, 0x48, 0x89, 0xC1)      -- mov rax, [rcx] / and qword [rcx], 0 / mov rcx, rax
-      add(0xBA) add32(message) call(PostMessage)      -- PostMessage(panel, message, x y, width height)
-      none()
-      restore()
-      -- staying:
-      b[from - 3], b[from - 2] = (#b - from) % 256, math.floor((#b - from) / 256)
-      add(0x41, 0xF6, 0x41, 0x20, 0xC0)                     -- test byte [r9+20h], SWP_SHOWWINDOW | SWP_HIDEWINDOW
-      add(0x74, 0x0F)                                       -- jz on
-      add(0x48, 0xB8) add64(open)                           -- mov rax, open
-      add(0x80, 0x38, 0x00)                                 -- cmp byte [rax], 0
-      add(0x74, 0x0C)                                       -- je not yet
-      -- on:
-      add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)            -- jmp old
-      -- not yet:
-      add(0x41, 0x81, 0x61, 0x20, 0x3F, 0xFF, 0xFF, 0xFF)   -- and dword [r9+20h], ~(SWP_SHOWWINDOW | SWP_HIDEWINDOW)
-      save()
-      post(2)                                               -- PAINT
-    end)
-  end
-  return guards[k]
-end
-
-local function meta(o) return ffi.cast(MetaFn, ffi.cast(voidppp, o)[0][0])(o) end
-local function winidOf(w) return ffi.cast(uptrpp, ffi.cast(charp, w) + 40)[0][0] end
-local keyframes      -- the class of the Keyframes view, once one was seen
-local handles = {}   -- of all Keyframes views, from the last look
-local function on(h) return bit.band(tonumber(getLong(h, -16)), 0x10000000) ~= 0 end      -- WS_VISIBLE
--- the sheet of a view that shows is cut out for it, one without such a view (or without the panel on it) is hidden
-local function follow()
-  local views = {}
-  for _, x in ipairs(handles) do
-    local s = on(x) and tonumber(sheetOf(x)) or 0
-    if s ~= 0 and childOf(s, 5) ~= 0 then views[s] = views[s] or x end
-  end
-  for s in pairs(sheets) do
-    if views[s] then cut(s, views[s])
-    elseif on(s) then
-      showWindow(s, 0)
-      for _, x in ipairs(handles) do                        -- the panel left a view that stays
-        if on(x) and tonumber(sheetOf(x)) == s and windowRect(x, corner) ~= 0 then
-          mapPoints(0, ancestor(x, 1), corner, 2)
-          refill(x, corner[0], corner[1], corner[2], corner[3])
-        end
-      end
-    end
-  end
-end
-local function each(l, f)      -- goes through a QList of pointers and lets it go
-  local d, at = ffi.cast(intp, l[0]), ffi.cast(voidpp, ffi.cast(charp, l[0]) + 16)
-  for i = d[2], d[3] - 1 do f(at[i]) end
-  if l[0] ~= empty then dispose(l[0]) end
-end
-local function widgetCount()      -- how many widgets there are in Resolve, without going through them (QHashData::size)
-  if widgetSet[0] == nil then return 0 end
-  return ffi.cast(intp, ffi.cast(charp, ffi.cast(voidpp, widgetSet[0])[0]) + 20)[0]
-end
-local count, looked = -1, 0
-local function find()
-  -- the search takes 0.02 s of Resolve's time: with no widget more or less since the last one there is no new view
-  local n, now = widgetCount(), ticks()
-  if n == count and now >= looked and now - looked < 3000 then
-    local same, answer = true, 0
-    for _, x in ipairs(handles) do
-      local w = widgetOf(x)
-      if w == nil or tonumber(sheetOf(x)) == 0 then same = false elseif answer == 0 and isVisible(w) then answer = x end
-    end
-    if same then return answer end
-  end
-  looked = now
-  local views = {}
-  local function add(o)
-    local p = parentOf(o)
-    if p ~= nil and ffi.string(className(meta(p))) == "Fusion::MultiView" then views[#views + 1] = p end
-  end
-  if keyframes ~= nil then                                  -- Qt itself looks for more of this class
-    topLevels(list)
-    each(list, function(o)
-      if parentOf(o) ~= nil then return end                 -- it is among the children of another one
-      found[0] = empty
-      findChildren(o, noName, keyframes, found, 1)          -- FindChildrenRecursively
-      each(found, add)
-    end)
-  else                                                      -- once: all of Resolve's widgets by name (0.07 s)
-    allWidgets(list)
-    each(list, function(o)
-      local m = meta(o)
-      if m == keyframes or (keyframes == nil and ffi.string(className(m)) == "Fusion::KeyFrameWindow") then keyframes = m add(o) end
-    end)
-  end
-  local answer = 0
-  handles = {}
-  for _, w in ipairs(views) do
-    local h, seen = winidOf(w), isVisible(w)
-    if h == 0 then
-      -- measured before it has a handle: Qt places the new window wrong when the widgets around it have none
-      toGlobal(w, spot, zero) toGlobal(windowOf(w), base, zero)
-      local r = ffi.cast(intpp, ffi.cast(charp, w) + 40)[0]
-      local wide, high = r[7] - r[5], r[8] - r[6]
-      local before = appTest(4)
-      if not before then appSet(4, true) end                -- AA_DontCreateNativeWidgetSiblings
-      setAttribute(w, 101, true)                            -- WA_DontCreateNativeAncestors
-      h = winId(w)
-      if not before then appSet(4, false) end
-      local win = handleOf(w)
-      if seen and win ~= nil then
-        box[0], box[1] = spot[0] - base[0], spot[1] - base[1]
-        box[2], box[3] = box[0] + wide, box[1] + high
-        setGeometry(win, box)
-      end
-    end
-    local now = getLong(h, -4)
-    local mine = false
-    for _, g in pairs(guards) do if now == ffi.cast(intptr, g) then mine = true end end
-    -- Windows' numbers for windows have 32 bits and are handed out with the sign: the messages have no room for that
-    if tonumber(h) >= 2 ^ 31 or tonumber(sheetOf(h)) >= 2 ^ 31 then return -2 end
-    if h ~= 0 and not mine then
-      -- the view's own procedure, also when an earlier helper of this Resolve session stands in front of it
-      local own = getProp(h, "KeyframesPlus.Proc")
-      if own == nil then own = ffi.cast("void*", now) setProp(h, "KeyframesPlus.Proc", own) end
-      setLong(h, -4, ffi.cast(intptr, guard(ffi.cast(intptr, own))))
-    end
-    if h ~= 0 then sheet(h) if tonumber(ancestor(h, 1)) == tonumber(hwnd) then home[0] = sheetOf(h) end end
-    handles[#handles + 1] = tonumber(h)
-    if seen and answer == 0 then answer = tonumber(h) end
-  end
-  follow()
-  count = widgetCount()
-  return answer
-end
-
--- Qt works out a view's place from the widgets around it at that moment; when one of those moves afterwards, a view with
--- a handle of its own stays behind. Is it where its widget is? If not it is put there. A hidden one goes where Qt thinks
--- it is: minimizing and restoring Resolve shifts the hidden ones, and Qt doesn't notice.
-local tried = {}
-local DRAW = 40      -- ms that a new place waits for Qt
-local sent = fn(USER, "InSendMessage", "int(*)(void)")
-
--- While an edge of the view is dragged, Fusion's own keyframes lie under the panel and nobody sees them, but drawing them
--- for every step was almost half of Qt's work. So what is in the view isn't drawn until the button is up, the view has
--- stood still for a second or the panel is gone (then Qt draws it once). Not the view itself: Qt would leave out the
--- place it moves away from. A timer looks after it, so it never depends on the panel.
-local updates = fn(WIDGETS, "?setUpdatesEnabled@QWidget@@QEAAX_N@Z", "void(*)(void*, bool)")
-local anyWidget = address(WIDGETS, "?staticMetaObject@QWidget@@2UQMetaObject@@B")
-local setTimer = fn(USER, "SetTimer", "uintptr_t(*)(uintptr_t, uintptr_t, unsigned, void*)")
-local killTimer = fn(USER, "KillTimer", "int(*)(uintptr_t, uintptr_t)")
-local askAgain = code(function(add, add32, add64)           -- the timer's function: its number, PLACE + view, is the message
-  add(0xBA) add32(message) add(0x45, 0x31, 0xC9) add(0x48, 0xB8) add64(PostMessage) add(0xFF, 0xE0)
-end)
-local resting = {}
-local function rest(h, w)
-  local s, age = sheetOf(h), ticks() - tonumber(moves[4])
-  local dragged = w ~= nil and keyState(1) < 0 and tonumber(moves[5]) == h and age >= 0 and age < 1000
-  local now = dragged and on(h) and s ~= 0 and on(s) and childOf(s, 5) ~= 0
-  if now == (resting[h] or false) then return end
-  resting[h] = now or nil
-  inStep[0] = now and 1 or 0
-  if now then setTimer(hwnd, PLACE + h, 100, askAgain) else killTimer(hwnd, PLACE + h) end
-  if w == nil then return end
-  found[0] = empty
-  findChildren(w, noName, anyWidget, found, 0)              -- FindDirectChildrenOnly
-  each(found, function(o) updates(o, not now) end)
-end
-
-local function settle(h)
-  local w = widgetOf(h)
-  rest(h, w)
-  if w == nil then return 0 end
-  local win = handleOf(w)
-  if win == nil then return 0 end
-  toGlobal(windowOf(w), base, zero)
-  if not isVisible(w) then
-    geometry(win, is)
-    if windowRect(h, rc) == 0 or rc[2] - rc[0] ~= is[2] - is[0] + 1 then return 0 end
-    if rc[0] == is[0] + base[0] and rc[1] == is[1] + base[1] then return 0 end
-    movePos(h, 0, is[0], is[1], 0, 0, 0x15)                 -- NOSIZE, NOZORDER, NOACTIVATE
-    return 5
-  end
-  if late[0] ~= 0 and keyState(1) >= 0 then late[0] = 0 end
-  moves[6] = watchFlush(w) and 1 or 0
-  if moves[0] ~= 0 then                                     -- not drawn yet: flushed() asks again
-    local age = ticks() - tonumber(moves[4])
-    if age >= 0 and age < DRAW then return 0 end
-    -- Qt draws when it has nothing else to do, and a fast mouse can keep it from that for a second: it draws now. Not in
-    -- the middle of a call from the panel, which can come while Qt is drawing
-    if sent() ~= 0 then tell(hwnd, message, PLACE + tonumber(h), 0) return 0 end
-    pcall(repaint, windowOf(w), 0, 0, 1, 1)                 -- one pixel: all that waits is drawn along with it
-  end
-  if moves[0] ~= 0 then
-    tell(moves[0], message, moves[1], ffi.cast(intptr, moves[2]))      -- it doesn't draw now: the panel hears it from here
-    moves[0], told[0] = 0, 0
-  end
-  sized[0] = 0
-  toGlobal(w, spot, zero)
-  local r = ffi.cast(intpp, ffi.cast(charp, w) + 40)[0]
-  box[0], box[1] = spot[0] - base[0], spot[1] - base[1]
-  box[2], box[3] = box[0] + r[7] - r[5], box[1] + r[8] - r[6]
-  geometry(win, is)
-  local known = is[0] == box[0] and is[1] == box[1] and is[2] == box[2] and is[3] == box[3]
-  -- the real window: Qt can think it is right when it isn't. (Only compared when a Qt pixel is a screen pixel.)
-  local real = windowRect(h, rc) == 0 or rc[2] - rc[0] ~= is[2] - is[0] + 1 or (rc[0] == spot[0] and rc[1] == spot[1])
-  local place = box[0] .. " " .. box[1] .. " " .. box[2] .. " " .. box[3]
-  local t = tried[h]
-  if known and real then t = nil
-  elseif not t or t.place ~= place then t = { place = place, n = 0 } end
-  tried[h] = t
-  if t then t.n = t.n + 1 end
-  local again = t ~= nil and t.n <= 5                        -- when it doesn't take it: no endless tries
-  if again and known then movePos(h, 0, box[0], box[1], 0, 0, 0x15) end      -- NOSIZE, NOZORDER, NOACTIVATE
-  local s = sheetOf(h)
-  if s ~= 0 and on(h) and childOf(s, 5) ~= 0 then
-    cut(s, h)
-  elseif s ~= 0 and on(s) then      -- the panel is gone without a word: nothing may lie over the view
-    showWindow(s, 0)
-    if windowRect(h, rc) ~= 0 then
-      mapPoints(0, ancestor(h, 1), rc, 2)
-      refill(h, rc[0], rc[1], rc[2], rc[3])
-    end
-  end
-  if not t then return 1 end
-  if not again then return 3 end
-  if known then return 4 end
-  setGeometry(win, box)
-  return 2
-end
-
--- A view that comes up or goes away: the page around it is drawn first, then the view follows, so both change together.
--- Drawn right now, because Qt would only do it after Fusion has rebuilt its menus (0.3 s): it draws at once when Windows
--- asks the view to draw itself, but the panel covers the view and Windows never asks.
-local dwmFlush = hasFlush and ffi.cast("long(*)(void)", DwmFlush)
-local function paint(h)
-  local w = widgetOf(h)
-  if w == nil then follow() return 0 end                    -- it is gone
-  if on(h) == isVisible(w) then return 0 end
-  pcall(repaint, windowOf(w), 0, 0, 1, 1)                   -- one pixel, now: all that waits is drawn along with it
-  open[0] = 1
-  local left
-  for _, want in ipairs{ true, false } do                   -- another comp: its view first, then the old one goes
-    for _, x in ipairs(handles) do
-      w = widgetOf(x)
-      if w ~= nil and isVisible(w) == want and on(x) ~= want then
-        local s = want and sheetOf(x) or 0
-        if s ~= 0 and childOf(s, 5) ~= 0 then cut(s, x) end      -- the panel first, or Fusion's own view flashes up
-        if not want and windowRect(x, rc) ~= 0 then
-          mapPoints(0, ancestor(x, 1), rc, 2)
-          left = { x, rc[0], rc[1], rc[2], rc[3], true }
-        end
-        showWindow(x, want and 8 or 0)                           -- SHOWNA, HIDE
-      end
-    end
-  end
-  open[0] = 0
-  if left then
-    refill(unpack(left))                                    -- what comes to light when the sheet goes ...
-    local s = sheetOf(left[1])
-    if dwmFlush and s ~= 0 and on(s) then dwmFlush() end    -- right after a picture of the screen: the next one gets all of it
-  end
-  follow()
-  if left then                                              -- ... and what the graphics card draws there
-    w = widgetOf(left[1])
-    if w ~= nil then pcall(repaint, windowOf(w), 0, 0, 1, 1) end
-  end
-  return 1
-end
-
--- Resolve's window has another size (h = 0) or a view another place without a splitter: Qt takes its time to draw that
-local function back(h)
-  if h ~= 0 then
-    if windowRect(h, rc) == 0 then return end
-    mapPoints(0, ancestor(h, 1), rc, 2)
-    return refill(h, rc[0], rc[1], rc[2], rc[3])
-  end
-  for _, x in ipairs(handles) do
-    local s = on(x) and sheetOf(x) or 0
-    if s ~= 0 and on(s) and tonumber(ancestor(x, 1)) == tonumber(hwnd) then return refill(x, 0, 0, 32000, 32000) end      -- no panel there: nothing is black
-  end
-end
-
-local page = ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x04)      -- first byte: ask() is running; at 8: what was asked for
-if page == nil then error("no memory", 0) end
-local wanted = ffi.cast("int64_t*", page) + 1
-local told = false
-local function ask()
-  local n = tonumber(wanted[0])
-  local ok, r
-  if n >= BACK then ok, r = pcall(back, n - BACK) if ok then r = 0 end
-  elseif n >= FOLLOW then ok, r = pcall(follow) if ok then r = 0 end
-  elseif n >= PAINT then ok, r = pcall(paint, n - PAINT)
-  elseif n >= PLACE then ok, r = pcall(settle, n - PLACE)
-  elseif n >= 2 then return handles[n - 1] or 0
-  else ok, r = pcall(find) end
-  if ok then return r end
-  if not told then
-    told = true
-    local f = io.open((os.getenv("TEMP") or ".") .. "\\vizion1y_kf_inside_error.txt", "w")
-    if f then f:write(tostring(r)) f:close() end
-  end
-  return -1
-end
-
--- in front of the main window's procedure: our message with wParam 0 is answered with a number (is it here?), with 1
--- ask() looks for the views and answers with the visible one (-2 = can't be used), with 2, 3, ... it goes through all views of that look (0 =
--- no more), with PLACE + a view it checks that view's place (0 and 1 = right, 3 = can't, others = put right), with PAINT + a view that comes
--- up or goes away that happens, with FOLLOW the sheets are looked at again (the panel came or left), with BACK what Windows
--- made black is drawn again. Every other message goes on untouched.
-local L = ffi.cast(voidp, ffi.cast("uintptr_t", state))
-local settop, pushvalue = address(LUA, "lua_settop"), address(LUA, "lua_pushvalue")
-local pcallAt, tointeger = address(LUA, "lua_pcall"), address(LUA, "lua_tointeger")
-local old = getLong(hwnd, -4)
-if old == 0 then error("no window procedure", 0) end
-local proc = code(function(add, add32, add64, call, b, jump)
-  -- Every new size of the main window makes Windows push all windows in it a few pixels aside. Qt puts its own back, the
-  -- sheet goes back from here, before the screen is drawn again (cut() only gets to it later)
-  add(0x83, 0xFA, 0x47, 0x0F, 0x85) add32(0)                -- cmp edx, WM_WINDOWPOSCHANGED / jne other
-  local from = #b
-  add(0x48, 0x83, 0xEC, 0x68)                               -- sub rsp, 68h
-  add(0x48, 0x89, 0x4C, 0x24, 0x40, 0x48, 0x89, 0x54, 0x24, 0x48)      -- mov [rsp+40h], rcx / mov [rsp+48h], rdx
-  add(0x4C, 0x89, 0x44, 0x24, 0x50, 0x4C, 0x89, 0x4C, 0x24, 0x58)      -- mov [rsp+50h], r8 / mov [rsp+58h], r9
-  add(0x48, 0xB9) add64(home) add(0x48, 0x8B, 0x09)         -- mov rcx, home / mov rcx, [rcx]
-  add(0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9)       -- xor edx, edx / xor r8d, r8d / xor r9d, r9d
-  add(0xC7, 0x44, 0x24, 0x20) add32(0) add(0xC7, 0x44, 0x24, 0x28) add32(0)
-  add(0xC7, 0x44, 0x24, 0x30) add32(0x51D)                  -- NOSIZE, NOZORDER, NOREDRAW, NOACTIVATE, NOCOPYBITS, NOSENDCHANGING
-  call(address(USER, "SetWindowPos"))                       -- SetWindowPos(sheet, 0, 0, 0, 0, 0, flags); no sheet: it only fails
-  add(0x48, 0x8B, 0x44, 0x24, 0x58, 0xF6, 0x40, 0x20, 0x01) local same = jump(0x75)      -- mov rax, [rsp+58h] / test byte [rax+20h], SWP_NOSIZE / jnz same
-  add(0x48, 0xB8) add64(sized) add(0xC6, 0x00, 0x01)        -- mov byte [sized], 1
-  add(0x49, 0xB8) add32(0) add32(8) add(0x48, 0xB9) add64(hwnd) add(0xBA) add32(message)
-  add(0x45, 0x31, 0xC9) call(SendMessage)                   -- SendMessage(main, message, BACK, 0)
-  same()
-  add(0x48, 0x8B, 0x4C, 0x24, 0x40, 0x48, 0x8B, 0x54, 0x24, 0x48)
-  add(0x4C, 0x8B, 0x44, 0x24, 0x50, 0x4C, 0x8B, 0x4C, 0x24, 0x58)
-  add(0x48, 0x83, 0xC4, 0x68)                               -- add rsp, 68h
-  b[from - 3] = #b - from
-  -- other:
-  add(0x81, 0xFA) add32(message)                            -- cmp edx, message
-  add(0x74, 0x0C)                                           -- je ours
-  add(0x48, 0xB8) add64(old) add(0xFF, 0xE0)                -- jmp old
-  -- ours:
-  add(0x4D, 0x85, 0xC0)                                     -- test r8, r8
-  add(0x75, 0x06)                                           -- jnz work
-  add(0xB8) add32(0x4B46) add(0xC3)                         -- return 4B46h
-  -- work:
-  add(0x48, 0x83, 0xEC, 0x28)                               -- sub rsp, 28h
-  add(0x48, 0xB8) add64(page)                               -- mov rax, page
-  add(0x80, 0x38, 0x00)                                     -- cmp byte [rax], 0
-  add(0x74, 0x07)                                           -- je go
-  add(0x31, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3)             -- return 0
-  -- go:
-  add(0xC6, 0x00, 0x01)                                     -- mov byte [rax], 1
-  add(0x4C, 0x89, 0x40, 0x08)                               -- mov [rax+8], r8
-  local function withL() add(0x48, 0xB9) add64(L) end       -- mov rcx, L
-  withL() add(0xBA) add32(1) call(settop)                   -- keep only ask()
-  withL() add(0xBA) add32(1) call(pushvalue)
-  withL() add(0x31, 0xD2, 0x41, 0xB8) add32(1) add(0x45, 0x31, 0xC9) call(pcallAt)
-  withL() add(0xBA, 0xFF, 0xFF, 0xFF, 0xFF) call(tointeger)
-  add(0x48, 0xB9) add64(page) add(0xC6, 0x01, 0x00)         -- mov byte [page], 0
-  add(0x48, 0x83, 0xC4, 0x28, 0xC3)                         -- return its result
-end)
-setLong(hwnd, -4, ffi.cast(intptr, proc))
-return ask
+local w = ffi.new("uint16_t[600]")
+if ffi.C.MultiByteToWideChar(65001, 0, FILE, -1, w, 600) == 0 then return "a path that is too long" end
+local m = ffi.C.LoadLibraryW(w)
+if m == nil then return "Windows doesn't load the DLL (" .. tonumber(ffi.C.GetLastError()) .. ")" end
+local start = ffi.C.GetProcAddress(m, "kf_start")
+if start == nil then return "not our DLL" end
+return ffi.string(ffi.cast("const char*(*)(const char*)", start)(CLASS))
 """
-INSIDE_NAME = "KeyframesPlus.Inside.%08x" % (zlib.crc32(INSIDE_JOB.encode("utf-8")) & 0xffffffff)
+INSIDE_DLL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kfview.dll")
 INSIDE_MARK = os.path.join(DATA_DIR, "inside.txt")
 
 
-_inside = {"check": None}      # when to look if Resolve is still fine and the mark can go; 0 = no mark, None = not looked yet
+def inside_name():
+    """the name of its window and of the memory it shares with the panel: one per version of the DLL"""
+    if not _inside["name"]:
+        with open(INSIDE_DLL, "rb") as fh:
+            _inside["name"] = "KeyframesPlus.View.%08x" % (zlib.crc32(fh.read()) & 0xffffffff)
+    return _inside["name"]
+
+
+def inside_say(msg, w=0, wait=True):
+    """a word to the DLL in Resolve: its answer, or None if it isn't there, Resolve is busy or nobody waits"""
+    import ctypes
+    from ctypes import wintypes
+    u, r = ctypes.windll.user32, ctypes.c_size_t()
+    u.FindWindowExW.restype = wintypes.HWND
+    try:
+        name = inside_name()
+    except OSError:      # the DLL's file is gone: the panel floats then
+        return None
+    h = u.FindWindowExW(wintypes.HWND(-3), None, name, None)      # HWND_MESSAGE
+    if h and not wait:
+        u.SendNotifyMessageW(wintypes.HWND(h), msg, w, 0)      # in order with the others, a posted one could come late
+    if not h or not wait or not u.SendMessageTimeoutW(wintypes.HWND(h), msg, w, 0, 2, 1000, ctypes.byref(r)):
+        return None
+    return r.value
+
+
+def inside_file():
+    name = inside_name()
+    f = os.path.join(DATA_DIR, name.rsplit(".", 1)[-1] + ".kfview.dll")
+    for n in os.listdir(DATA_DIR):      # earlier versions, unless a Resolve still has one
+        if n.endswith(".kfview.dll") and os.path.join(DATA_DIR, n) != f:
+            try:
+                os.remove(os.path.join(DATA_DIR, n))
+            except OSError:
+                pass
+    with open(INSIDE_DLL, "rb") as fh:
+        data = fh.read()
+    try:
+        with open(f, "rb") as fh:
+            if fh.read() == data:
+                return f
+    except OSError:
+        pass
+    with open(f, "wb") as fh:
+        fh.write(data)
+    return f
+
+
+def mark_set(path, mark, lost):
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("%s %d %s" % (mark, lost, _win.get("pid")))
+
+
+def mark_mine(path):
+    """was the mark left by this same Resolve? Then it goes on, whichever worker put something in"""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read().rsplit(" ", 1)[-1] == str(_win.get("pid"))
+    except OSError:
+        return False
+
+
+def mark_lost(path, mark):
+    """how many Resolves in a row ended while the mark was there. One can be chance: it was closed in that same second"""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            was, n, pid = fh.read().rsplit(" ", 2)
+        return 0 if was != mark else int(n) + (pid != str(_win.get("pid")))
+    except (OSError, ValueError):
+        return 0
+
+
+_inside = {"name": "", "check": None, "n": 0}      # check: when to look if Resolve is still fine and the mark can go; 0 = no mark, None = not looked yet
 
 
 def inside_install(c, h):
@@ -3615,20 +2949,13 @@ def inside_install(c, h):
     v = resolve_version()
     if not v:
         return "no version"
-    mark, me = v + " " + INSIDE_NAME, str(_win.get("pid"))
-    try:
-        with open(INSIDE_MARK, encoding="utf-8") as fh:
-            was = fh.read().rsplit(" ", 1)
-        if was[0] == mark and was[1] != me:      # the same process is still there: it survived
-            return "Resolve %s did not survive it last time" % v
-    except (FileNotFoundError, IndexError):
-        pass
-    if int(h) >> 31:              # Windows' numbers for windows are 32 bits with a sign: no room for that in Lua's
-        return "the number of Resolve's window is too big"
+    mark = v + " " + inside_name()
+    lost = mark_lost(INSIDE_MARK, mark)
+    if lost > 1:
+        return "Resolve %s did not survive it last time" % v
     if not button_idle(h):
         return "busy"
-    with open(INSIDE_MARK, "w", encoding="utf-8") as fh:
-        fh.write(mark + " " + me)
+    mark_set(INSIDE_MARK, mark, lost)
     try:
         tok = inside_send(c, h)
     except Hold:                  # nothing was sent
@@ -3650,11 +2977,7 @@ def inside_install(c, h):
 def inside_tick(h):
     """called with every dock answer: the mark goes as soon as Resolve is seen to go on"""
     if _inside["check"] is None:      # one that an earlier worker left behind, with this same Resolve still there
-        try:
-            with open(INSIDE_MARK, encoding="utf-8") as fh:
-                _inside["check"] = now() + 0.3 if fh.read().rsplit(" ", 1)[-1] == str(_win.get("pid")) else 0.0
-        except OSError:
-            _inside["check"] = 0.0
+        _inside["check"] = now() + 0.3 if mark_mine(INSIDE_MARK) else 0.0
     if _inside["check"] and now() > _inside["check"] and button_idle(h or 0):
         _inside["check"] = 0.0
         try:
@@ -3664,7 +2987,9 @@ def inside_tick(h):
 
 
 def inside_send(c, h):
-    return lua_inside(c, "inside", "local HWND = %d\nlocal NAME = %r\nlocal JOB = [==[%s]==]\n" % (int(h), INSIDE_NAME, INSIDE_JOB) + HAND_LUA)
+    job = "local FILE, CLASS = [=[%s]=], [=[%s]=]\n%s" % (inside_file(), inside_name(), INSIDE_JOB)
+    _inside["n"] += 1      # another message each time: that of the last try may still be on its way (see TRY)
+    return lua_inside(c, "inside", "local HWND, TRY = %d, 'Inside%d'\nlocal JOB = [==[%s]==]\n" % (int(h), _inside["n"], job) + HAND_LUA)
 
 
 # ---------------- the switch between Spline and Keyframes+ ----------------
@@ -3673,8 +2998,8 @@ def inside_send(c, h):
 # only put in: once per worker, when the Fusion page is showing and nobody is dragging anything. It ends by itself when the
 # panel is gone for a while.
 # - It compares everything it needs from Fusion first. If something differs, there is no icon, here and in the panel.
-# - SWITCH_MARK exists while it is being put in. Found by another Resolve process, that one did not survive it: this Resolve
-#   version is left alone until the panel's next version.
+# - SWITCH_MARK exists while it is being put in. Found by another Resolve process, that one ended meanwhile. After two in a row
+#   this Resolve version is left alone until the panel's next version.
 SWITCH_DIR = os.path.dirname(os.path.abspath(__file__))
 SWITCH_MARK = os.path.join(DATA_DIR, "view-switch.txt")
 SWITCH_CLASS = "KeyframesPlus.ViewSwitch"
@@ -3725,8 +3050,8 @@ def switch_tick(c, r):
                 return
             name, job = switch_job()
             h, was = switch_window()
-            if h and was == name:
-                b["state"] = "done"
+            if h and was == name:         # with a mark that an earlier worker left behind?
+                b.update(state="check" if mark_mine(SWITCH_MARK) else "done", t=t)
                 return
             if h:                         # one of another version (after an update): it goes first
                 b["old"] += 1
@@ -3740,21 +3065,15 @@ def switch_tick(c, r):
             if not button_idle(r["rh"]):
                 b["since"] = None
                 return
-            b["state"] = "done"           # whatever happens below: only this one try
             v = resolve_version()
+            b["state"] = "done"           # whatever happens below: only this one try
             if not v or int(r["rh"]) >> 31:
                 return
-            mark, me = v + " " + name, str(_win.get("pid"))
-            try:
-                with open(SWITCH_MARK, encoding="utf-8") as fh:
-                    old = fh.read().rsplit(" ", 1)
-                if old[0] == mark and old[-1] != me:
-                    log.info("view switch: left out, Resolve %s did not survive it last time", v)
-                    return
-            except FileNotFoundError:
-                pass
-            with open(SWITCH_MARK, "w", encoding="utf-8") as fh:
-                fh.write(mark + " " + me)
+            lost = mark_lost(SWITCH_MARK, v + " " + name)
+            if lost > 1:
+                log.info("view switch: left out, Resolve %s did not survive it last time", v)
+                return
+            mark_set(SWITCH_MARK, v + " " + name, lost)
             try:
                 b["tok"] = lua_inside(c, "switch", "local HWND = %d\nlocal NAME = 'KeyframesPlus.Switch'\nlocal JOB = [==[%s]==]\n" % (int(r["rh"]), job) + HAND_LUA)
             except Hold:                  # Resolve is busy, nothing was sent: later
@@ -3874,6 +3193,78 @@ end
 """
 
 
+# The tools of the rows and keys selected in the panel are selected in Fusion too (its Spline view may show the selected tools
+# only). Tools are added the way Ctrl+click in the Nodes view does it: the active tool stays, there is no undo step. One that the
+# panel added goes out again when none of its rows or keys is selected any more, one that was selected in Fusion never does. As
+# soon as the selection is another one than the panel left behind, or a tool of its own is the active one, someone chose in
+# Fusion: that stays. New tools come in before the others go, so the selection is never empty in between.
+# click: the tool whose row was clicked. If it was selected before, it becomes the active one. Fusion keeps the selection then;
+# a tool outside of it would become the only selected one
+PICK_LUA = r"""
+local want, mine, was, click = %s, %s, %s, %s
+local function info(t) return t:GetAttrs() or {} end
+local sel, wanted, same = {}, {}, true
+for _, t in pairs(comp:GetToolList(true) or {}) do
+  local n = info(t).TOOLS_Name
+  if n then sel[n] = t if not was[n] then same = false end end
+end
+for n in pairs(was) do if not sel[n] then same = false end end
+if not same then mine = {} end
+local a = comp.ActiveTool
+local an = a and info(a).TOOLS_Name
+if an then mine[an] = nil end
+local clicked = click and sel[click]
+local frame = comp.CurrentFrame
+local flow = frame and frame.FlowView
+if flow and want then
+  for _, n in ipairs(want) do
+    wanted[n] = true
+    local t = not sel[n] and comp:FindTool(n)
+    if t then
+      flow:Select(t, true)
+      if info(t).TOOLB_Selected then sel[n] = t mine[n] = true end
+    end
+  end
+  for n in pairs(mine) do
+    if not wanted[n] then
+      if sel[n] then flow:Select(sel[n], false) sel[n] = nil end
+      mine[n] = nil
+    end
+  end
+end
+if clicked then comp:SetActiveTool(clicked) mine[click] = nil end
+for n in pairs(sel) do out[#out + 1] = (mine[n] and "M" or "S") .. "\t" .. esc(n) end
+"""
+
+
+def pick_script(want, mine, was, click):
+    names = lambda ns: "{" + ",".join("[%s]=true" % json.dumps(n) for n in sorted(ns)) + "}"
+    return PICK_LUA % ("nil" if want is None else "{" + ",".join(json.dumps(n) for n in want) + "}", names(mine), names(was),
+                       json.dumps(click) if click else "nil")
+
+
+def pick_tick(c, t, res):
+    # by the ticks, in a pass of its own: a drag that starts meanwhile doesn't wait for it
+    if S.pick_wait is not None:
+        lines = lua_collect("pick", S.pick_wait[0])
+        if lines is None and t - S.pick_wait[1] < 5.0:
+            return
+        S.pick_wait = None
+        S.mine, S.pick_sel = set(), set()
+        if lines is not None:
+            for p in (ln.split("\t") for ln in lines):
+                if len(p) == 2:
+                    S.pick_sel.add(p[1])
+                    if p[0] == "M":
+                        S.mine.add(p[1])
+            S.sel_wait = None      # it may have read the selection before this
+            apply_sel(S.pick_sel, res)
+    if S.pick is not None:
+        want, click = S.pick
+        S.pick_wait = (lua_request(c, "pick", pick_script(want, S.mine, S.pick_sel, click)), t)
+        S.pick = None
+
+
 def apply_sel(sel, res):
     sel = sorted(sel)   # both ways of reading it give the same list, so switching between them is no change
     if sel != S.sel:
@@ -3919,13 +3310,36 @@ def meta_apply(c, lines, t, res):
         S.meta_send = False      # only now: a dialog can end this pass before (Hold)
 
 
+def still_reading(m, t):
+    # until everything has come once (or 10 s have passed). Meanwhile the panel asks every few ms, so that one pass follows the
+    # other: that only costs a look at the files they write, see tick
+    if S.reading:
+        S.reading = t - S.t_read < 10.0 and (S.scan is not None or S.scan_wait is not None or S.par is None or S.kids_wait is not None or S.meta_send
+                                            or any(n not in S.sent or n not in S.flags for n in S.splines)
+                                            or bool(m.get("timeline") or m.get("search")) and (S.tl_run is not None or S.tl_now))
+    return S.reading
+
+
+def answered():
+    jobs = [("sel", S.sel_wait), ("scan", S.scan_wait), ("keys", S.keys_wait), ("meta", S.meta_wait), ("tl", S.tl_wait), ("kids", S.kids_wait)]
+    return S.flags_wait is not None and os.path.exists(FLAGS_FILE) or any(w is not None and os.path.exists(lua_file(j)) for j, w in jobs)
+
+
 def tick(m, res):
     t = now()
+    if m.get("page") != S.page:      # the page has started anew (undocked, docked again, crashed): it gets everything
+        same = S.comp, S.comp_name, S.comp_tag, S.comp_key, S.mine, S.pick_sel
+        reset()
+        S.page = m.get("page")
+        S.comp, S.comp_name, S.comp_tag, S.comp_key, S.mine, S.pick_sel = same      # it is the same comp, there is nothing to wait for as after a change
+    if S.reading and S.comp is not None and not S.force and t - S.t_comp < 0.1 and not m.get("tlNow") and not answered():
+        res.update(comp=S.comp_name, idle=False, due=True, reading=True)
+        return
     # Nobody did anything in Resolve or the panel for a moment (main.js watches the mouse and keyboard), or the panel is
     # not on screen: nothing changes by itself, so only look now and then. News from Fusion (a script, a control
     # surface) ends that at once.
     idle = bool(m.get("idle") or m.get("hidden")) and not (S.force or S.playing or m.get("tlNow") or m.get("busy")) \
-        and (m.get("hidden") or t - S.t_change > 1.0)
+        and (m.get("hidden") or t - S.t_change > 1.0) and not S.reading
     res["idle"] = idle
     slow = idle and t - S.t_idle > 2.0      # the slow looks all happen in the same tick, once every two seconds
     if slow:
@@ -3933,7 +3347,7 @@ def tick(m, res):
     # while Fusion plays every call into it waits for its busy thread (5-50 ms): the comp and its name can't change
     # without playback stopping, so check them once a second then, and keep the tick to the calls the playhead needs
     gate(resolve_window())
-    if (S.playing or idle) and S.comp is not None and t - S.t_comp < 1.0:
+    if (S.playing or idle or S.reading and not S.force) and S.comp is not None and t - S.t_comp < (0.1 if S.reading else 1.0):
         c = S.comp
     else:
         c = get_comp()
@@ -3957,6 +3371,7 @@ def tick(m, res):
         res["playing"] = S.playing
     except Exception:
         pass
+    pick_tick(c, t, res)
     # Fusion's selection, by one Lua pass inside Fusion that a later tick picks up. Read from here it cost a round trip
     # per selected tool (200 selected = 100-200 ms, longer while Fusion plays), which starved the playhead, and the
     # tool table GetToolList hands to Python is never freed (see KEYS_LUA).
@@ -3966,16 +3381,14 @@ def tick(m, res):
             S.sel_wait = None
             if lines is not None:
                 apply_sel([n for n in lines if n], res)
-    if S.sel_wait is None and (slow if idle else S.force or t - S.t_sel > (0.25 if S.playing else 0.1)):
+                if S.pick_wait is None and set(S.sel) != S.pick_sel:
+                    S.mine = set()      # selected in Fusion since: nothing in there is the panel's any more
+    if S.sel_wait is None and (slow if idle else S.force or t - S.t_sel > (0.25 if S.playing or S.reading else 0.1)):
         S.t_sel = t
         try:
             S.sel_wait = (lua_request(c, "sel", SEL_LUA), t)
         except Exception:
             pass
-    # undo / redo in Fusion itself (the panel's own is handled right away)
-    if S.trims and not S.playing and t - S.t_trims > (1.0 if idle else 0.25):
-        S.t_trims = t
-        trim_sync(c)
     # structure: Lua passes, each requested now and picked up by a later tick (never blocks the tick)
     if S.force:
         S.meta_send = True
@@ -3986,10 +3399,14 @@ def tick(m, res):
         par_apply()
         if S.par is not None or not group_names():      # a comp's first list waits for its groups, or it would jump
             res["struct"] = S.tools
-        S.t_tl = 0.0             # the bars of new tools right away
+        # the bars of new tools right away, unless this is a new comp's first list and they have just been read with it
+        if not (S.reading and (S.tl_run is not None or set(x["name"] for x in S.tools) <= set(e["name"] for e in S.tl))):
+            S.t_tl = 0.0
         fresh = [n for n in S.splines if n not in S.sent]
         if fresh:
             refresh_keys(fresh, res)
+    if S.back:
+        path_repair(c, m)
     # tool counts (a change starts a rescan), frame range and markers: one Lua pass every half second
     if S.meta_wait is not None:
         lines = lua_collect("meta", S.meta_wait[0])
@@ -3997,7 +3414,8 @@ def tick(m, res):
             S.meta_wait = None
             if lines is not None:
                 meta_apply(c, lines, t, res)
-    if S.meta_wait is None and (slow if idle and S.count_sig is not None else S.force or t - S.t_struct > 0.5):
+    if S.meta_wait is None and not (S.reading and S.scan_wait is not None and not S.force) \
+            and (slow if idle and S.count_sig is not None else S.force or t - S.t_struct > 0.5):
         S.t_struct = t
         try:
             S.meta_wait = (lua_request(c, "meta", LUA_G + META_LUA), t)
@@ -4006,6 +3424,15 @@ def tick(m, res):
     visible = [n for n in (m.get("visible") or []) if n in S.splines]
     if S.force:
         refresh_keys(list(S.splines), res, force=True)
+    elif S.reading and not S.playing:
+        # nothing is read twice before everything has been read once
+        if t - S.t_keys > 0.12:
+            S.t_keys = t
+            asked = set(S.keys_wait[1]) if S.keys_wait else ()
+            refresh_keys([n for n in S.splines if n not in S.sent and n not in asked], res)
+        if t - S.t_seen > 0.4:      # but what is on screen can change meanwhile
+            S.t_seen = t
+            refresh_keys([n for n in visible if n in S.sent], res)
     elif S.playing:
         # playing doesn't change keys, and each curve read waits for Fusion's busy thread: two curves per tick at most
         # (all of them in one tick held the playhead up to ~170 ms), the visible ones first
@@ -4020,7 +3447,7 @@ def tick(m, res):
         # visible curves: ~8 reads a second, fewer when a read takes long (at most ~1/8 of Fusion's time)
         S.t_keys = t
         refresh_keys(visible, res)
-    if not S.force and not S.playing:
+    if not S.force and not S.playing and not S.reading:
         # the rest round-robin, a few per tick; when things go quiet one more full round, then only now and then
         seen = set(visible)
         others = [n for n in sorted(S.splines) if n not in seen]
@@ -4055,6 +3482,7 @@ def tick(m, res):
     # an answer from Fusion is still due: the panel looks again right away instead of at the next slow check
     res["due"] = any(x is not None for x in (S.sel_wait, S.scan_wait, S.keys_wait, S.meta_wait, S.tl_wait, S.flags_wait, S.warm_wait, S.spare_wait, S.kids_wait)) \
         or bool(S.keys_want or S.flags_pending)
+    res["reading"] = still_reading(m, t)
 
 
 def apply_trim(c, m):
@@ -4083,111 +3511,54 @@ def kids_of(c, name):
     return out
 
 
-# Trims and Fusion's undo. Fusion records nothing for a trim: undo passes over it and takes back the edit before it, and
-# Resolve does not store it when saving. So a commit also changes a marker, which Fusion does record: the number of
-# spaces at the end of a tool's End Render Script (blank, so it does nothing). When undo or redo changes the marker,
-# from the panel or from Fusion itself, trim_sync puts the trims of that step back.
-MARK = "EndRenderScript"
-MARK_MAX = 16
-
-
+# Trims and Fusion's undo. A script that trims a tool leaves nothing in Fusion's undo list, and Resolve does not store it
+# when saving. When a tool gets a name, Fusion first puts the whole tool into the undo list, its trim included, as for a
+# trim in its own Keyframes view. So before a trim the tool gets the name it has, with a space at the end: Fusion takes the
+# space off, and the name stays as it was. From then on undo and redo are Fusion's own.
 def region(t):
     return [float(t.GetAttrs(k)[1]) for k in ("TOOLNT_EnabledRegion_Start", "TOOLNT_EnabledRegion_End")]
 
 
-def mark_of(t):
-    v = t.GetInput(MARK) if t is not None else None
-    return v if isinstance(v, str) else None
+def record_tool(t):
+    name = attr(t, "TOOLS_Name")
+    t.SetAttrs({"TOOLS_Name": name + " "})
+    if attr(t, "TOOLS_Name") != name:
+        t.SetAttrs({"TOOLS_Name": name})
 
 
-def step_tool(c, step, n):
-    # by object, so a rename (or its undo) in between doesn't matter; by name when the tool was deleted and brought back
-    t = step["tools"].get(n)
-    return t if t is not None and attr(t, "TOOLS_Name") else c.FindTool(n)
-
-
-def step_regions(c, step, which):
-    for n, r in step[which].items():
-        t = step_tool(c, step, n)
-        if t is not None:
-            t.SetAttrs({"TOOLNT_EnabledRegion_Start": {1: r[0]}, "TOOLNT_EnabledRegion_End": {1: r[1]}})
-
-
-def trim_step(c, trims):
-    # Changes the marker for a commit's trims; returns what trim_done needs. It has to come before the trims: an input
-    # write right after a trim can be ignored by Resolve, which then stores nothing of that comp any more until the
-    # project is opened again (random, seen in Resolve 21.1.1). Generator extents are inputs, Fusion records those.
-    step = {"mark": None, "tools": {}, "old": {}, "new": {}}
+def record_trims(c, trims):
+    # Returns the trims as they were. The extents of a generator are inputs, Fusion records those by itself.
+    # The input write (it changes nothing) has to come before the trims: one right after a trim can be ignored by Resolve,
+    # which then stores nothing of that comp any more until the project is opened again (random, seen in Resolve 21.1.1).
+    old = {}
     for tr in trims:
         t = None if tr.get("gen") else c.FindTool(tr["tool"])
-        if t is not None:
-            step["tools"][tr["tool"]] = t
-            step["old"][tr["tool"]] = region(t)
-    for n, t in step["tools"].items():
-        v = mark_of(t)
-        if v is None:
+        if t is None:
             continue
-        base = v.rstrip(" ")
-        new = base + " " * ((len(v) - len(base)) % MARK_MAX + 1)
-        t.SetInput(MARK, new)
-        if mark_of(t) == new:
-            step.update(mark=n, before=v, after=new)
-            break
-    return step
+        if not old:
+            t.SetInput("Comments", t.GetInput("Comments") or "")
+        record_tool(t)
+        old[tr["tool"]] = region(t)
+    return old
 
 
-def trim_done(c, step):
-    if step["mark"] is None:
-        return
-    step["new"] = dict((n, region(t)) for n, t in step["tools"].items())
-    h = S.trims.setdefault(S.comp_name, {"log": [], "pos": 0})
-    del h["log"][h["pos"]:]
-    h["log"].append(step)
-    del h["log"][:-200]
-    h["pos"] = len(h["log"])
+def note_trims(trims):
+    d = S.trimmed.setdefault(S.comp_name, {})
+    for tr in trims:
+        d.pop(tr["tool"], None)
+        d[tr["tool"]] = bool(tr.get("gen"))
+    for n in list(d)[:-60]:
+        del d[n]
 
 
-def trim_sync(c):
-    # Which logged steps did undo / redo pass? Steps are undone last first, so the marker of the next step each way
-    # tells. If it moved on by several steps at once, the steps of other tools in between were passed too.
-    h = S.trims.get(S.comp_name)
-    if not h or not h["log"]:
-        return
-    log = h["log"]
-
-    def look(step):
-        t = step_tool(c, step, step["mark"])
-        return mark_of(t), attr(t, "TOOLS_Name") if t is not None else None
-
-    def same(step, name):
-        return look(step)[1] == name
-    changed = False
-    while h["pos"] > 0:
-        top = log[h["pos"] - 1]
-        v, name = look(top)
-        if v is None or v == top["after"]:
-            break
-        k = next((i for i in range(h["pos"] - 1, -1, -1) if log[i]["before"] == v and same(log[i], name)), None)
-        if k is None:
-            break
-        for st in reversed(log[k:h["pos"]]):
-            step_regions(c, st, "old")
-        h["pos"] = k
-        changed = True
-    while not changed and h["pos"] < len(log):
-        nxt = log[h["pos"]]
-        v, name = look(nxt)
-        if v is None or v == nxt["before"]:
-            break
-        k = next((i for i in range(len(log) - 1, h["pos"] - 1, -1) if log[i]["after"] == v and same(log[i], name)), None)
-        if k is None:
-            break
-        for st in log[h["pos"]:k + 1]:
-            step_regions(c, st, "new")
-        h["pos"] = k + 1
-        changed = True
-    if changed:
-        S.tl_sig = None
+def trimmed_bars(c):
+    # after an undo or redo: where the bars trimmed lately are now, {tool: [start, end]}, with True for a generator
+    bars = {}
+    for n, gen in S.trimmed.get(S.comp_name, {}).items():
+        t = c.FindTool(n)
+        if t is not None:
+            bars[n] = [float(t.GetInput("GlobalIn")), float(t.GetInput("GlobalOut")), True] if gen else region(t)
+    return bars
 
 
 def set_trims(c, writes):
@@ -4346,6 +3717,7 @@ def rebuild_spline(c, sp, name, final):
                 pass
     if not targets:
         raise RuntimeError("curve %s is not connected" % name)
+    S.cut[name] = sorted(str(iid) for _, iid in targets)
     for tool_, iid in targets:
         tool_.ConnectInput(iid, None)
     sp.Delete()
@@ -4374,10 +3746,11 @@ def rebuild_spline(c, sp, name, final):
     return nsp
 
 
-def commit_spline(c, it):
+def commit_spline(c, it, read):
     # it: {s, orig: [[uid, t, v, lt, lv, rt, rv, flags]...], final: [[uid|None, t, ...]...]}
-    # looked up again: an undo or redo just before can have replaced the curve by another one of the same name
-    sp = c.FindTool(it["s"])
+    # read: the curves this commit has just looked up, with their keys. Never an older object: an undo or redo just before can
+    # have replaced the curve by another one of the same name
+    sp, kf = read.get(it["s"]) or (c.FindTool(it["s"]), None)
     if sp is None:
         raise RuntimeError("spline %s not found" % it["s"])
     S.splines[it["s"]] = sp
@@ -4397,19 +3770,27 @@ def commit_spline(c, it):
         # only moves / adds / value changes: fine-grained and undoable.
         # Moves go onto free frames only; swaps use a temporary frame.
         pend = [[orig[uid][1], fk[1]] for uid, fk in fmap.items() if uid in orig and abs(orig[uid][1] - fk[1]) > 1e-9]
-        guard = 0
+        # occ: the frames that have a key. Read again only when a move goes to a frame that another one should have left
+        guard, occ, left = 0, sorted(kf) if kf is not None else None, []
+        near = lambda t, ts: any(abs(x - t) < EPS for x in ts)
         while pend and guard < 1000:
             guard += 1
-            occ = cur_times(sp)
-            done = False
-            for p in pend:
-                if not any(abs(x - p[1]) < EPS for x in occ):
-                    move_key(sp, p[0], p[1]); pend.remove(p); done = True
-                    break
-            if not done:
+            if occ is None:
+                occ, left = cur_times(sp), []
+            p = next((x for x in pend if not near(x[1], occ)), None)
+            if p is not None and near(p[1], left):
+                occ = None
+                guard -= 1
+                continue
+            to = p[1] if p is not None else max(occ + [x[1] for x in pend]) + 1000.0 + guard
+            if p is None:
                 p = pend[0]
-                tmp = max(occ + [x[1] for x in pend]) + 1000.0 + guard
-                move_key(sp, p[0], tmp); p[0] = tmp
+            move_key(sp, p[0], to)
+            occ = [x for x in occ if abs(x - p[0]) >= EPS] + [to]
+            left.append(p[0])
+            p[0] = to
+            if to == p[1]:
+                pend.remove(p)
         # Fusion quirk: writing a key that already exists makes Fusion recalculate the facing handles of its
         # neighbours from an internal direction, so handle writes on existing keys undo each other. Keys created
         # fresh (new keys, or a rebuilt curve) are fine. So: if an existing key needs other handles than Fusion
@@ -4666,6 +4047,16 @@ end
 """
 
 
+def lua_paste(c, job, body):
+    # Fusion gives what a script pastes to the view that has the keyboard, and its Keyframes view asks for a curve to paste to
+    lent = inside_say(0x8016, 1)
+    try:
+        return lua_wait(c, job, body, timeout=10.0)
+    finally:
+        if lent or lent is None:      # None: it may still be on its way to a busy Resolve
+            inside_say(0x8016, 0, wait=lent is not None)
+
+
 def path_swap(c, real, drop, types, points=()):
     # drop: key times to delete; types: [(time, ["Linear", ...])] key types to set; points: times of Position keys
     # whose points leave the path (also in drop). See the note above PSWAP_LUA.
@@ -4674,7 +4065,7 @@ def path_swap(c, real, drop, types, points=()):
     body = PSWAP_LUA % (json.dumps(real), ", ".join(lit(t) for t in drop),
                         ", ".join("{%s, {%s}}" % (lit(t), ", ".join(json.dumps(f) for f in fl)) for t, fl in types),
                         ", ".join(lit(t) for t in points))
-    lines = lua_wait(c, "pswap", LUA_G + body, timeout=10.0)
+    lines = lua_paste(c, "pswap", LUA_G + body)
     if lines is None:
         raise RuntimeError("Fusion did not answer (changing %s)" % real)
     got = [ln.split("\t", 1)[1] for ln in lines if ln.startswith("N\t")]
@@ -4817,7 +4208,7 @@ def path_apply(c, real, want):
 
 def path_driven(c, real):
     # the controls the Path drives (e.g. Transform1.Center): keying one of them adds a point and a locked key
-    sp = S.splines.get(real) or c.FindTool(real)
+    sp = c.FindTool(real)      # looked up again: right after an edit the known one may be the curve from before it
     out_ = []
     for inp in connected_inputs(sp):
         try:
@@ -4966,6 +4357,341 @@ def path_commit(c, real, its):
         S.flags_pending.add(n)
 
 
+def path_places(c, real, times):
+    # where a path's Position keys sit, for a copy of them, and the control they belong to
+    driven = path_driven(c, real)
+    if not driven:
+        return {}
+    tool, iid = driven[0]
+    pos = []
+    for t in times:
+        p = tool.GetInput(iid, float(t))
+        pos.append([p[1], p[2]] if isinstance(p, dict) and p.get(1) is not None and p.get(2) is not None else None)
+    return {"oid": iid, "pos": pos}
+
+
+def path_paste(c, w):
+    # pasted Position keys: the driven control is keyed at their places. w: {"s": the path's curve} or {"tool", "oid"},
+    # "keys": [t, x, y, [key type], lt, lf, rt, rf]. lf, rf: the handle's height as a share of the step to the next key, because
+    # the values of these keys (how far along the path) follow from the points. A control without a path gets one.
+    # False: this control can't take a position. Everything is checked before the first change.
+    keys = sorted(w["keys"], key=lambda k: float(k[0]))
+    real, new = real_of(w["s"]) if w.get("s") else None, False
+    real = S.renamed.get(real, real)      # its free keys were pasted just before
+    if real is None:
+        tool, iid = c.FindTool(w["tool"]), w["oid"]
+        inp = getattr(tool, iid, None) if tool is not None else None
+        if inp is None or attr(inp, "INPS_DataType") != "Point" or inp.GetExpression():
+            return False
+        o = inp.GetConnectedOutput()
+        if o is None:
+            new = True
+        else:
+            path = o.GetTool()
+            sp = attr(path, "TOOLS_RegID") in PATH_IDS and path.Displacement.GetConnectedOutput()
+            if not sp:
+                return False
+            real = attr(sp.GetTool(), "TOOLS_Name")
+    if real is not None:
+        driven = path_driven(c, real)
+        if not driven:
+            raise RuntimeError("the control this path drives was not found")
+        tool, iid = driven[0]
+        cur = path_read(c, real)
+        if any(not k["xy"] and abs(k["t"] - float(w_[0])) < EPS for k in cur for w_ in keys):
+            raise RuntimeError("A Displacement key sits where a Position key should go: move or delete it first")
+    S.pasted.append((tool, iid, path_state(tool, iid)))
+    if new:
+        real = path_new(c, attr(tool, "TOOLS_Name"), iid, keys)
+    for k in keys if not new else []:
+        tool.SetInput(iid, {1: float(k[1]), 2: float(k[2])}, float(k[0]))
+    # ease: a new key is Linear, like Fusion makes it. The others get their handles back (on a pasted path too: there Fusion
+    # straightens the ones that face a Linear key)
+    sp, cur, d, types = c.FindTool(real), path_read(c, real), {}, []
+    for k in keys:
+        i = next((i for i, x in enumerate(cur) if x["xy"] and abs(x["t"] - float(k[0])) < EPS), None)
+        if i is None:
+            raise RuntimeError("Fusion did not take the Position key at frame %g" % float(k[0]))
+        if "Linear" in k[3]:
+            continue
+        if k[3]:
+            if not new:
+                types.append((cur[i]["t"], list(k[3])))
+            continue
+        h, e = cur[i], {1: cur[i]["v"]}
+        if k[4] is not None and i > 0:
+            lt = max(float(k[4]), cur[i - 1]["t"] - h["t"])
+            e["LH"] = {1: lt, 2: float(k[5] or 0.0) * (h["v"] - cur[i - 1]["v"])}
+        if k[6] is not None and i + 1 < len(cur):
+            rt = min(float(k[6]), cur[i + 1]["t"] - h["t"])
+            e["RH"] = {1: rt, 2: float(k[7] or 0.0) * (cur[i + 1]["v"] - h["v"])}
+        if len(e) > 1:
+            d[h["t"]] = e
+    if d:
+        put(sp, d)
+    if new:      # the keys that keep their own handles, the first one too: Fusion's own first point has no Linear flag either
+        kf = sp.GetKeyFrames() or {}
+        S.made[-1][6].update((t, dict((a, b) for a, b in e.items() if a in (1, "LH", "RH"))) for t, e in kf.items()
+                             if any(abs(t - float(k[0])) < EPS and (not k[3] or (k is keys[0] and "Linear" in k[3])) for k in keys))
+    if types:      # Step keys: the type of a locked key only goes in with a copy of the curve
+        sp, real = path_swap(c, real, [], types)
+    for n in (real, real + XY):
+        S.sent.pop(n, None)
+        S.flags_pending.add(n)
+    return True
+
+
+PNEW_LUA = r"""
+local t, iid = comp:FindTool(%s), %s
+local st = bmd.readstring(%s)
+local had, ps, all = {}, {}, {}
+for _, x in pairs(comp:GetToolList(false) or {}) do had[x:GetAttrs().TOOLS_Name] = true end
+if t and st then comp:Paste(st) end
+for _, x in pairs(comp:GetToolList(false) or {}) do
+  local a = x:GetAttrs()
+  if not had[a.TOOLS_Name] then
+    all[#all + 1] = x
+    if a.TOOLS_RegID == "PolyPath" then ps[#ps + 1] = x end
+  end
+end
+if #ps == 2 then
+  -- a path that comes to a control without one gets a key at the playhead, one that replaces a path doesn't. So the same
+  -- path twice: the first takes that key and goes
+  local o = ps[1].Displacement:GetConnectedOutput()
+  local d = o and o:GetTool()
+  t:ConnectInput(iid, ps[1])
+  t:ConnectInput(iid, ps[2])
+  ps[1]:Delete()
+  local ok, nm = pcall(function() return d:GetAttrs().TOOLS_Name end)
+  if ok and nm and comp:FindTool(nm) then d:Delete() end
+  o = ps[2].Displacement:GetConnectedOutput()
+  out[#out + 1] = "N\t" .. o:GetTool():GetAttrs().TOOLS_Name
+else
+  for _, x in ipairs(all) do pcall(function() x:Delete() end) end
+  out[#out + 1] = "X"
+end
+"""
+
+
+def path_new(c, name, iid, keys):
+    # a path with these keys, for a control that has none. It is pasted as Fusion saves one, straight from point to point,
+    # so its keys and key types arrive in one go. A redo of this step sets a key at the playhead, whichever way the path is
+    # made: Fusion connects it anew then, and the key gets the control's value from before the path (measured, Resolve
+    # 21.1.1). redo_step() puts that right. Returns the curve's name
+    n, num_ = len(keys), lambda x: "%.15g" % x
+    t = [float(k[0]) for k in keys]
+    was = c.FindTool(name).GetInput(iid, t[0])      # what a redo would set
+    pts = [(float(k[1]) - 0.5, float(k[2]) - 0.5) for k in keys]      # from the middle of the picture
+    along = [0.0]
+    for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+        along.append(along[-1] + ((bx - ax) ** 2 + (by - ay) ** 2) ** 0.5)
+    v = [x / along[-1] if along[-1] > 0 else i / max(1.0, n - 1.0) for i, x in enumerate(along)]
+    points, kf = [], []
+    for i, k in enumerate(keys):
+        q = {"X": pts[i][0], "Y": pts[i][1]}
+        third = lambda j: ((pts[j][0] - pts[i][0]) / 3, (pts[j][1] - pts[i][1]) / 3)
+        if i:
+            q["LX"], q["LY"] = third(i - 1)
+        if i + 1 < n:
+            q["RX"], q["RY"] = third(i + 1)
+        points.append("{ Linear = true, LockY = true, %s }" % ", ".join("%s = %s" % (a, num_(b)) for a, b in q.items()))
+        own, e, flags = not k[3], [num_(v[i])], ["LockedY = true"]
+        if i:
+            gap, dv = t[i] - t[i - 1], v[i] - v[i - 1]
+            x, y = (min(gap, -float(k[4])), float(k[5] or 0.0) * dv) if own and k[4] is not None else (gap / 3, -dv / 3)
+            e.append("LH = { %s, %s }" % (num_(t[i] - x), num_(v[i] + y)))
+        if i + 1 < n:
+            gap, dv = t[i + 1] - t[i], v[i + 1] - v[i]
+            x, y = (min(gap, float(k[6])), float(k[7] or 0.0) * dv) if own and k[6] is not None else (gap / 3, dv / 3)
+            e.append("RH = { %s, %s }" % (num_(t[i] + x), num_(v[i] + y)))
+        flags += [f + " = true" for f in k[3] if f in ("Linear", "StepIn", "StepOut") and (i or f != "Linear")]      # Fusion's own first point has no Linear
+        kf.append("[%s] = { %s, Flags = { %s } }" % (num_(t[i]), ", ".join(e), ", ".join(flags)))
+    one = """Path%%d = PolyPath { DrawMode = "InsertAndModify", CtrlWZoom = false, Inputs = {
+            Displacement = Input { SourceOp = "Path%%dDisplacement", Source = "Value", },
+            PolyLine = Input { Value = Polyline { Points = { %s } }, } }, },
+        Path%%dDisplacement = BezierSpline { SplineColor = { Red = 255, Green = 0, Blue = 255 }, CtrlWZoom = false, NameSet = true,
+            KeyFrames = { %s } }""" % (", ".join(points), ", ".join(kf))
+    st = "{ Tools = ordered() { %s, %s } }" % (one % (1, 1, 1), one % (2, 2, 2))
+    lines = lua_paste(c, "pnew", PNEW_LUA % (json.dumps(name), json.dumps(iid), json.dumps(st)))
+    got = [ln.split("\t", 1)[1] for ln in lines or [] if ln.startswith("N\t")]
+    if not got:
+        raise RuntimeError("could not make a path for " + iid)
+    S.count_sig = None
+    S.force = True
+    path = attr(getattr(c.FindTool(name), iid).GetConnectedOutput().GetTool(), "TOOLS_Name")
+    # what was undone before this can't be redone any more
+    S.made = [x for x in S.made if x[:3] != (S.comp_name, name, iid) and (x[0] != S.comp_name or pathless(c, x) is False)][-19:] + [(S.comp_name, name, iid, t[0], float(keys[0][1]), float(keys[0][2]), {},
+        [(float(k[0]), float(k[1]), float(k[2])) for k in keys], (was.get(1), was.get(2)) if isinstance(was, dict) else None, got[0], path, S.had.get((name, iid)))]
+    S.gone.discard((S.comp_name, name, iid))
+    return got[0]
+
+
+def pathless(c, made):
+    # a control that got a path from path_new: is it without one again (undone)? None: the tool is gone
+    t = c.FindTool(made[1])
+    inp = getattr(t, made[2], None) if t is not None else None
+    return None if inp is None else inp.GetConnectedOutput() is None
+
+
+def pasted(c, made):
+    # is the path on the control the one of this paste, not one the user made there later? Its name can come again, so most of
+    # the pasted keys have to be there too: all, or more than half still in their place (a later step may have changed some)
+    if pathless(c, made) is not False:
+        return False
+    tool = c.FindTool(made[1])
+    path = getattr(tool, made[2]).GetConnectedOutput().GetTool()
+    o = path.Displacement.GetConnectedOutput() if attr(path, "TOOLS_Name") == made[10] and path.Displacement is not None else None
+    ts = list(o.GetTool().GetKeyFrames() or {}) if o is not None else []
+    there = [k for k in made[7] if any(abs(t - k[0]) < EPS for t in ts)]
+    if len(there) == len(made[7]):
+        return True
+    at = [(k, tool.GetInput(made[2], k[0])) for k in there]
+    return 2 * sum(1 for k, p in at if abs(p[1] - k[1]) < 1e-4 and abs(p[2] - k[2]) < 1e-4) > len(made[7])
+
+
+def redo_step(c):
+    # The step may bring back pasted paths (see path_new), one or, when keys were pasted onto several tools, more. Then the
+    # playhead stands on the first one's first key, so that Fusion's key lands there and not beside the others, and that key
+    # gets its place again
+    away = [x for x in S.made if x[0] == S.comp_name and pathless(c, x)]
+    back = c.CurrentTime
+    if not away:
+        c.Redo(1)
+        return
+    first = away[0][3]      # they are in the order they were made in
+    if first != back:
+        c.CurrentTime = first
+    try:
+        c.Redo(1)
+        here = [x for x in away if pasted(c, x)]
+        S.gone -= set(x[:3] for x in here)
+        for x in here:
+            path_right(c, x, redo_fault(c, x) or ([first] if x[3] == first else []))
+    finally:
+        if first != back:
+            c.CurrentTime = back
+
+
+def paths_back():
+    # A redo in Fusion itself doesn't go through redo_step. So after each read of the structure: which pasted paths left their
+    # control, and which are back? From what was read, nothing is asked for it
+    has = {}
+    for ln in S.scan_s:
+        p = ln.split("\t")
+        if p[0] == "V" and len(p) > 8 and p[8] in PATH_IDS and p[6] == "Displacement":
+            has[(p[1], p[3])] = p[5]
+    for x in list(S.made):
+        if x[0] != S.comp_name:
+            continue
+        path = has.get(x[1:3])
+        if path is None:
+            S.gone.add(x[:3])
+            S.back = [b for b in S.back if b is not x]
+        elif path not in (x[10], x[11]):      # the user made another one there since: the paste can't be redone any more
+            S.made.remove(x)
+            S.gone.discard(x[:3])
+        elif path == x[10] and x[:3] in S.gone:
+            S.gone.discard(x[:3])
+            S.back.append(x)
+    S.had.update(has)
+
+
+def redo_fault(c, made):
+    # Fusion's keys of a redo (see path_new) on this path: not pasted, or no longer in their place, and where the control was
+    # before the path
+    if not made[8] or not pasted(c, made):
+        return []
+    tool, iid, r = c.FindTool(made[1]), made[2], []
+    for t in path_curve(tool, iid).GetKeyFrames() or {}:
+        p, k = tool.GetInput(iid, t), next((k[1:] for k in made[7] if abs(k[0] - t) < EPS), None)
+        if any(abs(p[i + 1] - made[8][i]) > 1e-4 for i in (0, 1)) or (k and all(abs(p[i + 1] - k[i]) < 1e-4 for i in (0, 1))):
+            continue
+        r.append(t)
+    return r
+
+
+def path_curve(tool, iid):
+    return getattr(tool, iid).GetConnectedOutput().GetTool().Displacement.GetConnectedOutput().GetTool()
+
+
+def path_right(c, made, wrong):
+    # Takes Fusion's keys off a pasted path that a redo has just brought back: the one of this redo, and those of earlier ones,
+    # because a redo brings the path back as it was when it was undone. No undo step of its own, and the redo list stays.
+    # DeleteKeyFrames leaves undo as it should be here (measured): the step before it made the whole path
+    tool, iid = c.FindTool(made[1]), made[2]
+    c.StartUndo("Keyframes+ redo")
+    try:
+        sp = path_curve(tool, iid)
+        for t in wrong:
+            k = next((k for k in made[7] if abs(k[0] - t) < EPS), None)
+            if k:
+                tool.SetInput(iid, {1: k[1], 2: k[2]}, k[0])
+            else:
+                sp.DeleteKeyFrames(t)
+        if made[6]:      # Fusion drew the handles beside it anew
+            put(sp, made[6])
+    finally:
+        c.EndUndo(False)
+
+
+def path_repair(c, m):
+    # Puts a pasted path right that a redo in Fusion brought back: undo until it is gone, then redo it our way. So only what
+    # comes with the paste is touched, never a key set later, and steps that changed the path meet it as it was. The steps
+    # after the paste (redone too, or new) are undone with it, as many as a second allows, and done again. Fusion's undo and
+    # redo lists end up as they were. One try each time a path comes back.
+    import ctypes
+    if S.playing or m.get("busy") or any(ctypes.windll.user32.GetAsyncKeyState(k) & 0x8000 for k in (1, 2, 4, 0x11)):
+        return      # later: something may be dragged, or with Ctrl held the next undo or redo is on its way
+    made = S.back[0]
+    try:
+        wrong = any(x is made for x in S.made) and redo_fault(c, made)      # a Hold: the next tick looks again
+    except Exception:
+        log.exception("could not look at a path that came back")
+        wrong = False
+    S.back.pop(0)
+    if not wrong:
+        return
+    mode, n, t0 = (_mode.yields, _mode.edit), 0, now()
+    _mode.yields, _mode.edit = False, True      # nothing comes in between, and it waits for Resolve instead of stopping half-way
+    S.kgen += 1
+    try:
+        while n < 12 and now() - t0 < 1.0 and pathless(c, made) is False:
+            c.Undo(1)
+            n += 1
+        found = pathless(c, made)
+    except Exception:
+        log.exception("could not undo to a path that came back")
+        found = None
+    finally:
+        for _ in range(n):
+            try:
+                redo_step(c)      # not only the first: a later step may be another pasted path
+            except Exception:
+                log.exception("could not redo")
+        _mode.yields, _mode.edit = mode
+        look_again()
+    log.info("a redo in Fusion left a key on a pasted path: %s (%d steps)", "put right" if found else "not reached, left alone", n)
+
+
+def look_again():
+    # after an undo or redo any curve may be another one
+    S.sent = {}
+    S.splines = dict.fromkeys(S.splines)     # the names stay, the objects are looked up again: they may be other curves now
+    S.flags_pending |= set(S.splines)
+    S.count_sig = None
+    S.tl_sig = None
+
+
+def path_state(tool, iid):
+    # a position control as Fusion has it: its path, the path's keys and where they sit
+    o = getattr(tool, iid).GetConnectedOutput()
+    if o is None:
+        return None
+    sp = o.GetTool().Displacement.GetConnectedOutput()
+    kf = (sp.GetTool().GetKeyFrames() or {}) if sp else {}
+    return attr(o.GetTool(), "TOOLS_Name"), sorted((float(t), repr(v), repr(tool.GetInput(iid, float(t)))) for t, v in kf.items())
+
+
 def restore_silently(c, items, trims):
     # bring Fusion back to the state the commit starts from, without an undo entry
     c.StartUndo("Keyframes+ preview")
@@ -4987,9 +4713,16 @@ def restore_silently(c, items, trims):
         c.EndUndo(False)
 
 
-def fingerprint(c, items, trims):
-    # what a commit may change, read back from Fusion: the curves (keys, handles, where they are connected) and the
-    # trims. Compared before and after a failed commit, it tells whether Fusion really changed (then the step is undone)
+def connected_ids(sp):
+    ol = sp.GetOutputList() or {}
+    return sorted(str(i.GetAttrs("INPS_ID")) for k in ol for i in (ol[k].GetConnectedInputs() or {}).values())
+
+
+def fingerprint(c, items, trims, paths, read=None):
+    # what a commit may change, read back from Fusion: the curves (keys, handles) and the trims. Compared before and after a
+    # failed commit, it tells whether Fusion really changed (then the step is undone). Where a curve is connected is asked
+    # here only for paths: the others are taken off their controls in one place, which notes it (S.cut).
+    # read: gets the curves and their keys, the commit goes on with them
     fp = []
     for it in items:
         sp = c.FindTool(real_of(it["s"]))
@@ -4999,11 +4732,12 @@ def fingerprint(c, items, trims):
         try:
             kf = sp.GetKeyFrames() or {}
             keys = sorted((float(t), repr(v)) for t, v in kf.items())
+            if read is not None:
+                read[it["s"]] = (sp, kf)
         except Exception:
             keys = None
         try:
-            ol = sp.GetOutputList() or {}
-            conn = sorted(str(i.GetAttrs("INPS_ID")) for k in ol for i in (ol[k].GetConnectedInputs() or {}).values())
+            conn = connected_ids(sp) if real_of(it["s"]) in paths else None
         except Exception:
             conn = None
         fp.append((it["s"], keys, conn))
@@ -5024,19 +4758,20 @@ def commit(c, m):
     items, trims = m.get("items") or [], m.get("trims") or []
     if m.get("restore"):
         restore_silently(c, items, trims)
+    read, S.cut = {}, {}
+    paths = set(real_of(it["s"]) for it in items if real_of(it["s"]) in S.paths)   # before a commit renames one
     try:
-        before = fingerprint(c, items, trims)
+        before = fingerprint(c, items, trims, paths, read)
     except Exception:
         before = None
     c.StartUndo(m.get("name") or "Keyframes+")
-    step = None
-    S.flags_look = []
+    old = {}
+    S.flags_look, S.pasted, S.unplaced = [], [], []
     try:
-        step = trim_step(c, trims)
+        old = record_trims(c, trims)
         for tr in trims:
             apply_trim(c, tr)
         done = set()
-        paths = set(real_of(it["s"]) for it in items if real_of(it["s"]) in S.paths)   # before a commit renames one
         for it in items:
             r = real_of(it["s"])
             if r in paths:
@@ -5044,29 +4779,35 @@ def commit(c, m):
                     done.add(r)
                     path_commit(c, r, [x for x in items if real_of(x["s"]) == r])
             else:
-                commit_spline(c, it)
+                commit_spline(c, it, read)
         flags_arrived(c, S.flags_look)
+        S.unplaced = [w["label"] for w in m.get("places") or [] if not path_paste(c, w)]
     except Exception as e:
         # a half-done step (e.g. a curve deleted but not re-created) must not stay: close it and undo it
         c.EndUndo(True)
         rolled = False
         # undo only what this step provably changed: if that can't be told, undoing could hit the user's previous step
         try:
-            changed = before is not None and fingerprint(c, items, trims) != before
+            changed = any(path_state(t, i) != was for t, i, was in S.pasted) or (before is not None and fingerprint(c, items, trims, paths) != before)
+            for n, ids in S.cut.items():
+                sp = None if changed else c.FindTool(n)
+                changed = changed or sp is None or connected_ids(sp) != ids
         except Exception:
             changed = False
         if changed:
             try:
                 c.Undo(1)
-                if step:
-                    step_regions(c, step, "old")
+                for n, r in old.items():
+                    t = c.FindTool(n)
+                    if t is not None and region(t) != r:
+                        t.SetAttrs({"TOOLNT_EnabledRegion_Start": {1: r[0]}, "TOOLNT_EnabledRegion_End": {1: r[1]}})
                 rolled = True
             except Exception:
                 pass
         S.sent = {}; S.flags_pending |= set(S.splines); S.count_sig = None; S.tl_sig = None
         raise RuntimeError(str(e) + (" (undone)" if rolled else ""))
     c.EndUndo(True)
-    trim_done(c, step)
+    note_trims(trims)
     S.tl_sig = None
 
 
@@ -5082,6 +4823,7 @@ def handle(m):
         except Hold:      # what was read so far still goes out; the panel keeps showing the rest as it is
             res["hold"] = True
             res["due"] = True
+            res["reading"] = S.reading and S.comp is not None and now() - S.t_read < 10.0
         return res
     if cmd in EDIT_CMDS or cmd in ("undo", "redo", "resync"):
         S.kgen += 1   # a keys pass already asked for may read the curves from before this
@@ -5090,9 +4832,16 @@ def handle(m):
             S.sent.pop(n, None)
             S.flags_pending.add(n)
         return res
+    if cmd == "pick":
+        # clicked just before the comp changed: the new one can have tools of those names too
+        if m.get("comp") == S.comp_name:
+            if m.get("keep"):      # the panel's list is Fusion's selection: that one stays as it is, whoever made it
+                S.mine = set()
+            if m.get("tool") or not m.get("keep"):
+                S.pick = (None if m.get("keep") else m.get("tools") or [], m.get("tool"))
+            S.t_change = now()
+        return res
     # window commands (pure Win32) work without a comp, e.g. on other pages
-    if cmd == "plain":
-        return plain_window(m["hwnd"])
     if cmd == "passkey":
         # a Resolve shortcut pressed while the panel has focus (Ctrl+S, Ctrl/Shift+Space Select Tool, Ctrl+Shift+Space
         # Select Action, Shift+1..9 page switches): give Resolve the
@@ -5132,62 +4881,23 @@ def handle(m):
         u.AttachThreadInput(target, fg_thread, False)
         u.AttachThreadInput(me, fg_thread, False)
         return {"done": bool(ok), "now": u.GetForegroundWindow() == h}
-    if cmd == "winrect":
-        # visible rectangle of our window as Windows draws it (without invisible borders), in DIPs
-        import ctypes
-        from ctypes import wintypes
-        h = wintypes.HWND(int(m["hwnd"]))
-        rc = wintypes.RECT()
-        ok = ctypes.windll.dwmapi.DwmGetWindowAttribute(h, 9, ctypes.byref(rc), ctypes.sizeof(rc)) == 0   # EXTENDED_FRAME_BOUNDS
-        if not ok:
-            ctypes.windll.user32.GetWindowRect(h, ctypes.byref(rc))
-        dpi = 96
-        try:
-            dpi = ctypes.windll.user32.GetDpiForWindow(h) or 96
-        except Exception:
-            pass
-        sc = dpi / 96.0
-        return {"x": rc.left / sc, "y": rc.top / sc, "w": (rc.right - rc.left) / sc, "h": (rc.bottom - rc.top) / sc}
     if cmd == "own":
         return set_owner(m["hwnd"])
     if cmd == "insidename":
-        return {"name": INSIDE_NAME}
-    if cmd == "redrawframe":
-        # Windows paints a classic caption into the frameless panel window when it is activated or deactivated
-        # (WM_NCACTIVATE). The docked window is transparent and covers the display, so that caption stayed visible
-        # over Resolve's title bar. A full redraw of the window paints it away.
-        import ctypes
-        from ctypes import wintypes
-        ctypes.windll.user32.RedrawWindow(wintypes.HWND(int(m["hwnd"])), None, None, 0x0001 | 0x0400 | 0x0080 | 0x0100)
-        return {"done": True}
-    if cmd == "zorder":
-        # keep the panel directly above Resolve's main window: below the Console and Resolve's other floating
-        # windows, like a real part of the main window
-        import ctypes
-        u = ctypes.windll.user32
-        rh = resolve_window()
-        me = int(m["hwnd"])
-        if not rh:
-            return {"done": False}
-        above = u.GetWindow(rh, 3)          # GW_HWNDPREV: the window right above the main window
-        if above and int(above) == me:
-            return {"done": True, "moved": False}
-        u.SetWindowPos(me, above or 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0200)   # NOSIZE|NOMOVE|NOACTIVATE|NOOWNERZORDER
-        return {"done": True, "moved": True}
-    if cmd in EDIT_CMDS:
-        _item["t"] = 0.0   # edits look at the current clip now, not at the 0.5 s cached one
+        return {"name": inside_name()}
     if cmd == "dockwatch":      # the watcher finds the comp itself
-        set_dock_watch(bool(m.get("on")), bool(m.get("wait")))
+        set_dock_watch(bool(m.get("on")))
         return {}
     if cmd == "dock":
         try:
-            gate(resolve_window())
+            h = resolve_window()
+            gate(h)
+            inside_tick(h)      # also without a comp: Resolve may be closed before there is one again
             c = get_comp()
             if c is None:
                 raise RuntimeError("no current comp")
-            r = dock_info(c, m.get("pids"), not m.get("light"))
+            r = dock_info(c, m.get("pids"))
             button_tick(c, r, m.get("accent"))
-            inside_tick(r.get("rh"))
             switch_tick(c, r)
             return r
         except Hold:
@@ -5233,8 +4943,18 @@ def handle(m):
         S.renamed = {}
         commit(c, m)
         if S.renamed:
-            res["renamed"] = dict(S.renamed)
+            names = {}      # a curve can be replaced twice in one step: from its old name to its last
+            for a, b in S.renamed.items():
+                back = [k for k, v in names.items() if v == a]
+                names.update(dict((k, b) for k in back or [a]))
+            res["renamed"] = dict((a, b) for a, b in names.items() if a != b)
+        if S.unplaced:
+            res["unplaced"] = S.unplaced
         return res
+    if cmd == "places":
+        if m.get("comp") != S.comp_name:
+            return {}
+        return path_places(c, real_of(m["s"]), m["times"])
     if cmd == "settrim":
         set_trims(c, m["writes"])
         return res
@@ -5252,7 +4972,7 @@ def handle(m):
         return {"values": out_}
     if cmd == "scales":
         # each control's own slider range (what Fusion's Inspector slider spans): the panel sizes number box
-        # drags from it. One attribute per GetAttrs call: a full attribute table would not be freed (see view_attrs)
+        # drags from it. One attribute per GetAttrs call: a full attribute table would never be freed
         out_ = []
         for it in m.get("items") or []:
             try:
@@ -5297,13 +5017,11 @@ def handle(m):
         if cmd == "undo":
             c.Undo(1)
         else:
-            c.Redo(1)
-        trim_sync(c)
-        S.sent = {}
-        S.splines = dict.fromkeys(S.splines)     # the names stay, the objects are looked up again: they may be other curves now
-        S.flags_pending |= set(S.splines)
-        S.count_sig = None
-        S.tl_sig = None
+            redo_step(c)
+        # the bars that may have moved go back with the answer: reading them all takes some tenths of a second, and a drag
+        # started meanwhile would begin at the old place
+        res["bars"] = trimmed_bars(c)
+        look_again()
         return res
     if cmd == "selectmany":
         names = m.get("tools") or []
@@ -5320,6 +5038,7 @@ def handle(m):
             ok = False
         if tools:
             c.SetActiveTool(tools[-1])
+        S.mine = set()      # asked for, so it stays
         return {"flow": ok}
     if cmd == "rename":
         t = c.FindTool(m["old"])
@@ -5336,24 +5055,19 @@ def handle(m):
         S.tl_sig = None
         S.conn.pop(m["old"], None)
         S.gen.pop(m["old"], None)
+        for names in (S.mine, S.pick_sel):
+            if m["old"] in names:
+                names.remove(m["old"])
+                names.add(new)
         return {"name": new}
-    if cmd == "select":
-        t = c.FindTool(m["tool"])
-        if t is not None:
-            c.SetActiveTool(t)
-        return res
     raise RuntimeError("unknown cmd " + str(cmd))
 
 
 _logged = {}
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    try:
-        m = json.loads(line)
-    except Exception:
-        continue
+while _in["msgs"] or incoming(True):
+    m = _in["msgs"].pop(first_edit() or 0)
+    _mode.yields = m.get("cmd") in ("tick", "dock") and not _in["gave"]
+    _in["gave"] = False
     t0 = now()
     try:
         r = handle(m)
@@ -5375,7 +5089,7 @@ for line in sys.stdin:
             _logged[key] = [now(), 0]
         else:
             nlog[1] += 1
-    _mode.edit = _mode.gone = False
+    _mode.edit = _mode.gone = _mode.yields = _mode.look = False
     r["id"] = m.get("id")
     r["pyms"] = (now() - t0) * 1000.0
     out(r)

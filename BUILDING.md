@@ -1,6 +1,8 @@
 # Building Keyframes+
 
-`plugin/` contains the Workflow Integration: an Electron UI and a Python worker (`kfworker.py`) for Fusion access.
+`plugin/` contains the panel: an Electron UI and a Python worker (`kfworker.py`) for Fusion access.
+`plugin/kfview.dll`, which draws the panel inside Fusion, is built from [native/](native/README.md) with `native/build.sh` (clang and lld).
+
 Building the installer requires Resolve Studio and [Inno Setup 7](https://jrsoftware.org/isinfo.php):
 
 ```bat

@@ -12,13 +12,13 @@ function drawStretch() {
   const r = selRange(); if (!r) return;
   const xa = xOf(r[0]), xb = xOf(r[1]);
   ctx.save(); ctx.beginPath(); ctx.rect(TX(), V.RH, TW(), H - V.RH); ctx.clip();
-  ctx.fillStyle = 'rgba(255,255,255,0.06)'; ctx.fillRect(xa, V.RH, xb - xa, H - V.RH);
+  ctx.fillStyle = C.stretchFill; ctx.fillRect(xa, V.RH, xb - xa, H - V.RH);
   for (const x of [xa, xb]) {
     const xr = Math.round(x);
-    ctx.fillStyle = '#c8c8c8'; ctx.fillRect(xr - 0.5, V.RH, 1, H - V.RH);
+    ctx.fillStyle = C.stretchLine; ctx.fillRect(xr - 0.5, V.RH, 1, H - V.RH);
     // grab handle at the top: lighter than the line, dark outline so it reads over keys and bars
     ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(xr - 4.5, V.RH + 1, 9, 18);
-    ctx.fillStyle = '#d8d8d8'; ctx.fillRect(xr - 3.5, V.RH + 2, 7, 16);
+    ctx.fillStyle = C.stretchGrip; ctx.fillRect(xr - 3.5, V.RH + 2, 7, 16);
   }
   ctx.restore();
 }
@@ -71,7 +71,7 @@ function stretchCollides(a, anchor, sc) {
   }
   return false;
 }
-function toggleStretch() { UI.stretch = !UI.stretch; save('ui', UI); syncBottomIcons(); redraw(); }
+function toggleStretch() { UI.stretch = !UI.stretch; syncBottomIcons(); redraw(); }
 
 // ---------------- reverse ----------------
 function reverseKeys() {
@@ -98,26 +98,45 @@ function copyKeys() {
   for (const [s, ts] of bys) {
     const info = rowOfSpline(s);
     clip.items.push({ s, oid: info && info.r.oid, sub: info && info.r.sub, label: info ? info.r.label : s, tool: info && info.tool.name, keys: (M.keys[s] || []).filter((k) => ts.has(k.t)).map((k) => Object.assign({}, k, { t: k.t - t0, f: (k.f || []).slice() })) });
+    if (isPathXY(s)) copyPlaces(clip.items[clip.items.length - 1], t0);
   }
+}
+// A path's Position keys are copied as places: Fusion takes their values from the path's points. The ease goes along as a share
+// of the step to the next key
+function copyPlaces(it, t0) {
+  const all = curveKeysOf(it.s), times = it.keys.map((k) => k.t + t0);
+  it.ease = times.map((t, n) => {
+    const i = all.findIndex((x) => x.t === t), k = it.keys[n], p = all[i - 1], q = all[i + 1], part = (h, d) => (d ? h / d : 0);
+    const kind = kindOf(all[i], all), type = { linear: ['Linear'], stepIn: ['StepIn'], stepOut: ['StepOut'] }[kind] || [];
+    return [type, k.lt, p && k.lt != null ? part(k.lv, k.v - p.v) : null, k.rt, q && k.rt != null ? part(k.rv, q.v - k.v) : null];
+  });
+  const comp = M.comp;
+  it.wait = flushWrites().then(() => ask('places', { s: it.s, times, comp })).catch(() => null).then((r) => { it.places = r && r.ok && r.pos ? { oid: r.oid, pos: r.pos } : null; delete it.wait; });
 }
 // target: undefined = what was clicked last (Ctrl+V, focusS), { s } = that control, { tool } = that tool's matching
 // controls, { staticRow } = a control without keys yet, null = the copied curves themselves.
 // A target that takes nothing is said so: the keys never land on the tool they came from instead.
 async function pasteKeys(atT, target) {
   if (!clip || !clip.items.length) return;
-  const T = atT != null ? atT : M.time, items = clip.items, plan = new Map();
+  const T = atT != null ? atT : M.time, items = clip.items, comp = M.comp;
+  committing++;      // copied a moment ago: an undo waits too
+  try { for (const it of items) if (it.wait) await it.wait; } finally { committing--; }
+  if (M.comp !== comp) return;
+  const plan = new Map(), places = [];      // places: tools whose control gets a path with the copied Position keys
   const rank = new Map();         // a tool gets its own curve back, else the one with the same name, else the first that fits
   const inTool = (name) => {      // the matching controls of a tool that is listed
     const t = rows.some((r) => r.tool.name === name) && M.tools.find((x) => x.name === name); if (!t) return;
     const how = (it, r) => r.s === it.s ? 3 : r.label === it.label ? 2 : 1;
     for (const it of items) {
-      const m = t.rows.filter((r) => r.oid === it.oid && r.sub === it.sub).sort((x, y) => how(it, y) - how(it, x))[0];
+      const m = t.rows.filter((r) => r.oid === it.oid && r.sub === it.sub && (!isPathXY(it.s) || how(it, r) > 1)).sort((x, y) => how(it, y) - how(it, x))[0];
       if (m && !(rank.get(m.s) >= how(it, m))) { plan.set(m.s, it); rank.set(m.s, how(it, m)); }
+      if (!m && isPathXY(it.s)) places.push([it, name]);
     }
   };
   const onto = (s) => {           // one control: a single curve goes onto it whatever it is, several go to their matches in its tool
     const at = rowOfSpline(s); if (!at) return;
-    if (items.length === 1) { if (rows.some((r) => r.tool.name === at.tool.name)) plan.set(s, items[0]); } else inTool(at.tool.name);
+    const xy = isPathXY(items[0].s), to = xy && !isPathXY(s) ? pathTwin(s) : s;      // Position keys go onto a path only
+    if (items.length === 1) { if (to && rows.some((r) => r.tool.name === at.tool.name)) plan.set(to, items[0]); } else inTool(at.tool.name);
   };
   let empty = target && target.staticRow;
   if (target === undefined && focusS === TO_ROWS && rowSel.size) {
@@ -130,21 +149,35 @@ async function pasteKeys(atT, target) {
   else if (target && target.tool) inTool(target.tool);
   else if (!empty && clip.comp === M.comp) for (const it of items) if (rowOfSpline(it.s)) plan.set(it.s, it);   // in another comp the same names mean other tools
   if (empty && empty.r.kind === 'static') {
-    const it = items.length === 1 ? items[0] : items.find((x) => x.oid === empty.r.oid && !x.sub);
-    if (it) {
-      const s = await animateRow(empty); if (!s) return;
+    const it = items.length === 1 ? items[0] : items.find((x) => (isPathXY(x.s) ? x.label === empty.r.label : x.oid === empty.r.oid && !x.sub));
+    if (it && isPathXY(it.s)) places.push([it, empty.r.own, empty.r.oid]);
+    else if (it) {
+      const s = await animateRow(empty, it.keys[0].t + T); if (!s) return;
       M.keys[s] = [];      // the paste replaces the key animate() set
       plan.set(s, it); focusS = s;
     }
   }
-  const used = new Set(plan.values()), left = items.filter((it) => !used.has(it));
-  // a path's Position row takes no pasted keys (each key is a point of the path)
-  for (const s of [...plan.keys()]) if (isPathXY(s)) plan.delete(s);
-  if (!plan.size) { flashStatus('Nothing matching to paste onto', 2500); return; }
-  const label = (it) => it.label + (items.some((x) => x !== it && x.label === it.label) && it.tool ? ' (' + it.tool + ')' : '');
+  const go = [], placed = new Set();      // Position keys: each one is a point of the path, which Fusion makes
+  const taken = new Set();                // the controls that get a path: one each
+  const put = (it, to) => {
+    const r = it.places; if (!r) return;
+    const w = to(r), ctrl = w.tool && w.tool + '\n' + w.oid; if (ctrl && taken.has(ctrl)) return;
+    const keys = it.keys.map((k, i) => r.pos[i] && [k.t + T, ...r.pos[i], ...it.ease[i]]).filter(Boolean);
+    if (keys.length) { placed.add(it); if (ctrl) taken.add(ctrl); go.push({ label: it.label, keys, ...w }); }
+  };
+  for (const [s, it] of [...plan]) {
+    if (!isPathXY(s) && !isPathXY(it.s)) continue;
+    plan.delete(s);
+    if (isPathXY(s) && isPathXY(it.s)) put(it, () => ({ s }));
+  }
+  places.sort((a, b) => (b[0].tool === b[1]) - (a[0].tool === a[1]));      // a tool gets its own keys back
+  for (const [it, tool, oid] of places) put(it, (r) => ({ tool, oid: oid || r.oid }));
+  const used = new Set([...plan.values(), ...placed]), left = items.filter((it) => !used.has(it));
+  if (!plan.size && !go.length) { flashStatus('Nothing matching to paste onto', 2500); return; }
+  const label = (it) => it.sub === 'Displacement' && !isPathXY(it.s) && [...placed].some((x) => x.label === it.label) ? it.sub : it.label + (items.some((x) => x !== it && x.label === it.label) && it.tool ? ' (' + it.tool + ')' : '');
   if (left.length) flashStatus('Not pasted: ' + [...new Set(left.map(label))].join(', '), 2500);
   const names = [...plan.keys()];
-  edit('Paste keys', () => {
+  const r = await edit('Paste keys', () => {
     sel.clear();
     for (const [s, item] of plan) {
       const add = item.keys.map((k) => Object.assign({}, k, { uid: null, t: k.t + T, f: (k.f || []).slice() }));
@@ -153,7 +186,8 @@ async function pasteKeys(atT, target) {
       for (const k of add) sel.add(id(s, k.t));
     }
     return names;
-  }, names);
+  }, names, go);
+  if (r && r.unplaced) flashStatus(r.unplaced.length === go.length && !names.length ? 'Nothing matching to paste onto' : 'Not pasted: ' + [...new Set(r.unplaced)].join(', '), 2500);
 }
 
 // ---------------- ease in / out sliders (Ctrl+T) ----------------
@@ -230,7 +264,7 @@ function cancelEase() {
 for (const [w, sl, fd] of [['i', 'easeIn', 'easeInF'], ['o', 'easeOut', 'easeOutF']]) {
   const slider = $(sl), field2 = $(fd);
   slider.addEventListener('pointerdown', () => {
-    const bys0 = selectedBySpline(); if (!bys0.size) return;
+    const bys0 = selectedBySpline(); if (!bys0.size || slider.disabled) return;
     whenFlags([...bys0.keys()], () => { const bys = selectedBySpline(); easeAct = { bys, orig: snapshot([...bys.keys()]), begun: false, touched: new Set() }; });
   });
   slider.addEventListener('input', () => {
@@ -284,8 +318,8 @@ function syncBottomIcons() {
   $('bEase').classList.toggle('on', !!UI.ease);
   // dimmed while there is nothing for them to act on (no keys selected); still clickable to switch the mode
   const idle = !sel.size;
-  $('bStretch').style.opacity = idle && !UI.stretch ? '0.45' : '';
-  $('bEase').style.opacity = idle && !UI.ease ? '0.45' : '';
+  $('bStretch').style.opacity = idle && !UI.stretch ? '0.7' : '';
+  $('bEase').style.opacity = idle && !UI.ease ? '0.7' : '';
 }
 $('bStretch').onclick = () => toggleStretch();
 $('bEase').onclick = () => toggleEase();

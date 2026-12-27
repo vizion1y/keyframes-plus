@@ -33,6 +33,10 @@ const accentCss = (A) => `
   .mi.on::before, .srow input[type=checkbox]:checked::after { border-color: ${A}; }
   .searchbox:focus-within, .searchbox:has(input:not(:placeholder-shown)) { border-color: ${mixC(A, '#000000', 0.2)}; }`;
 
+// Native leaves its coloured knobs as they are; the other skins light them up under the mouse and with the keyboard
+const knobCss = (A) => `
+  input[type=range]:enabled:hover::-webkit-slider-thumb, input[type=range]:enabled:focus-visible::-webkit-slider-thumb { background: ${mixC(A, '#ffffff', 0.3)} !important; }`;
+
 // a skin's own background: canvas colours come from c, this sets the DOM around it (header, bottom bar, fields, menus, settings)
 const bgCss = (p) => `
   :root { --bg: ${p.bg}; --header: ${p.header}; }
@@ -40,9 +44,10 @@ const bgCss = (p) => `
   #header { background: ${p.header}; border-bottom-color: ${p.line}; } .hcell { border-left-color: ${p.line}; }
   #bottom { background: ${p.bottom}; border-top-color: ${p.line}; }
   select, input[type=text] { background: ${p.field}; border-color: ${p.line}; }
+  #exprEd, #renEd { background: ${p.field}; }
   .bbtn:hover { background: ${p.hover}; } .bbtn.on { background: ${p.hover}; }
   input[type=range]::-webkit-slider-runnable-track, .zoomgrp input[type=range]::-webkit-slider-runnable-track { background: ${p.track}; }
-  .searchbox input { background: transparent; }
+  .searchbox input[type=text], .searchbox input[type=text]:focus { background: transparent; box-shadow: none; }
   #menu, #cmenu, #prompt, #kedit { background: ${p.menu}; border-color: ${p.line}; } .mi:hover { background: ${p.hover}; } .msep { background: ${p.line}; }
   #settings { background: ${p.panel}; border-color: ${p.line}; } .shead { background: ${p.header}; border-bottom-color: ${p.line}; }
   .ssec { border-top-color: ${p.line}; } .srow:hover { background: ${p.hover}; }
@@ -66,9 +71,8 @@ const ICON_SETS = {
   round: (sw) => ({
     modeBtn: svgI(15, 13, lnI('M2 1.5h6.5a1 1 0 0 1 1 1v1.5a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1V2.5a1 1 0 0 1 1-1ZM6.5 8.5H13a1 1 0 0 1 1 1V11a1 1 0 0 1-1 1H6.5a1 1 0 0 1-1-1V9.5a1 1 0 0 1 1-1Z', sw, 'round')),
     viewSwitch: svgI(16, 14, lnI('M1.5 12.5C3 7 4.8 3.5 8 3.5s5 3.5 6.5 9M2.5 3.5h11', sw, 'round') + fiI(ring(2, 3.5, 1.2) + ring(14, 3.5, 1.2))),
-    fit: svgI(13, 13, lnI('M1 4.5V1h3.5M8.5 1H12v3.5M12 8.5V12H8.5M4.5 12H1V8.5M4.5 8.5l4-4', sw, 'round')),
-    dockBtn: svgI(13, 13, lnI('M5.5 4.5H3A1.5 1.5 0 0 0 1.5 6v4.5A1.5 1.5 0 0 0 3 12h4.5A1.5 1.5 0 0 0 9 10.5V8M6.5 6.5l5.5-5.5M8.5 1H12v3.5', sw, 'round')),
-    dockIn: svgI(13, 13, lnI('M5.5 4.5H3A1.5 1.5 0 0 0 1.5 6v4.5A1.5 1.5 0 0 0 3 12h4.5A1.5 1.5 0 0 0 9 10.5V8M12 1L6.5 6.5M6.5 3v3.5H10', sw, 'round')),
+    fit: svgI(13, 13, lnI('M2 1h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1ZM4 9l5-5M6.3 4H9v2.7M4 6.3V9h2.7', sw, 'round')),
+    dockBtn: svgI(13, 13, lnI('M1 4.5V1h3.5M8.5 1H12v3.5M12 8.5V12H8.5M4.5 12H1V8.5M1.2 1.2l3.6 3.6M11.8 1.2L8.2 4.8M11.8 11.8L8.2 8.2M1.2 11.8l3.6-3.6', sw, 'round')),
     gear: svgI(14, 14, lnI(GEAR_D + ring(7, 7, 2), sw, 'round')),
     more: svgI(17, 5, fiI(ring(3, 2.5, 1.35) + ring(8.5, 2.5, 1.35) + ring(14, 2.5, 1.35))),
     floatX: svgI(11, 11, lnI('M1.5 1.5l8 8M9.5 1.5l-8 8', sw, 'round')),
@@ -82,8 +86,7 @@ const ICON_SETS = {
     modeBtn: svgI(15, 13, fiI('M1 1.5h8.5v3.5H1ZM5 8h9v3.5H5Z')),
     viewSwitch: svgI(16, 14, lnI('M1.5 12.5C3 7 4.8 3.5 8 3.5s5 3.5 6.5 9M3 3.5h10', 1.5) + fiI('M0.5 2h3v3h-3ZM12.5 2h3v3h-3Z')),
     fit: svgI(13, 13, fiI('M0.5 0.5h4.5L0.5 5ZM12.5 0.5V5L8 0.5ZM12.5 12.5H8l4.5-4.5ZM0.5 12.5V8l4.5 4.5ZM4.5 4.5h4v4h-4Z')),
-    dockBtn: svgI(13, 13, fiI('M0.5 5h7.5v7.5H0.5Z') + lnI('M6 7l5.5-5.5M7.5 1h4.5v4.5', 1.6)),
-    dockIn: svgI(13, 13, fiI('M0.5 5h7.5v7.5H0.5Z') + lnI('M12.5 0.5L8.5 4.5M8 1v4h4', 1.6)),
+    dockBtn: svgI(13, 13, lnI('M1 5V1h4M8 1h4v4M12 8v4H8M5 12H1V8M1 1l4 4M12 1L8 5M12 12L8 8M1 12l4-4', 1.7)),
     gear: svgI(14, 14, fiI(GEAR_D + ring(7, 7, 2.1), null, true)),
     more: svgI(17, 5, fiI('M1 1h3v3H1ZM7 1h3v3H7ZM13 1h3v3h-3Z')),
     floatX: svgI(11, 11, lnI('M1.5 1.5l8 8M9.5 1.5l-8 8', 1.9)),
@@ -97,8 +100,7 @@ const ICON_SETS = {
     modeBtn: svgI(15, 13, fiI('M1 1.5h8.5v3.5H1ZM5 8h9v3.5H5Z', 0.3) + lnI('M1.5 2h7.5v2.5H1.5ZM5.5 8.5h8v2.5h-8Z', 1, 'round')),
     viewSwitch: svgI(16, 14, fiI('M1.5 12.5C3 7 4.8 3.5 8 3.5s5 3.5 6.5 9Z', 0.22) + lnI('M1.5 12.5C3 7 4.8 3.5 8 3.5s5 3.5 6.5 9M2.5 3.5h11', 1, 'round') + fiI(ring(2, 3.5, 1.2) + ring(14, 3.5, 1.2))),
     fit: svgI(13, 13, fiI('M1 1h11v11H1Z', 0.22) + lnI('M2 1h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1ZM4 9l5-5M6 4h3v3', 1.1, 'round')),
-    dockBtn: svgI(13, 13, fiI('M1 5h7v7H1Z', 0.3) + lnI('M2 5h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1ZM6.5 6.5l5.5-5.5M8.5 1H12v3.5', 1.1, 'round')),
-    dockIn: svgI(13, 13, fiI('M1 5h7v7H1Z', 0.3) + lnI('M2 5h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1ZM12 1L8 5M8 1.5V5h3.5', 1.1, 'round')),
+    dockBtn: svgI(13, 13, fiI('M1 1h4L1 5ZM12 1v4L8 1ZM12 12H8l4-4ZM1 12V8l4 4Z', 0.3) + lnI('M1 4.5V1h3.5M8.5 1H12v3.5M12 8.5V12H8.5M4.5 12H1V8.5M1.2 1.2l3.6 3.6M11.8 1.2L8.2 4.8M11.8 11.8L8.2 8.2M1.2 11.8l3.6-3.6', 1.1, 'round')),
     gear: svgI(14, 14, fiI(GEAR_D, 0.25) + lnI(GEAR_D + ring(7, 7, 2), 1, 'round')),
     more: svgI(17, 5, fiI(ring(2.5, 2.5, 1.7), 0.45) + fiI(ring(8.5, 2.5, 1.7)) + fiI(ring(14.5, 2.5, 1.7), 0.45)),
     floatX: svgI(11, 11, fiI(ring(5.5, 5.5, 5), 0.22) + lnI('M3.5 3.5l4 4M7.5 3.5l-4 4', 1.2, 'round')),
@@ -111,9 +113,8 @@ const ICON_SETS = {
   tech: () => ({
     modeBtn: svgI(15, 13, lnI('M0.5 1.5h9v3h-9ZM4.5 8.5h10v3h-10ZM3.5 1.5v3M7.5 8.5v3', 1, 'square')),
     viewSwitch: svgI(16, 14, lnI('M1.5 12.5C3 7 4.8 3.5 8 3.5s5 3.5 6.5 9M2.5 3.5h11M0.5 2.5h2v2h-2ZM13.5 2.5h2v2h-2Z', 1, 'square')),
-    fit: svgI(13, 13, lnI('M0.5 3.5v-3h3M9.5 0.5h3v3M12.5 9.5v3h-3M3.5 12.5h-3v-3M6.5 4v5M4 6.5h5', 1)),
-    dockBtn: svgI(13, 13, lnI('M0.5 4.5h8v8h-8ZM6.5 6.5l6-6M8.5 0.5h4v4', 1)),
-    dockIn: svgI(13, 13, lnI('M0.5 4.5h8v8h-8ZM12.5 0.5l-6 6M6.5 2.5v4h4', 1)),
+    fit: svgI(13, 13, lnI('M0.5 0.5h12v12h-12ZM3.5 9.5l6-6M6.5 3.5h3v3M3.5 6.5v3h3', 1)),
+    dockBtn: svgI(13, 13, lnI('M0.5 4.5v-4h4M8.5 0.5h4v4M12.5 8.5v4h-4M4.5 12.5h-4v-4M0.5 0.5l4.5 4.5M12.5 0.5L8 5M12.5 12.5L8 8M0.5 12.5L5 8', 1)),
     gear: svgI(14, 14, lnI(ring(7, 7, 4.5) + ring(7, 7, 1.6) + spokes(7, 7, 4.5, 6.6, 8, 0), 1)),
     more: svgI(17, 5, lnI('M1.5 1h3v3h-3ZM7 1h3v3H7ZM12.5 1h3v3h-3Z', 1)),
     floatX: svgI(11, 11, lnI('M1 1l9 9M10 1l-9 9', 1)),
@@ -126,7 +127,15 @@ const ICON_SETS = {
 
 // ---------------- skins ----------------
 const SKINS = {
-  resolve: { name: 'Native', c: {}, css: '' },   // id stays 'resolve' so saved choices keep working
+  // menus like the "..." menu of Fusion's Spline view (measured in 21.1.1): 20 px rows, grey text, only the row under the mouse white.
+  // The id stays 'resolve' so saved choices keep working
+  resolve: { name: 'Native', c: {}, css: `
+  #menu, #cmenu { background: #282828; border-color: #090909; min-width: 0; box-shadow: 2px 2px 3px rgba(0,0,0,0.5); white-space: nowrap; }
+  #menu { right: 0; top: 23px; }
+  .mi { height: 20px; line-height: 20px; padding: 0 23px 0 27px; color: #929292; } .mi .sc { color: #6e6e6e; }
+  .mi:hover { background: #1f1f1f; color: #ffffff; } .mi:hover .sc { color: #929292; }
+  .mi.dis, .mi.dis:hover, .mi.dis .sc { background: none; color: rgba(146,146,146,0.4); }
+  .msep { background: #474747; margin: 3px 5px; }` },
   // a control surface: keycap buttons with solid legends, an LED readout ruler, bevelled keys
   deck: { name: 'Deck', accent: '#e5483b', icons: 'solid', c: { keyBevel: true, rulerFont: '10px Consolas, "Cascadia Mono", monospace', rulerLed: true, playStyle: 'flag',
     bg: '#2a2a2b', sideBg: '#232324', rulerTop: '#0d0e0d', rulerBot: '#121312', divider: '#0d0d0e', grid: '#323234', tick: '#2a2c2a', rowAlt: 'rgba(255,255,255,0.035)',
@@ -135,6 +144,7 @@ const SKINS = {
   .hcell { border-left: none; width: 33px; margin: 3px 2px; border-radius: 3px; color: #a8a8a8;
     background: linear-gradient(#3c3c3e, #303032); box-shadow: inset 0 1px 0 rgba(255,255,255,0.08), 0 1px 0 #070707; position: relative; }
   .hcell:hover { background: linear-gradient(#47474a, #39393b); } .hcell:hover svg { filter: none; }
+  #floatX { width: 22px; padding: 0; margin: 3px 8px 3px -3px; }
   .hcell:active, .hcell.on { background: linear-gradient(#242426, #2b2b2d); box-shadow: inset 0 1px 2px rgba(0,0,0,0.7); color: #e6e6e6; }
   .hcell.on::after { content: ""; position: absolute; top: 2px; right: 3px; width: 3px; height: 3px; border-radius: 50%; background: ${A}; box-shadow: 0 0 3px ${A}; }
   .bbtn { margin: 0 1px; border-radius: 3px; color: #a8a8a8; background: linear-gradient(#3a3a3c, #2f2f31); box-shadow: inset 0 1px 0 rgba(255,255,255,0.07), 0 1px 0 #0a0a0a; }
@@ -160,6 +170,7 @@ const SKINS = {
   .hcell { border-left: none; width: 31px; margin: 3px 1px; border-radius: 5px; background: #303030; color: #9c9c9c; }
   .hcell:hover { background: #3a3a3a; color: #e0e0e0; } .hcell:hover svg { filter: none; }
   .hcell.on { background: ${rgbaOf(A, 0.22)}; color: ${mixC(A, '#ffffff', 0.35)}; }
+  #floatX { width: 22px; padding: 0; margin: 3px 8px 3px -3px; }
   .bbtn { margin: 0 2px; border-radius: 5px; background: #2f2f2f; } .bbtn:hover { background: #3a3a3a; } .bbtn.on { background: ${rgbaOf(A, 0.22)}; }
   select, input[type=text], .searchbox { border-radius: 5px; }
   #menu, #cmenu, #prompt, #kedit, #settings { border-radius: 8px; box-shadow: 0 6px 20px rgba(0,0,0,0.5); } .mi { margin: 0 4px; border-radius: 5px; }
@@ -170,7 +181,8 @@ const SKINS = {
     rulerFont: '10px Consolas, "Cascadia Mono", monospace',
     bg: '#1f2225', sideBg: '#24272a', rulerTop: '#16181a', rulerBot: '#1f2225', divider: '#121416', grid: '#2c3034', gridMinor: 'rgba(255,255,255,0.035)',
     rowLine: 'rgba(0,0,0,0.28)', rowAlt: null, plotBg: 'rgba(0,0,0,0.13)', rowSel: '#2c3034', fusionSel: '#2c3034', rowHover: '#292d31', nameRowSel: '#343a3f', stepFill: '#1f2225', tick: '#3a4046',
-    outside: 'rgba(0,0,0,0.2)', scroll: '#474d53', scrollActive: '#5d646b', keyStroke: '#121416' },
+    outside: 'rgba(0,0,0,0.2)', scroll: '#474d53', scrollActive: '#5d646b', keyStroke: '#121416',
+    stretchLine: '#b4c0c9', stretchGrip: '#c9d4dc', stretchFill: 'rgba(190,215,230,0.06)' },
     css: (A) => bgCss({ bg: '#1f2225', header: '#1a1c1f', bottom: '#1f2225', line: '#111315', field: '#181a1d', hover: '#2c3034', menu: '#292d31', panel: '#24272a', track: '#0f1113' }) + `
   .hcell { color: #8a9299; border-left: 1px dashed #2c3034; }
   .hcell:hover { color: #dfe5ea; } .hcell:hover svg { filter: none; }
@@ -187,6 +199,7 @@ const SKINS = {
     css: (A) => bgCss({ bg: '#1b1b1b', header: '#151515', bottom: '#1b1b1b', line: '#0b0b0b', field: '#131313', hover: '#2a2a2a', menu: '#242424', panel: '#1e1e1e', track: '#060606' }) + `
   .hcell { border-left: none; width: 32px; color: #6c6c6c; transition: color 0.12s; }
   .hcell:hover { color: #d8d8d8; background: radial-gradient(circle at 50% 50%, ${rgbaOf(A, 0.12)}, transparent 70%); } .hcell:hover svg { filter: none; }
+  #floatX:hover { background: radial-gradient(circle at 10px 50%, ${rgbaOf(A, 0.12)}, transparent 14px); }
   .hcell.on { color: ${A}; } .hcell.on svg, .hcell:hover svg { filter: drop-shadow(0 0 3px ${rgbaOf(A, 0.6)}); }
   .bbtn { color: #7a7a7a; border-radius: 11px; } .bbtn:hover { color: #e0e0e0; } .bbtn.on { color: ${A}; background: ${rgbaOf(A, 0.1)}; }
   .bbtn.on svg { filter: drop-shadow(0 0 3px ${rgbaOf(A, 0.6)}); }
@@ -197,7 +210,7 @@ const SKINS = {
     bg: '#111118', sideBg: '#14141c', rulerTop: '#0a0a10', rulerBot: '#111118', divider: '#07070b', grid: '#1c1c28', tick: '#2c2c3e', rowAlt: 'rgba(150,130,255,0.025)',
     rowSel: '#1d1d2a', rowHover: '#191923', nameRowSel: '#272738', fusionSel: '#1f1f2c', stepFill: '#111118', outside: 'rgba(0,0,0,0.3)', keyStroke: '#06060a',
     key: '#d8d8e8', keySum: '#8a8aa2', name: '#d2d2e0', nameDim: '#9090a6', rulerText: '#8282a0', scroll: '#3a3a50', scrollActive: '#585872', faintKey: '#55556a',
-    barDefault: '#8080a0' },
+    barDefault: '#8080a0', stretchLine: '#b8b8d4', stretchGrip: '#d2d2e8', stretchFill: 'rgba(170,160,255,0.08)' },
     css: (A) => bgCss({ bg: '#111118', header: '#0c0c12', bottom: '#111118', line: '#06060a', field: '#0b0b10', hover: '#1f1f2c', menu: '#16161f', panel: '#13131a', track: '#05050a' }) + `
   #header { box-shadow: inset 0 -1px 0 ${rgbaOf(A, 0.55)}; }
   #bottom { box-shadow: inset 0 1px 0 ${rgbaOf(A, 0.3)}; }
@@ -215,27 +228,46 @@ const SKINS = {
 const SKIN_ORDER = ['resolve', 'deck', 'studio', 'tiles', 'graph', 'spotlight', 'neon'];
 
 // ---------------- icons ----------------
-// the native icons are read once; the dock button's two states are kept apart because bars.js swaps them
+// the native icons are read once
 const NATIVE_ICONS = {};
 for (const id of ICON_IDS) NATIVE_ICONS[id] = $(id).innerHTML;
 NATIVE_ICONS.search = document.querySelector('#searchbox svg').outerHTML;
 NATIVE_ICONS.zoom = document.querySelector('.zoomgrp svg').outerHTML;
 let skinIcons = null;   // the current skin's icon set, null = native
+// The Native skin takes Fusion's own icons (fusionicons.js) where Fusion has one: its picture, or this page's drawing until it
+// is read and if it can't be. [file, width, height in Fusion, moved down by]
+const FUSION_ICONS = { viewSwitch: ['ViewStrip/Misc/spline', 20, 20, 1], fit: ['Spline/fit', 20, 20, 1], dockBtn: ['Icons/maximize', 20, 20, 1], gear: ['Cog', 16, 16, 1],
+  more: ['ViewStrip/Misc/Menu', 20, 20, 1], floatX: ['Icons/close_icon', 10, 10, 1], bStretch: ['Spline/time_stretch', 25, 22, 0], zoom: ['Spline/zoom_hori', 16, 16, 1] };
+const fusionHas = {};
+const fusionIcon = (id) => (!skinIcons && fusionHas[id] ? `<i class="fi" data-i="${id}"></i>` : '');
+function fusionIconsRead(pics) {
+  const put = (name) => { const a = pics[name], b = pics[name + '@2x'] || a; return a && `image-set(url(${a}) 1x, url(${b}) 2x)`; };
+  const any = (base, ...ends) => { for (const e of ends) { const p = put(base + e); if (p) return p; } return ''; };
+  let css = '.fi { display: block; background: center / 100% 100% no-repeat; }\n';
+  for (const [id, [base, w, h, down]] of Object.entries(FUSION_ICONS)) {
+    const cold = put(base); if (!cold) continue;
+    const at = `.fi[data-i="${id}"]`, hot = any(base, '_hover', '_Hover'), push = any(base, '_push', '_Push'), on = any(base, '_active', '_Active');
+    fusionHas[id] = true;
+    css += `${at} { width: ${w}px; height: ${h}px; margin-top: ${down}px; background-image: ${cold}; }\n`;
+    if (id === 'zoom') continue;
+    css += hot ? `:hover > ${at} { background-image: ${hot}; }\n` : `:hover > ${at} { filter: brightness(1.7); }\n`;
+    if (push) css += `:active > ${at} { background-image: ${push}; }\n`;
+    if (on) css += `.on > ${at}, .on:hover > ${at} { background-image: ${on}; }\n`;
+  }
+  const tick = put('ViewStrip/Misc/dropdown_tick'), tickOn = any('ViewStrip/Misc/dropdown_tick', '_active');
+  if (tick) css += `body.fusionTicks .mi.on::before { left: 9px; top: 5px; width: 10px; height: 10px; border: 0; transform: none; background: ${tick} center / 100% 100% no-repeat; }\n` +
+    (tickOn ? `body.fusionTicks .mi.on:hover::before { background-image: ${tickOn}; }\n` : '');
+  fusionHas.tick = !!tick;
+  const st = document.createElement('style'); st.id = 'fusionIcons'; st.textContent = css; document.head.appendChild(st);
+}
 function applyIcons() {
   for (const id of ICON_IDS) {
-    if (id === 'dockBtn') continue;
-    $(id).innerHTML = skinIcons ? skinIcons[id] : NATIVE_ICONS[id];
+    $(id).innerHTML = skinIcons ? skinIcons[id] : fusionIcon(id) || NATIVE_ICONS[id];
   }
   document.querySelector('#searchbox svg').outerHTML = skinIcons ? skinIcons.search : NATIVE_ICONS.search;
-  document.querySelector('.zoomgrp svg').outerHTML = skinIcons ? skinIcons.zoom : NATIVE_ICONS.zoom;
-  syncDockBtn();
+  document.querySelector('.zoomgrp > :first-child').outerHTML = skinIcons ? skinIcons.zoom : fusionIcon('zoom') || NATIVE_ICONS.zoom;
+  document.body.classList.toggle('fusionTicks', !skinIcons && !!fusionHas.tick && !accentOf(UI.skin));      // with an accent the tick is drawn in its colour
 }
-// bars.js draws the dock button for the dock state; a skin swaps in its own glyph afterwards
-const nativeSyncDockBtn = syncDockBtn;
-syncDockBtn = function () {   // eslint-disable-line no-func-assign
-  nativeSyncDockBtn();
-  if (skinIcons) $('dockBtn').innerHTML = UI.dock ? skinIcons.dockBtn : skinIcons.dockIn;
-};
 
 // ---------------- Resolve's grey interface ----------------
 // Resolve > Preferences > User > UI Settings > "Use gray background for user interface" (off by default).
@@ -294,10 +326,11 @@ function applySkin(id) {
   // only with an accent: the Resolve skin without one stays native grey (its own red is the playhead / key colour, not a tint)
   if (UI.selTint && A) { C.selTint = true; C.nameRowSel = mixC(C.nameRowSel, T, 0.16); }   // the selected row carries the accent across the track and in its name cell
   if (C.rulerLed) C.rulerText = mixC(T, '#9a9a9a', 0.45);   // Deck: the ruler reads like a lit display
-  const own = typeof s.css === 'function' ? s.css(T) : s.css || '';
+  const own = typeof s.css === 'function' ? s.css(T) + knobCss(T) : s.css || '';
   css += alt ? tintCssValue(own) : own;
   if (!skinStyle) { skinStyle = document.createElement('style'); skinStyle.id = 'skinCss'; document.head.appendChild(skinStyle); }
   skinStyle.textContent = css;
+  if (NATIVE) ctx.lookChanged();
   skinIcons = s.icons ? ICON_SETS[s.icons](s.iconW) : null;
   applyIcons();
   applyKeySize(); buildRows(); redraw();
@@ -306,6 +339,7 @@ function applySkin(id) {
 if (UI.skin === 'accent') { const a = (UI.accents || {}).accent; UI.skin = 'resolve'; UI.accent = isHex(a) ? a : '#2ec4b6'; save('ui', UI); }
 if (!SKINS[UI.skin]) UI.skin = 'resolve';
 applySkin(UI.skin);
+if (window.kf.fusionIcons) window.kf.fusionIcons([...Object.values(FUSION_ICONS).map((x) => x[0]), 'ViewStrip/Misc/dropdown_tick']).then((p) => { fusionIconsRead(p); applyIcons(); }, () => {});
 if (window.kf.greyUi) {
   const setGrey = (v) => { v = typeof v === 'boolean' ? v : null; if (v === resolveGreyPref) return; resolveGreyPref = v; if (UI.skin === 'resolve' || (SKINS[UI.skin] || {}).followsResolve) applySkin(UI.skin); };
   window.kf.greyUi().then(setGrey, () => {});

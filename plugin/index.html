@@ -14,17 +14,15 @@
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); overflow: hidden;
   font: 12px "Open Sans", "Segoe UI", sans-serif; user-select: none; }
 #app { display: flex; flex-direction: column; height: 100%; position: relative; border-right: 1px solid #000; border-bottom: 1px solid #000; background: var(--bg); }   /* left / top: Resolve's neighbours already draw that line */
-/* docked: the window covers the display and is transparent; the panel sits where Fusion's Keyframes view is.
-   body is the panel; transform makes it the frame for the position: fixed popups and menus */
-html.placed, html.placed body { background: transparent; }   /* #app paints the panel (body's colour would fill the whole window) */
-html.placed body { position: absolute; height: auto; transform: translateZ(0); overflow: visible; }   /* menus may reach past the panel */
-html.placed #app { overflow: hidden; }
-/* inside Fusion's view: the page and the cut it shows through don't move in the very same picture of the screen. Until they
-   are together again the panel's own colours go on past its edges */
-html.inside.placed { background: var(--bg); }
-html.inside.placed body::before { content: ''; position: absolute; inset: -400px; z-index: -1; pointer-events: none;
-  background: linear-gradient(var(--header) 423px, #090909 423px 424px, var(--bg) 424px calc(100% - 438px), #0a0a0a calc(100% - 438px) calc(100% - 437px), var(--bg) calc(100% - 437px)); }
-html.inside.placed #app { border: 0; }   /* Resolve draws the line around the view itself */
+/* the window for menus and popups (js/popup.js) covers the display and is transparent. Its body lies where the panel is;
+   transform makes it the frame for the position: fixed popups and menus, which may reach past the panel */
+html.placed, html.placed body { background: transparent; }
+html.placed body { position: absolute; height: auto; transform: translateZ(0); overflow: visible; }
+/* drawn by Fusion (js/native.js): only the title bar, the bottom bar and the text fields are this page's, shown there as pictures */
+html.native, html.native body, html.native #app { background: transparent; border: 0; }
+html.native #cv { opacity: 0; }
+html.native body.undocked #header { -webkit-app-region: no-drag; }
+html.native body.undocked #app { border: 0; }      /* the frame is Fusion's */
 #header { height: 24px; flex: none; background: var(--header); display: flex; align-items: stretch;
   padding: 0 0 0 8px; border-bottom: 1px solid #090909; }
 #header > #title, #header > #status { align-self: center; }
@@ -70,7 +68,8 @@ body.numdrag input.num { user-select: none; }
 input[type=range] { -webkit-appearance: none; appearance: none; width: 110px; height: 14px; background: transparent; margin: 0; }
 input[type=range]::-webkit-slider-runnable-track { height: 3px; background: #171717; border-radius: 1.5px; }
 input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 8px; height: 8px; border-radius: 50%; background: #919191; margin-top: -2.5px; }
-input[type=range]:hover::-webkit-slider-thumb { background: #b4b4b4; }
+input[type=range]:focus { outline: none; }
+input[type=range]:hover::-webkit-slider-thumb, input[type=range]:focus-visible::-webkit-slider-thumb { background: #b4b4b4; }
 input[type=range]:disabled::-webkit-slider-thumb { background: #555; }
 .zoomgrp { -webkit-app-region: no-drag; display: flex; align-items: center; gap: 12px; padding: 0 16px 0 12px; }
 .zoomgrp input[type=range] { width: 92px; }
@@ -79,7 +78,7 @@ input[type=range]:disabled::-webkit-slider-thumb { background: #555; }
 .hcell { -webkit-app-region: no-drag; width: 37px; display: flex; align-items: center; justify-content: center; border-left: 1px solid #090909; }
 .hcell:hover svg { filter: brightness(1.6); }
 .hcell.on svg { stroke: #e6e6e6; filter: none; }
-body:not(.canSwitch) #viewSwitch, body.undocked #viewSwitch { display: none; }
+body:not(.canSwitch) #viewSwitch, html:not(.native) body.undocked #viewSwitch { display: none; }
 .searchbox { position: absolute; left: 6px; -webkit-app-region: no-drag; display: flex; align-items: center; gap: 5px;
   height: 20px; padding: 0 6px; background: transparent; border: 1px solid transparent; cursor: text; z-index: 5; }
 .searchbox svg { flex: none; opacity: 0.55; }
@@ -119,7 +118,7 @@ body:not(.canSwitch) #viewSwitch, body.undocked #viewSwitch { display: none; }
 .mi { padding: 4px 12px 4px 26px; position: relative; color: #d0d0d0; }
 .mi:hover { background: #3d3d3d; }
 .mi.on::before { content: ""; position: absolute; left: 11px; top: 6px; width: 3px; height: 7px; border: solid #e6e6e6; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
-.mi.dis { color: #6a6a6a; }
+.mi.dis, .mi.dis .sc { color: #6a6a6a; }
 .mi.dis:hover { background: none; }
 .msep { height: 1px; background: #1f1f1f; margin: 4px 0; }
 #settings { position: fixed; right: 4px; top: 29px; bottom: 40px; width: 360px; background: #282828; border: 1px solid #141414;
@@ -162,15 +161,14 @@ body:not(.canSwitch) #viewSwitch, body.undocked #viewSwitch { display: none; }
 .sw.custom { background: conic-gradient(#e5483b, #e0c63c, #4ea64b, #3cc8d8, #3c7ee0, #9a5ee0, #e5483b); overflow: hidden; }
 .sw.custom input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; padding: 0; border: none; cursor: default; }
 .chip.none { color: #5a5a5a; border-color: transparent; background: none; padding: 0 6px; }
-#floatX { display: none; }
+#floatX { display: none; box-sizing: border-box; width: 28px; padding-right: 8px; border-left: 0; }      /* left of the title, as in Fusion's floating views */
 body.undocked #floatX { display: flex; }
 body.hint #dockBtn { display: none; }   /* nothing to dock onto yet */
-#floatX:hover { background: #8a2a22; }
 #grips { display: none; }
 body.undocked #grips { display: block; }
 #grips i { position: fixed; z-index: 50; -webkit-app-region: no-drag; }
-#grips [data-g=n] { top: 0; left: 8px; right: 8px; height: 4px; cursor: ns-resize; }
-#grips [data-g=s] { bottom: 0; left: 8px; right: 8px; height: 4px; cursor: ns-resize; }
+#grips [data-g=n] { top: 0; left: 8px; right: 8px; height: 6px; cursor: ns-resize; }
+#grips [data-g=s] { bottom: 0; left: 8px; right: 8px; height: 7px; cursor: ns-resize; }
 #grips [data-g=w] { left: 0; top: 8px; bottom: 8px; width: 4px; cursor: ew-resize; }
 #grips [data-g=e] { right: 0; top: 8px; bottom: 8px; width: 4px; cursor: ew-resize; }
 #grips [data-g=nw] { left: 0; top: 0; width: 8px; height: 8px; cursor: nwse-resize; }
@@ -185,6 +183,7 @@ body.undocked #app { border: 1px solid #3a3a3a; }
 <body class="undocked">
 <div id="app">
   <div id="header">
+    <div class="hcell" id="floatX" title="Close"><svg width="11" height="11" viewBox="0 0 11 11" stroke="#7a7a7a" stroke-width="1.1"><path d="M1 1l9 9M10 1l-9 9"/></svg></div>
     <span id="title">Keyframes+</span>
     <span id="filters" hidden></span>
     <span id="status"></span>
@@ -192,10 +191,9 @@ body.undocked #app { border: 1px solid #3a3a3a; }
     <div class="hcell" id="modeBtn" title="Toggle Timeline Mode"><svg width="15" height="13" viewBox="0 0 15 13" fill="none" stroke="#7a7a7a" stroke-width="1"><rect x="0.5" y="1.5" width="9" height="3"/><rect x="4.5" y="8.5" width="10" height="3"/></svg></div>
     <div class="hcell" id="viewSwitch" title="Spline"><svg width="16" height="14" viewBox="0 0 16 14" fill="none" stroke="#7a7a7a" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 12.5C3 7 4.8 3.5 8 3.5s5 3.5 6.5 9M2.5 3.5h11"/><circle cx="2" cy="3.5" r="1" fill="#7a7a7a"/><circle cx="14" cy="3.5" r="1" fill="#7a7a7a"/></svg></div>
     <div class="hcell" id="fit" title="Fit"><svg width="13" height="13" viewBox="0 0 13 13" fill="none" stroke="#7a7a7a" stroke-width="1"><rect x="0.5" y="0.5" width="12" height="12"/><path d="M3.5 9.5l6-6M6.2 3.5h3.3v3.3M3.5 6.2v3.3h3.3"/></svg></div>
-    <div class="hcell" id="dockBtn" title="Undock"><svg width="13" height="13" viewBox="0 0 13 13" fill="none" stroke="#7a7a7a" stroke-width="1"><path d="M0.5 4V0.5H4M0.5 0.5l3.5 3.5M9 0.5h3.5V4M12.5 0.5L9 4M12.5 9v3.5H9M12.5 12.5L9 9M4 12.5H0.5V9M0.5 12.5L4 9"/></svg></div>
     <div class="hcell" id="gear" title="Settings"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="#7a7a7a" stroke-width="1.1" stroke-linejoin="round"><path d="M11.78 5.93 L13.25 6.18 L13.25 7.82 L11.78 8.07 L11.14 9.63 L11.99 10.84 L10.84 11.99 L9.63 11.14 L8.07 11.78 L7.82 13.25 L6.18 13.25 L5.93 11.78 L4.37 11.14 L3.16 11.99 L2.01 10.84 L2.86 9.63 L2.22 8.07 L0.75 7.82 L0.75 6.18 L2.22 5.93 L2.86 4.37 L2.01 3.16 L3.16 2.01 L4.37 2.86 L5.93 2.22 L6.18 0.75 L7.82 0.75 L8.07 2.22 L9.63 2.86 L10.84 2.01 L11.99 3.16 L11.14 4.37Z"/><circle cx="7" cy="7" r="2"/></svg></div>
-    <div class="hcell" id="more" title="Options"><svg width="17" height="5" viewBox="0 0 17 5" fill="#7a7a7a"><circle cx="2.5" cy="2.5" r="1.7"/><circle cx="8.5" cy="2.5" r="1.7"/><circle cx="14.5" cy="2.5" r="1.7"/></svg></div>
-    <div class="hcell" id="floatX" title="Close (docks again when the Keyframes view opens)"><svg width="11" height="11" viewBox="0 0 11 11" stroke="#7a7a7a" stroke-width="1.1"><path d="M1 1l9 9M10 1l-9 9"/></svg></div>
+    <div class="hcell" id="dockBtn" title="Undock"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="#7a7a7a" stroke-width="1.2"><path d="M0.6 5V0.6H5M7 0.6h4.4V5M11.4 7v4.4H7M5 11.4H0.6V7M0.6 0.6l4 4M11.4 0.6l-4 4M11.4 11.4l-4-4M0.6 11.4l4-4"/></svg></div>
+    <div class="hcell" id="more" title="Menu"><svg width="17" height="5" viewBox="0 0 17 5" fill="#7a7a7a"><circle cx="2.5" cy="2.5" r="1.7"/><circle cx="8.5" cy="2.5" r="1.7"/><circle cx="14.5" cy="2.5" r="1.7"/></svg></div>
   </div>
   <canvas id="cv"></canvas>
   <div class="searchbox" id="searchbox" title="Search"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="#7a7a7a" stroke-width="1.1"><circle cx="5" cy="5" r="3.6"/><path d="M7.7 7.7L11 11"/></svg><input type="text" id="search" placeholder="Search controls" spellcheck="false"></div>
@@ -236,6 +234,7 @@ body.undocked #app { border: 1px solid #3a3a3a; }
 <div id="prompt" hidden></div>
 <div id="msg"></div>
 <script src="js/popup.js"></script>
+<script src="js/native.js"></script>
 <script src="js/core.js"></script>
 <script src="js/draw.js"></script>
 <script src="js/fusion.js"></script>
@@ -247,4 +246,5 @@ body.undocked #app { border: 1px solid #3a3a3a; }
 <script src="js/extras.js"></script>
 <script src="js/menus.js"></script>
 <script src="js/skins.js"></script>
+<script src="js/nativepage.js"></script>
 </body></html>

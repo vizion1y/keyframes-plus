@@ -2,11 +2,11 @@
 -- kfworker.py (switch_tick) hands this over to Resolve's interface thread, in a Lua state of its own that only that thread
 -- uses, with two lines in front: NAME (this version of the file) and ICONS (the folder with the pictures).
 -- It gives every Spline view, and the Keyframes view while the panel isn't in it, an icon right of the zoom sliders. The
--- panel's own icon and shortcut (viewswitch.js) ask for the same switch with window messages:
---   0x8001 switch, 0x8002 take everything out, 0x8004 the shortcut was changed, 0x8005 the panel's process number,
---   0x8006 a key the panel has no use for, 0x8007 the panel took the keyboard (see "keys passed on")
+-- panel's own icon (viewswitch.js) asks for the same switch with window messages:
+--   0x8001 switch (the address of the clicked icon, 0 the panel's own, 1 the shortcut), 0x8002 take everything out, 0x8004 the shortcut was changed, 0x8005 the panel's process number,
+--   0x8006 the panel opened (1) or closed (0) the Keyframes view: Resolve's button for it follows
 -- Our window's property "Both" says 2 while both views are open (then there is no icon), 1 otherwise. "Arrived" counts the
--- switches to the Keyframes view, "Passed" says what became of the last key passed on.
+-- switches to the Keyframes view.
 -- Everything it needs from Fusion is looked up and compared first. If something differs (another Resolve version), it ends
 -- with an error before anything was touched, and there is no icon.
 jit.off()
@@ -62,6 +62,7 @@ local isVisible, isDown = fn(WIDGETS, "?isVisible@QWidget@@QEBA_NXZ", "bool(*)(c
 local setChecked, buttonMeta = fn(WIDGETS, "?setChecked@QAbstractButton@@QEAAX_N@Z", "void(*)(void*, bool)"), address(WIDGETS, "?staticMetaObject@QPushButton@@2UQMetaObject@@B")
 local isVisibleTo = fn(WIDGETS, "?isVisibleTo@QWidget@@QEBA_NPEBV1@@Z", "bool(*)(const void*, const void*)")
 local setFocus = fn(WIDGETS, "?setFocus@QWidget@@QEAAXW4FocusReason@Qt@@@Z", "void(*)(void*, int)")
+local getProp = fn(USER, "GetPropA", "uintptr_t(*)(void*, const char*)")
 local setProp = fn(USER, "SetPropA", "int(*)(void*, const char*, uintptr_t)")
 local setHook, unhook = fn(USER, "SetWindowsHookExA", "uintptr_t(*)(int, void*, void*, unsigned)"), fn(USER, "UnhookWindowsHookEx", "int(*)(uintptr_t)")
 local nextHook = fn(USER, "CallNextHookEx", "intptr_t(*)(uintptr_t, int, uintptr_t, intptr_t)")
@@ -71,6 +72,15 @@ local asyncState = fn(USER, "GetAsyncKeyState", "short(*)(int)")
 local function held() return asyncState(1) < 0 or asyncState(2) < 0 or asyncState(4) < 0 end
 local focusWidget = fn(WIDGETS, "?focusWidget@QApplication@@SAPEAVQWidget@@XZ", "void*(*)(void)")
 local popup, modal = fn(WIDGETS, "?activePopupWidget@QApplication@@SAPEAVQWidget@@XZ", "void*(*)(void)"), fn(WIDGETS, "?activeModalWidget@QApplication@@SAPEAVQWidget@@XZ", "void*(*)(void)")
+-- a move of the mouse that goes nowhere, for what has come up under it
+local handleOf, sendEvent = fn(WIDGETS, "?windowHandle@QWidget@@QEBAPEAVQWindow@@XZ", "void*(*)(const void*)"), fn(CORE, "?sendEvent@QCoreApplication@@SA_NPEAVQObject@@PEAVQEvent@@@Z", "bool(*)(void*, void*)")
+local newMouse = fn("Qt5Gui.dll", "??0QMouseEvent@@QEAA@W4Type@QEvent@@AEBVQPointF@@11W4MouseButton@Qt@@V?$QFlags@W4MouseButton@Qt@@@@V?$QFlags@W4KeyboardModifier@Qt@@@@@Z",
+	"void*(*)(void*, int, const double*, const double*, const double*, int, int, int)")
+local endMouse = fn("Qt5Gui.dll", "??1QMouseEvent@@UEAA@XZ", "void(*)(void*)")
+local cursorPos, fromScreen = fn("Qt5Gui.dll", "?pos@QCursor@@SA?AVQPoint@@XZ", "void*(*)(int*)"), fn(WIDGETS, "?mapFromGlobal@QWidget@@QEBA?AVQPoint@@AEBV2@@Z", "void*(*)(const void*, int*, const int*)")
+local getCursor, windowAt, rootOf = fn(USER, "GetCursorPos", "int(*)(int*)"), fn(USER, "WindowFromPoint", "void*(*)(int64_t)"), fn(USER, "GetAncestor", "void*(*)(void*, unsigned)")
+local handleNumber = fn(WIDGETS, "?internalWinId@QWidget@@QEBA_KXZ", "uintptr_t(*)(const void*)")
+local topOf, activeTop = fn(WIDGETS, "?window@QWidget@@QEBAPEAV1@XZ", "void*(*)(const void*)"), fn(WIDGETS, "?activeWindow@QApplication@@SAPEAVQWidget@@XZ", "void*(*)(void)")
 local inherits = fn(CORE, "?inherits@QObject@@QEBA_NPEBD@Z", "bool(*)(const void*, const char*)")
 local malloc = fn("ucrtbase.dll", "malloc", "void*(*)(size_t)")      -- Qt frees its objects itself
 
@@ -80,8 +90,13 @@ local isTable = fn(SCRIPT, "?IsTable@ScriptVal@Fusion@@QEBA_NXZ", "bool(*)(const
 local toBoolean = fn(SCRIPT, "?ToBoolean@ScriptVal@Fusion@@QEBA_N_N@Z", "bool(*)(const void*, bool)")
 local copy = fn(SCRIPT, "??4ScriptVal@Fusion@@QEAAAEAV01@AEBV01@@Z", "void*(*)(void*, const void*)")
 local setBoolean, setInt = fn(SCRIPT, "??4ScriptVal@Fusion@@QEAAAEAV01@_N@Z", "void*(*)(void*, bool)"), fn(SCRIPT, "??4ScriptVal@Fusion@@QEAAAEAV01@H@Z", "void*(*)(void*, int)")
+local toNumber = fn(SCRIPT, "?ToNumber@ScriptVal@Fusion@@QEBANN@Z", "double(*)(const void*, double)")
 local updateLayout = fn(FUSION, "?UpdateLayout@FuFrame@Fusion@@QEAAXXZ", "void(*)(void*)")
 local frameTable, frameQt = address(FUSION, "??_7FusionSubWnd@Fusion@@6B@"), address(FUSION, "??_7FusionSubWnd@Fusion@@6BQObject@@@")
+local setViewVisible = fn(FUSION, "?SetViewVisible@FuFrame@Fusion@@UEAAXAEBV?$FuStringT@D@2@_N@Z", "void(*)(void*, void*, bool)")
+local newText, endText = fn(SCRIPT, "??0?$FuStringT@D@Fusion@@QEAA@PEBD@Z", "void*(*)(void*, const char*)"), fn(SCRIPT, "??1?$FuStringT@D@Fusion@@QEAA@XZ", "void(*)(void*)")
+local activate = fn(WIDGETS, "?activateWindow@QWidget@@QEAAXXZ", "void(*)(void*)")
+local frameMeta = address(FUSION, "?staticMetaObject@FusionSubWnd@Fusion@@2UQMetaObject@@B")
 local areaMeta = address(FUSION, "?staticMetaObject@FusionMdiArea@Fusion@@2UQMetaObject@@B")
 local stripMeta = address(FUSION, "?staticMetaObject@ActionStrip@Fusion@@2UQMetaObject@@B")
 local ITEMS = {
@@ -96,7 +111,7 @@ local KINDS = {
 
 -- A frame (all views of one comp) keeps what it knows about each view in a table, ViewInfo. Where that is isn't written
 -- down anywhere, so Fusion's own SetViewVisible is asked: it has to be the function known from 21.1.1, or nothing is done.
-local QT_PART, VIEW_INFO = 0x1E8, 0x188
+local QT_PART, VIEW_INFO, COMP = 0x1E8, 0x188, 0x28
 do
 	local at = ffi.cast("const uint8_t*", address(FUSION, "?SetViewVisible@FuFrame@Fusion@@UEAAXAEBV?$FuStringT@D@2@_N@Z"))
 	local want = { 0x48, 0x8D, 0x8D, 0x88, 0x01, 0x00, 0x00 }      -- +2Eh: lea rcx, [rbp+188h]
@@ -149,10 +164,40 @@ local function frameOf(w)
 		end
 	end
 end
+-- An undocked view is in a window of its own (a frame as well, only for that view), and stays undocked while it is closed.
+-- home: the frame in Resolve's window of the comp that the view belongs to
+local filter, area
+local function floatOf(w) local top = topOf(w) if class(top) == "Fusion::FloatViewFrame" then return ffi.cast(charp, top) - QT_PART, top end end
+local function compOf(frame) return ffi.cast(voidpp, frame + COMP)[0] end
+local function home(w)
+	local float = floatOf(w)
+	if not float then return frameOf(w) end
+	return alive(area) and below(area.p, frameMeta, function(o)
+		local frame = ffi.cast(charp, o) - QT_PART
+		if isVisible(o) and ffi.cast(voidpp, o)[0] == frameQt and compOf(frame) == compOf(float) then return frame end
+	end) or nil
+end
+local function open(frame, view, on) local t = ffi.new("void*[4]") newText(t, view) setViewVisible(frame, t, on) endText(t) end
+-- A docked view that opens takes its share of the width from Nodes, but Fusion doesn't give it back when the view closes, so
+-- Nodes would get narrower each time. Where the share is taken already, the view opens with it and Nodes stays as it is
+local function openDocked(frame, view)
+	local views = frame + VIEW_INFO
+	local nodes, new = isTable(views) and findKey(views, "Nodes"), isTable(views) and findKey(views, view)
+	if nodes and isTable(nodes) and isTable(new) and toBoolean(findKey(nodes, "Show"), false) and not toBoolean(findKey(new, "Show"), false) then
+		local share = toNumber(findKey(new, "RatioX"), 1)
+		if share > 0 and share < 1 and share + toNumber(findKey(nodes, "RatioX"), 1) < 1.01 then
+			setBoolean(findKey(new, "Adjust"), false)
+			setBoolean(findKey(new, "Show"), true)
+			updateLayout(frame)
+			return
+		end
+	end
+	open(frame, view, true)
+end
 -- Resolve lights the view's button in its top bar only when that was clicked, so the two are set here. That makes it ask
 -- Fusion for the view that is there already, which does nothing.
 local topBar
-local function light(view)
+local function light(view, only, off)      -- only: that one's button alone, on or off
 	for _, b in ipairs(topBar or {}) do if not alive(b) then topBar = nil break end end
 	if not topBar or #topBar == 0 then
 		topBar = {}
@@ -165,6 +210,10 @@ local function light(view)
 				end)
 			end)
 		end
+	end
+	if only then
+		for _, b in ipairs(topBar) do if isVisible(b.p) and b.view == view then setChecked(b.p, not off) end end
+		return
 	end
 	for _, on in ipairs{ false, true } do
 		for _, b in ipairs(topBar) do if isVisible(b.p) and (b.view == view) == on then setChecked(b.p, on) end end
@@ -277,42 +326,77 @@ local function tickNow()                                         -- the list may
 	if tick(t.window, t.names, t.count, last) then return end
 	if last then log("ticks: left alone, the curves are not in the list") else ticking = t end
 end
+-- The icon under a resting mouse lights up: Qt itself notices only when the mouse moves next. Only in a window of Resolve's
+-- that really lies there, and with no button down
+local function touch(w)
+	if held() or popup() ~= nil or modal() ~= nil then return end
+	local top = topOf(w)
+	local real, at, inside, h = ffi.new("int[2]"), ffi.new("int[2]"), ffi.new("int[2]"), handleOf(top)
+	if h == nil or getCursor(real) == 0 or ffi.cast("uintptr_t", rootOf(windowAt(ffi.cast("int64_t*", real)[0]), 2)) ~= handleNumber(top) then return end
+	cursorPos(at) fromScreen(top, inside, at)
+	local p, s, ev = ffi.new("double[2]", inside[0], inside[1]), ffi.new("double[2]", at[0], at[1]), ffi.new("uint64_t[24]")
+	newMouse(ev, 5, p, p, s, 0, 0, 0)
+	sendEvent(h, ev)
+	endMouse(ev)
+end
 local arrived, landing = 0, nil
-local function switch(from, byPanel)
+local look
+-- how: "icon", "panel" (the panel's own icon) or "key". A double click is one click, but every press of the key counts
+local function switch(from, how)
 	if held() or seen("Spline") and seen("Keyframes") then return end      -- both are open
 	if not alive(from.window) or not isVisible(from.window.p) then return end
 	local t = ticks()
-	if t - lastTime < 250 and t >= lastTime then return end      -- a double click is one click
+	if how ~= "key" and t - lastTime < 250 and t >= lastTime then return end
 	lastTime = t
-	local frame = frameOf(from.window.p)
-	if not frame then log("no switch: this view is not in the comp's own window") return end
-	local views = frame + VIEW_INFO
-	if not isTable(views) then log("no switch: no ViewInfo") return end
-	updateLayout(frame)      -- changes nothing on the screen, but Fusion notes the present sizes (a splitter may have been dragged)
-	if not alive(from.window) or frameOf(from.window.p) ~= frame then return end      -- the comp was closed meanwhile
+	local frame = home(from.window.p)
+	if not frame then log("no switch: the comp's own window isn't there") return end
 	local a, b = from.kind.view, from.kind.other
-	ensure(findKey(views, a), 4) ensure(findKey(views, b), 4)      -- 4: a table
-	local old, new = findKey(views, a), findKey(views, b)
-	if not toBoolean(findKey(new, "Show"), false) then
-		for _, k in ipairs{ "RatioX", "RatioY", "PixelX", "PixelY", "MRU" } do
-			local v = findKey(old, k)
-			copy(findKey(new, k), v)
+	local float, window = floatOf(from.window.p)
+	local to, toWindow
+	for _, n in ipairs(entries) do
+		if n.kind.view == b and alive(n.view) then
+			local f, top = floatOf(n.view.p)
+			if f and compOf(f) == compOf(frame) then to, toWindow = f, top end
 		end
-		setBoolean(findKey(new, "Adjust"), false)
-		setBoolean(findKey(new, "Show"), true)
 	end
-	setInt(findKey(old, "MRU"), 0)
-	setBoolean(findKey(old, "Show"), false)
-	updateLayout(frame)
-	if not alive(from.window) or frameOf(from.window.p) ~= frame then return end
+	if float or to then      -- one of them is undocked: each opens and closes where it is, as with Resolve's buttons
+		updateLayout(frame)      -- see below
+		if not alive(from.window) or home(from.window.p) ~= frame then return end
+		if float then hide(window) end
+		open(float or frame, a, false)
+		if to then show(toWindow) open(to, b, true) else openDocked(frame, b) end
+		local top = toWindow or topOf(area.p)
+		if activeTop() ~= top then activate(top) end
+	else
+		local views = frame + VIEW_INFO
+		if not isTable(views) then log("no switch: no ViewInfo") return end
+		updateLayout(frame)      -- changes nothing on the screen, but Fusion notes the present sizes (a splitter may have been dragged)
+		if not alive(from.window) or frameOf(from.window.p) ~= frame then return end      -- the comp was closed meanwhile
+		ensure(findKey(views, a), 4) ensure(findKey(views, b), 4)      -- 4: a table
+		local old, new = findKey(views, a), findKey(views, b)
+		if not toBoolean(findKey(new, "Show"), false) then
+			for _, k in ipairs{ "RatioX", "RatioY", "PixelX", "PixelY", "MRU" } do
+				local v = findKey(old, k)
+				copy(findKey(new, k), v)
+			end
+			setBoolean(findKey(new, "Adjust"), false)
+			setBoolean(findKey(new, "Show"), true)
+		end
+		setInt(findKey(old, "MRU"), 0)
+		setBoolean(findKey(old, "Show"), false)
+		updateLayout(frame)
+	end
+	if not alive(from.window) or home(from.window.p) ~= frame then return end
 	light(b)
 	lastTime = ticks()
+	look()      -- a view that is there for the first time has no entry yet
 	for _, n in ipairs(entries) do      -- the keyboard goes along
 		if n.kind.view == b and alive(n.window) and isVisible(n.window.p) then
 			setFocus(n.window.p, 7)
-			if b == "Keyframes" then arrived = arrived + 1 setProp(main, "Arrived", arrived)      -- the panel takes the keyboard
-			else landing = { window = n.window, since = ticks() } setTimer(main, 5, 30, nil) end
-			if b == "Spline" and tickers and byPanel then
+			landing = { window = n.window, view = n.view, since = ticks(), touched = 0 }
+			setTimer(main, 5, 30, nil)
+			if b == "Keyframes" then arrived = arrived + 1 setProp(main, "Arrived", arrived) end      -- the panel takes the keyboard
+			if b == "Spline" and tickers and how ~= "icon" then
 				local names, count = wantedCurves()
 				if names then
 					ticking = { window = n.window, names = names, count = count, since = ticks() }
@@ -328,7 +412,6 @@ end
 -- The icon is a cell like the ones on the right of the title bar, in front of the first of them. The zoom sliders are
 -- Fusion's own and move to the left for it. Fusion puts them back whenever the view gets another width: the filter notices.
 local W, H, GAP = 37, 23, 8      -- a cell, and the space next to a slider, as Fusion has them
-local filter, area
 local byButton, byItem, byView = {}, {}, {}
 local function forget(n)
 	for _, i in ipairs(n.items) do byItem[id(i.p)] = nil end
@@ -398,7 +481,7 @@ local function add(kind, window)
 		.. 'QPushButton:hover{background-image:url("%s%s-over.svg")}'):format(ICONS, kind.icon, ICONS, kind.icon), function(s) setStyle(p, s) end)
 	withString(kind.tip .. keyNames, function(s) setToolTip(p, s) end)
 	setFixedSize(p, W, H)
-	local n = { kind = kind, window = hold(window), button = hold(p), strip = hold(strip), view = hold(view), items = {}, shown = false, since = ticks() }
+	local n = { kind = kind, window = hold(window), button = hold(p), strip = hold(strip), view = hold(view), items = {}, shown = false }
 	entries[#entries + 1] = n
 	byButton[id(p)] = n
 	installFilter(p, filter)
@@ -407,7 +490,7 @@ local function add(kind, window)
 	collect(n)
 	arrange(n, true)
 end
-local function look()
+function look()
 	arranging = false
 	local now = seen("Spline") and seen("Keyframes")
 	if now ~= both then      -- Keyframes+ reads this from our window
@@ -438,6 +521,11 @@ local function look()
 	for _, kind in ipairs(KINDS) do
 		local new = {}
 		below(area.p, kind.meta, function(w) if not have[id(w)] then new[#new + 1] = w end end)
+		local list = ptr1()      -- undocked ones
+		topLevels(list)
+		each(list, function(t)
+			if class(t) == "Fusion::FloatViewFrame" then below(t, kind.meta, function(w) if not have[id(w)] then new[#new + 1] = w end end) end
+		end)
 		for _, w in ipairs(new) do add(kind, w) end
 	end
 	return true
@@ -454,19 +542,25 @@ local function onKey(vk, repeated)                               -- true: it was
 	local mods = (keyState(0x10) < 0 and 1 or 0) + (keyState(0x11) < 0 and 2 or 0) + (keyState(0x12) < 0 and 4 or 0)
 	if not k[mods] or keyState(0x5B) < 0 or keyState(0x5C) < 0 then return false end
 	if popup() ~= nil or modal() ~= nil then return false end
-	local w = focusWidget()
-	if w == nil then return false end
+	local w, since = focusWidget(), ticks() - lastTime
+	local soon = since >= 0 and since < 1000      -- soon: right after a switch the keyboard may still be on its way to the view
+	if w == nil then
+		if soon and activeTop() ~= nil and not repeated then post(main, 0x8001, 1, 0) return true end
+		return false
+	end
 	for _, c in ipairs(TYPING) do if inherits(w, c) then return false end end
 	for _ = 1, 20 do
 		local n = byView[id(w)]
 		if n then
-			if both or not alive(n.button) or not isVisible(w) then return false end
-			if not repeated then post(main, 0x8001, id(n.button.p), 0) end
+			if n.kind.view == "Keyframes" and getProp(main, "Drawn") == 2 then return false end      -- something is typed in the panel, it gets the key next
+			if both or not alive(n.button) or not (soon or isVisible(w)) then return false end
+			if not repeated then post(main, 0x8001, 1, 0) end
 			return true
 		end
 		w = parentOf(w)
-		if w == nil then return false end
+		if w == nil then break end
 	end
+	if soon and not both and not repeated then post(main, 0x8001, 1, 0) return true end
 	return false
 end
 local keyCallback
@@ -497,122 +591,29 @@ local function readKeys(off)
 	for _, n in ipairs(entries) do if alive(n.button) then withString(n.kind.tip .. keyNames, function(q) setToolTip(n.button.p, q) end) end end
 end
 
--- ---------------- keys passed on ----------------
--- The panel has the keyboard but no use for a key: Resolve gets it, as if its own Keyframes view had the keyboard. The panel
--- keeps the keyboard meanwhile, so what is typed next can't go astray: only Qt is told that the view has the focus, and the
--- key goes to Resolve's window as a message. A moment later we look: if the key opened a menu, a dialog or a field, or went
--- to another view, the keyboard goes there. "Passed" tells the panel: 4 * its number for the key + 1, or + 2 if the keyboard went.
-local getFocus, winFocus = fn(USER, "GetFocus", "void*(*)(void)"), fn(USER, "SetFocus", "void*(*)(void*)")
-local foreground, scanOf = fn(USER, "GetForegroundWindow", "void*(*)(void)"), fn(USER, "MapVirtualKeyA", "unsigned(*)(unsigned, unsigned)")
-local winId, windowOf = fn(WIDGETS, "?winId@QWidget@@QEBA_KXZ", "uintptr_t(*)(const void*)"), fn(WIDGETS, "?window@QWidget@@QEBAPEAV1@XZ", "void*(*)(const void*)")
-local widgetAt, focusProxy = fn(WIDGETS, "?find@QWidget@@SAPEAV1@_K@Z", "void*(*)(uintptr_t)"), fn(WIDGETS, "?focusProxy@QWidget@@QEBAPEAV1@XZ", "void*(*)(const void*)")
-local activeWindow = fn(WIDGETS, "?activeWindow@QApplication@@SAPEAVQWidget@@XZ", "void*(*)(void)")
-local setActiveWindow = fn(WIDGETS, "?setActiveWindow@QApplication@@SAXPEAVQWidget@@@Z", "void(*)(void*)")
-local getKeys, setKeys = fn(USER, "GetKeyboardState", "int(*)(unsigned char*)"), fn(USER, "SetKeyboardState", "int(*)(const unsigned char*)")
-local EXTENDED = {}
-for _, k in ipairs{ 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x6F } do EXTENDED[k] = 1 end
-local MODS = { { 1, 0x10, 0xA0, 0xA1 }, { 2, 0x11, 0xA2, 0xA3 }, { 4, 0x12, 0xA4, 0xA5 } }      -- Shift, Ctrl, Alt: any, left, right
-local keysNow, keysWere = ffi.new("unsigned char[256]"), ffi.new("unsigned char[256]")
-local passing
--- the open Keyframes view, and the part of it that takes the focus. Not in its first second: its comp may still be loading
-local function keyframes()
-	for _, n in ipairs(entries) do
-		if n.kind.view == "Keyframes" and alive(n.window) and isVisible(n.window.p) and ticks() - n.since > 1000 then
-			local w = n.window.p
-			while focusProxy(w) ~= nil do w = focusProxy(w) end
-			return n.window, w
-		end
-	end
-end
-local function passed(p, stays)
-	passing = nil
-	killTimer(main, 4)
-	setProp(main, "Passed", p.number * 4 + (stays and 2 or 1))
-end
-local function keysBack(p)
-	if p.keys then p.keys = nil setKeys(keysWere) end
-end
--- The panel took the keyboard. Resolve's own views would have the focus after such a click; without this a field that was
--- typed into last (the frame number) would keep it, and get what is typed once Resolve has the keyboard again
-local function panelTook()
-	local _, w = keyframes()
-	if w and not passing and popup() == nil and modal() == nil then setFocus(w, 7) end
-end
--- Qt is told again that its window has no keyboard, but only if that is so: the panel may have given it back meanwhile (a
--- switch right after a key), and Qt would then ignore every key until the next click
-local function rest()
-	local f = getFocus()
-	if f == nil or widgetAt(ffi.cast(uptr, f)) == nil then setActiveWindow(nil) end
-end
+-- ---------------- the keyboard after a switch ----------------
 -- After a switch from the panel Qt may only now learn that its window has the keyboard again, and then puts the focus
--- somewhere else (the time ruler). So for a moment we see to it that it is in the new view, unless a mouse button is pressed
+-- somewhere else (the time ruler). So for a moment we see to it that it is in the new view, unless a mouse button is pressed.
+-- The mouse is told about the new view twice: the panel comes up a moment after the view
 local function landNow()
 	local l = landing
 	landing = nil      -- an error ends it
-	if not l or ticks() - l.since > 400 or held() or popup() ~= nil or modal() ~= nil or not alive(l.window) or not isVisible(l.window.p) then return end
+	if not l or ticks() - l.since > 700 or held() or popup() ~= nil or modal() ~= nil or not alive(l.window) or not isVisible(l.window.p) then return end
 	landing = l
-	if activeWindow() ~= windowOf(l.window.p) then return end      -- not yet
+	local age = ticks() - l.since
+	if l.touched == 0 or l.touched == 1 and age > 120 or l.touched == 2 and age > 350 then
+		l.touched = l.touched + 1
+		touch(l.window.p)
+		if not alive(l.window) then return end
+	end
+	if activeTop() ~= topOf(l.window.p) then return end      -- not yet
 	local w = focusWidget()
 	for _ = 1, 20 do
 		if w == nil then break end
-		if w == l.window.p then return end
+		if w == l.window.p or w == l.view.p then return end      -- the view: the panel in it has the keyboard for a moment (lend() in view.c)
 		w = parentOf(w)
 	end
 	setFocus(l.window.p, 7)
-end
-local function passKey(what, number)
-	if passing then keysBack(passing) passed(passing, false) end
-	local vk, mods = bit.band(what, 0xFF), bit.rshift(what, 8)
-	local p = { number = number, looks = 0 }
-	local window, w = keyframes()
-	if not w or held() or popup() ~= nil or modal() ~= nil then return passed(p, false) end
-	p.window, p.focus, p.top = window, hold(w), hold(windowOf(w))
-	p.root = ffi.cast(voidp, winId(p.top.p))
-	if foreground() ~= p.root then return passed(p, false) end
-	local was = activeWindow()
-	p.woke = was ~= p.top.p
-	if p.woke then setActiveWindow(p.top.p) end                   -- Fusion may react to it, so look again
-	if alive(p.focus) then setFocus(w, 7) end
-	if not alive(p.focus) or focusWidget() ~= w then              -- never into anything else
-		if p.woke then rest() end
-		return passed(p, false)
-	end
-	-- Shift, Ctrl and Alt as they were when the key was pressed; they may be up again by now
-	getKeys(keysWere)
-	ffi.copy(keysNow, keysWere, 256)
-	for _, m in ipairs(MODS) do
-		local want = bit.band(mods, m[1]) ~= 0
-		if want ~= (keysNow[m[2]] >= 128) then
-			p.keys = true
-			keysNow[m[2]], keysNow[m[3]], keysNow[m[4]] = want and 128 or 0, want and 128 or 0, 0
-		end
-	end
-	if p.keys then setKeys(keysNow) end
-	passing = p
-	local alt = mods == 4 or mods == 5
-	local l = 1 + scanOf(vk, 0) * 65536 + (EXTENDED[vk] or 0) * 16777216 + (alt and 0x20000000 or 0)
-	post(p.root, alt and 0x104 or 0x100, vk, l)
-	post(p.root, alt and 0x105 or 0x101, vk, l + 0xC0000000)
-	post(main, 0x8007, 1, 0)                                      -- comes after them, also when the key opened a dialog
-end
-local function keyUsed()
-	if not passing then return end
-	keysBack(passing)
-	setTimer(main, 4, 35, nil)
-end
-local function passNow()
-	local p = passing
-	if not p then killTimer(main, 4) return end
-	if popup() ~= nil or modal() ~= nil or foreground() ~= p.root or not alive(p.window) or not isVisible(p.window.p) or not alive(p.focus) or focusWidget() ~= p.focus.p then
-		-- a dialog gets the keyboard by itself, anything inside Resolve's window needs it from us
-		local f = getFocus()
-		if foreground() == p.root and (f == nil or widgetAt(ffi.cast(uptr, f)) == nil) then winFocus(p.root) end
-		return passed(p, true)
-	end
-	p.looks = p.looks + 1
-	if p.looks < 2 then return end
-	if p.woke then rest() end
-	passed(p, false)
 end
 
 -- ---------------- messages ----------------
@@ -663,12 +664,6 @@ local function onMessage(h, msg, w, l)
 	elseif msg == 0x113 and tonumber(w) == 5 then
 		guard("landing", landNow)
 		if not landing then killTimer(h, 5) end
-	elseif msg == 0x113 and tonumber(w) == 4 then
-		passNow()
-	elseif msg == 0x8007 then                                        -- 1: a key passed on has been used, 0: the panel took the keyboard
-		if tonumber(w) == 1 then keyUsed() else panelTook() end
-	elseif msg == 0x8006 then                                        -- key number + 256 * (1 Shift + 2 Ctrl + 4 Alt), the panel's number for it
-		passKey(tonumber(w), tonumber(l))
 	elseif msg == 0x8003 then                                        -- a view came or went (while dragging: timer 1 sees it later)
 		asked = false
 		if not held() then look() end
@@ -677,6 +672,8 @@ local function onMessage(h, msg, w, l)
 		panel = openProcess(0x100000, 0, tonumber(w))                  -- SYNCHRONIZE
 		if panel == nil then panel = nil end
 		alone = ticks()
+	elseif msg == 0x8006 then                                        -- the panel opened or closed the view
+		if not held() then light("Keyframes", true, tonumber(w) == 0) end
 	elseif msg == 0x8004 then                                        -- another key was set
 		readKeys()
 	elseif msg == 0x113 and tonumber(w) == 1 then
@@ -687,19 +684,17 @@ local function onMessage(h, msg, w, l)
 		if now ~= found then found = now setTimer(h, 1, now and 700 or 4000, nil) if now then log("icons: " .. #entries) end end
 	elseif msg == 0x8001 then                                        -- an icon in Resolve (its address), or the one in Keyframes+ (0)
 		local n = byButton[tonumber(w)]
-		if tonumber(w) == 0 then
-			for _, m in ipairs(entries) do if m.kind.view == "Keyframes" and alive(m.window) and isVisible(m.window.p) then n = m break end end
+		if tonumber(w) < 2 then
+			for _, m in ipairs(entries) do if (tonumber(w) == 1 or m.kind.view == "Keyframes") and alive(m.window) and isVisible(m.window.p) then n = m break end end
 		end
-		if n then switch(n, tonumber(w) == 0) end
+		if n then switch(n, tonumber(w) == 0 and "panel" or tonumber(w) == 1 and "key" or "icon") end
 	elseif msg == 0x8002 or msg == 0x113 then                        -- take everything out again
 		if held() then setTimer(h, 3, 100, nil) return 1 end
 		killTimer(h, 3)
 		killTimer(h, 1)
 		killTimer(h, 2)
-		killTimer(h, 4)
 		killTimer(h, 5)
-		if passing then keysBack(passing) end
-		ticking, passing, landing = nil, nil, nil
+		ticking, landing = nil, nil
 		readKeys(true)
 		for _, n in ipairs(entries) do if alive(n.view) then removeFilter(n.view.p, filter) end if alive(n.window) then guard("off", arrange, n, true, true) end end
 		for _, n in ipairs(entries) do for _, i in ipairs(n.items) do if alive(i) then removeFilter(i.p, filter) end end end
@@ -711,7 +706,7 @@ local function onMessage(h, msg, w, l)
 	return 1
 end
 windowCallback = ffi.cast("VS_PROC", function(h, msg, w, l)
-	if msg == 0x113 or msg >= 0x8001 and msg <= 0x8007 then return guard("message " .. msg, onMessage, h, msg, w, l) or 0 end
+	if msg == 0x113 or msg >= 0x8001 and msg <= 0x8006 then return guard("message " .. msg, onMessage, h, msg, w, l) or 0 end
 	return defProc(h, msg, w, l)
 end)
 local c = ffi.new("VS_CLASS")
@@ -721,7 +716,6 @@ if register(c) == 0 then error("it is here already", 0) end
 main = createWindow(0, "KeyframesPlus.ViewSwitch", NAME, 0, 0, 0, 0, 0, -3, nil, c.instance, nil)      -- -3: only for messages
 if main == nil then unregister(c.name, c.instance) error("no message window", 0) end
 setTimer(main, 1, 700, nil)
-setProp(main, "Passed", 1)
 guard("keys", readKeys)
 do      -- without them the switch still works
 	local fine, f = pcall(tickFunctions)

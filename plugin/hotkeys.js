@@ -1,5 +1,5 @@
 // Which keys mean something in Fusion's own Keyframes view. The panel passes every key it doesn't use itself on to Resolve
-// (viewswitch.js, js/input.js), and the view behind the panel gets it first: a key bound there would change something nobody sees.
+// (js/nativepage.js, js/input.js), and the view behind the panel gets it first: a key bound there would change something nobody sees.
 // Resolve's Keyboard Customization saves Fusion's whole hotkey list in keyboard.preset.xml, but only once somebody has made a
 // preset of their own; the .fu files are what Fusion's list is made from. Both are read, and what is found adds up.
 // Keys fixed in the view's program code are in no such file: js/input.js has those.

@@ -4,9 +4,16 @@
 
 // ---------------- drawing ----------------
 let drawQueued = false;
-function redraw() { shareSelSoon(); if (!drawQueued) { drawQueued = true; requestAnimationFrame(draw); } }
+// redrawView: only what is seen of the comp has changed (scrolled, zoomed, another row or frame under the mouse), not the
+// keys, the selection or the settings. What hangs on those is worked out once after every redraw()
+let dataNew = true;
+function redraw() { dataNew = true; shareSelSoon(); curvesSoon(); redrawView(); }
+function redrawView() { if (!drawQueued) { drawQueued = true; if (NATIVE) nativeSoon(); else requestAnimationFrame(draw); } }
+// scrolling keeps the rows as they are: only the end of the list stops it
+function keepY() { V.y0 = Math.min(Math.max(0, V.y0), Math.max(0, rows.length * V.ROW - (H - V.RH - SB - 6))); }
 
 function resize() {
+  if (NATIVE) { nativeSize(); return; }
   dpr = window.devicePixelRatio || 1;
   const r = cv.getBoundingClientRect();
   W = Math.max(1, Math.floor(r.width)); H = Math.max(1, Math.floor(r.height));
@@ -38,6 +45,10 @@ function selRing(x, y, kind, r) {
   ctx.lineWidth = 1; ctx.strokeStyle = C.keySel; ctx.stroke();
 }
 function shape(x, y, kind, r, fill) {
+  if (NATIVE) { ctx.sprite(kind, r, fill, x, y, r + (C.keyGlow ? 10 : 5), shapeDrawn); return; }
+  shapeDrawn(x, y, kind, r, fill);
+}
+function shapeDrawn(x, y, kind, r, fill) {
   if (needsRing(fill)) { shapeOnly(x, y, kind, r, fill); selRing(x, y, kind, r); return; }
   shapeOnly(x, y, kind, r, fill);
 }
@@ -70,37 +81,45 @@ function shapeOnly(x, y, kind, r, fill) {
 }
 // keys of one curve. Dense baked / tracked curves: a run of 3+ keys closer than 2 px with the same look is one band
 // (it looks the same as the overlapping glyphs, which cost one fill + stroke each), with its first and last key drawn
+const VK = [], VX = [], VON = [];      // the visible keys: key, x, selected
 function drawKeyRun(s, cy, tx, base, dim) {
-  const ks = M.keys[s] || [], all = curveKeysOf(s), R = KEY_R(), vis = [], pt = isPathXY(s);
-  for (const k of ks) { const x = xOf(k.t); if (x < tx - 8 || x > W + 8) continue; vis.push({ k, x, on: sel.has(id(s, k.t)) }); }
-  const one = (v) => {
-    if (v.on && dim) ctx.globalAlpha = 1;
-    shape(v.x, cy, pt ? pathKind(v.k, all) : kindOf(v.k, all), R, v.on ? C.keySel : base);
-    if (pt) pointMark(v.x, cy, R, v.on ? C.keySel : base);
-    if (v.on && dim) ctx.globalAlpha = C.dimAlpha || 0.45;
+  const ks = M.keys[s] || [], all = curveKeysOf(s), R = KEY_R(), pt = isPathXY(s), some = sel.size > 0; let n = 0;
+  for (let i = 0; i < ks.length; i++) { const k = ks[i], x = xOf(k.t); if (x < tx - 8 || x > W + 8) continue; VK[n] = k; VX[n] = x; VON[n++] = some && sel.has(id(s, k.t)); }
+  const one = (i) => {
+    const k = VK[i], x = VX[i], on = VON[i], fill = on ? C.keySel : base;
+    if (on && dim) ctx.globalAlpha = 1;
+    shape(x, cy, pt ? pathKind(k, all) : kindOf(k, all), R, fill);
+    if (pt) pointMark(x, cy, R, fill);
+    if (on && dim) ctx.globalAlpha = C.dimAlpha || 0.45;
   };
-  for (let i = 0; i < vis.length;) {
+  for (let i = 0; i < n;) {
     let j = i;
-    while (j + 1 < vis.length && vis[j + 1].x - vis[j].x < 2 && vis[j + 1].on === vis[i].on) j++;
+    while (j + 1 < n && VX[j + 1] - VX[j] < 2 && VON[j + 1] === VON[i]) j++;
     if (j - i >= 2) {
-      const a = vis[i], b = vis[j], h = Math.round(R * 1.6);
-      if (a.on && dim) ctx.globalAlpha = 1;
-      ctx.fillStyle = a.on ? C.keySel : base; ctx.fillRect(a.x, cy - h / 2, b.x - a.x, h);
-      ctx.lineWidth = 1; ctx.strokeStyle = C.keyStroke; ctx.strokeRect(a.x, cy - h / 2 - 0.5, b.x - a.x, h + 1);
-      if (a.on && dim) ctx.globalAlpha = C.dimAlpha || 0.45;
-      one(a); one(b);
-    } else for (let q = i; q <= j; q++) one(vis[q]);
+      const ax = VX[i], w = VX[j] - ax, on = VON[i], h = Math.round(R * 1.6);
+      if (on && dim) ctx.globalAlpha = 1;
+      ctx.fillStyle = on ? C.keySel : base; ctx.fillRect(ax, cy - h / 2, w, h);
+      ctx.lineWidth = 1; ctx.strokeStyle = C.keyStroke; ctx.strokeRect(ax, cy - h / 2 - 0.5, w, h + 1);
+      if (on && dim) ctx.globalAlpha = C.dimAlpha || 0.45;
+      one(i); one(j);
+    } else for (let q = i; q <= j; q++) one(q);
     i = j + 1;
   }
 }
+// a function of texts and numbers that is asked for the same few things in every picture
+const kept1 = (f) => { const m = new Map(); return (a) => { let r = m.get(a); if (r === undefined) { if (m.size > 500) m.clear(); m.set(a, r = f(a)); } return r; }; };
+const kept2 = (f) => { const of = new Map(); return (a, b) => { let m = of.get(a); if (!m) { if (of.size > 500) of.clear(); of.set(a, m = new Map()); } let r = m.get(b); if (r === undefined) { if (m.size > 100) m.clear(); m.set(b, r = f(a, b)); } return r; }; };
 const greyOf = (hex) => { if (!isHex6(hex)) return hex; const v = Math.round([1, 3, 5].reduce((a, i) => a + parseInt(hex.slice(i, i + 2), 16), 0) / 3).toString(16).padStart(2, '0'); return '#' + v + v + v; };
-const rgbaOf = (hex, a) => 'rgba(' + [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(',') + ',' + a + ')';
+const rgbaOf = kept2((hex, a) => 'rgba(' + [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(',') + ',' + a + ')');
 // name column positions (a node-colour tile pushes the names right)
 const NAME_X = () => (C.toolTile ? 40 : 26), CTRL_X = () => (C.toolTile ? 44 : 40);
+const tileCol = (tile) => '#' + tile.map((v) => Math.max(0, Math.min(255, Math.round(v * 255))).toString(16).padStart(2, '0')).join('');
 // the node colour of a tool: its own tile colour if set, else its category's
+let tlOf = null, tlByName = new Map();      // M.tl by name: M.tl is replaced as a whole, never changed
 function nodeColOf(tool) {
-  const e = M.tl.find((x) => x.name === tool.name);
-  if (e && e.tile) return '#' + e.tile.map((v) => Math.max(0, Math.min(255, Math.round(v * 255))).toString(16).padStart(2, '0')).join('');
+  if (tlOf !== M.tl) { tlOf = M.tl; tlByName = new Map(); for (const x of M.tl) if (!tlByName.has(x.name)) tlByName.set(x.name, x); }
+  const e = tlByName.get(tool.name);
+  if (e && e.tile) return tileCol(e.tile);
   return NODE_COLORS[((e && e.cat) || tool.cat || '').split('\\')[0]] || null;
 }
 
@@ -116,7 +135,11 @@ function pointMark(x, cy, R, fill) {
   const u = Math.max(1, Math.round(dpr)) / dpr;   // one lock pixel = whole device pixels
   const snap = (v) => Math.round(v * dpr) / dpr;
   const x0 = snap(x + R * 0.8) - Math.floor(w / 2) * u, y0 = snap(cy - R * 0.75) - Math.floor(h / 2) * u;
-  const on = (i, j) => j >= 0 && j < h && i >= 0 && i < w && map[j][i] === 'X';
+  if (NATIVE) { ctx.sprite('lock', w, fill, x0, y0, 12, (x1, y1) => lockDrawn(x1, y1, map, u, fill)); return; }
+  lockDrawn(x0, y0, map, u, fill);
+}
+function lockDrawn(x0, y0, map, u, fill) {
+  const w = map[0].length, h = map.length, on = (i, j) => j >= 0 && j < h && i >= 0 && i < w && map[j][i] === 'X';
   // dark edge: every pixel touching the lock, so the shackle's inside and the keyhole read dark over the key too
   ctx.fillStyle = C.keyStroke || '#111';
   for (let j = -1; j <= h; j++) for (let i = -1; i <= w; i++) {
@@ -136,35 +159,53 @@ function pathKind(k, ks) {
 }
 // ks: the key's spline (optional). Fusion keeps the Linear flag when you drag a handle in its Spline view,
 // but then draws the curve from the handles: only call it linear while the handles still lie on the straight line.
+let lastAt = 0;      // keys are asked for one after the other
+function placeOf(k, ks) { if (ks[lastAt] !== k && ks[++lastAt] !== k) lastAt = Math.max(0, ks.indexOf(k)); return ks[lastAt] === k ? lastAt : -1; }
+const offLine = (k, ht, hv, o) => { if (ht == null || !o || o.t === k.t) return false; const sl = (o.v - k.v) / (o.t - k.t); return Math.abs(hv - sl * ht) > 1e-4 + 1e-3 * Math.abs(o.v - k.v); };
 function onLine(k, ks) {
-  const i = ks.indexOf(k); if (i < 0) return true;
-  const p = ks[i - 1], n = ks[i + 1];
-  const off = (ht, hv, o) => { if (ht == null || !o || o.t === k.t) return false; const sl = (o.v - k.v) / (o.t - k.t); return Math.abs(hv - sl * ht) > 1e-4 + 1e-3 * Math.abs(o.v - k.v); };
-  return !(off(k.lt, k.lv, p) || off(k.rt, k.rv, n));
+  const i = placeOf(k, ks); if (i < 0) return true;
+  return !(offLine(k, k.lt, k.lv, ks[i - 1]) || offLine(k, k.rt, k.rv, ks[i + 1]));
 }
 function kindOf(k, ks) {
-  const f = k.f || [];
-  if (f.includes('StepIn')) return 'stepIn';
-  if (f.includes('StepOut')) return 'stepOut';
-  if (f.includes('Linear') && (!ks || onLine(k, ks))) return 'linear';
+  const f = k.f;
+  if (f && f.length) {
+    if (f.includes('StepIn')) return 'stepIn';
+    if (f.includes('StepOut')) return 'stepOut';
+    if (f.includes('Linear') && (!ks || onLine(k, ks))) return 'linear';
+  }
   const flatL = k.lt == null || Math.abs(k.lv || 0) < 1e-9, flatR = k.rt == null || Math.abs(k.rv || 0) < 1e-9;
   if ((k.lt != null || k.rt != null) && flatL && flatR) return 'ease';
   // no Linear flag, but every handle lies on the straight line to its neighbour: Fusion draws it straight
   // (the first point of a Path gets no Linear flag, only a handle a third of the way to the next point)
-  if (ks && (k.lt != null || k.rt != null) && ks.includes(k) && onLine(k, ks)) return 'linear';
+  if (ks && (k.lt != null || k.rt != null) && placeOf(k, ks) >= 0 && onLine(k, ks)) return 'linear';
   return 'smooth';
 }
 
-let lastViewKey = '';
+let bottomT = null, bottomAt = -1e9;
+function bottomNow() { bottomT = null; bottomAt = performance.now(); updateBottom(); }
+let lastViewKey = '', lastActive = null, lastPpf = 0, searchAt = '';
 function draw() {
   drawQueued = false;
-  if (typeof placeSearch === 'function') placeSearch();
+  const all = dataNew, at = NATIVE ? N_.top + ' ' + V.RH + ' ' + V.LW : ''; dataNew = false;
+  if ((!NATIVE || at !== searchAt) && typeof placeSearch === 'function') { searchAt = at; placeSearch(); }      // it asks for the page's layout
   const vk = V.f0.toFixed(2) + V.ppf.toFixed(4) + V.y0; if (vk !== lastViewKey) { lastViewKey = vk; saveView(); }
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (NATIVE) nativeDraw();
+  else { ctx.setTransform(dpr, 0, 0, dpr, 0, 0); drawScene(W, H); drawOver(); }
+  const on = document.activeElement;      // a field that was left shows the key's values again
+  if (all || on !== lastActive) {
+    lastActive = on; clearTimeout(bottomT); bottomT = null;
+    // drawn by Fusion, every number that changes there is a new picture of the page: enough of them while keys are dragged
+    const wait = NATIVE && act && SNAP_DRAGS[act.type] ? bottomAt + 50 - performance.now() : 0;
+    if (wait > 0) bottomT = setTimeout(bottomNow, wait); else bottomNow();
+  }
+  if (V.ppf !== lastPpf || on === zs) { lastPpf = on === zs ? 0 : V.ppf; syncZoom(); }
+}
+// everything that moves with the view. vw, vh: the view's size; drawn is W x H, which is more when Fusion draws
+function drawScene(vw, vh) {
   ctx.fillStyle = C.bg; ctx.fillRect(0, 0, W, H);
   if (C.sideBg) { ctx.fillStyle = C.sideBg; ctx.fillRect(0, 0, V.LW, H); }   // skin option: own sidebar tone
   if (C.trackShade) {   // skin option: the track darkens towards the bottom, like a lit stage
-    const g = ctx.createLinearGradient(0, V.RH, 0, H); g.addColorStop(0, 'rgba(255,255,255,0.025)'); g.addColorStop(1, 'rgba(0,0,0,0.22)');
+    const g = ctx.createLinearGradient(0, V.RH, 0, vh); for (let i = 0; i <= 16; i++) { const t = i / 16, v = Math.round(255 * (1 - t)); g.addColorStop(t, `rgba(${v},${v},${v},${(0.025 + 0.195 * t).toFixed(4)})`); }   // white to black in steps: a canvas and Qt mix the two differently
     ctx.fillStyle = g; ctx.fillRect(V.LW, V.RH, W - V.LW, H - V.RH);
   }
   const tx = TX(), tw = TW();
@@ -208,13 +249,14 @@ function draw() {
   const i0 = Math.max(0, Math.floor(V.y0 / V.ROW)), i1 = Math.min(rows.length, i0 + Math.ceil(H / V.ROW) + 1);
   for (let i = i0; i < i1; i++) {
     const row = rows[i], y = yOfRow(i), cy = y + V.ROW / 2;
-    const isSel = M.sel.includes(row.tool.name);
-    const rs = rowSel.has(rowKey(row));
+    const isSel = toolOn(row.tool.name);
+    const rs = rowOn(row);
+    timesRow = null;
     const dim = C.spotlight && M.sel.length > 0 && !isSel;
     if (C.spotlight && isSel) {   // the selected tools sit on a lifted band
       ctx.fillStyle = C.spotBg; ctx.fillRect(0, y, W, V.ROW);
       if (C.stageGlow) {   // light falls on the band around the playhead
-        const gx = xOf(M.time), g = ctx.createRadialGradient(gx, y + V.ROW / 2, 0, gx, y + V.ROW / 2, Math.max(260, (W - V.LW) * 0.45));
+        const gx = xOf(M.time), g = ctx.createRadialGradient(gx, y + V.ROW / 2, 0, gx, y + V.ROW / 2, Math.max(260, (vw - V.LW) * 0.45));
         const lc = mixHex(C.accent, '#ffffff', 0.7);   // the light is mostly white, only tinted by the accent (a red stage looked like a warning)
         g.addColorStop(0, rgbaOf(lc, 0.13)); g.addColorStop(1, rgbaOf(lc, 0));
         ctx.fillStyle = g; ctx.fillRect(V.LW, y, W - V.LW, V.ROW);
@@ -228,7 +270,7 @@ function draw() {
     if (C.plotBg && row.type === 'ctrl' && row.r.s) { ctx.fillStyle = C.plotBg; ctx.fillRect(V.LW, y, W - V.LW, V.ROW); }   // skin option: control rows as darker plot wells
     if (C.rowLine) { ctx.fillStyle = C.rowLine; ctx.fillRect(V.LW, y + V.ROW - 1, W - V.LW, 1); }
     if (i % 2 && C.rowAlt) { ctx.fillStyle = C.rowAlt; ctx.fillRect(V.LW, y, W - V.LW, V.ROW); }   // every other track row slightly lighter (not the sidebar)
-    if (rowSel.has(rowKey(row))) { ctx.fillStyle = C.nameRowSel; ctx.fillRect(0, y, V.LW, V.ROW); }
+    if (rs) { ctx.fillStyle = C.nameRowSel; ctx.fillRect(0, y, V.LW, V.ROW); }
     // tools selected in Fusion: a neutral grey shade on the name, only when the list shows all tools (with
     // "Show only selected tools" every row is selected, so the shade would mean nothing)
     else if (row.type === 'tool' && isSel && !UI.onlySel) { ctx.fillStyle = C.fusionSel || greyOf(C.rowSel); ctx.fillRect(0, y, V.LW, V.ROW); }
@@ -254,13 +296,13 @@ function draw() {
       const r = row.r;
       if (C.indentGuides && !row.flat) { const nc = C.guideByNode && nodeColOf(row.tool); ctx.fillStyle = nc ? rgbaOf(nc, 0.45) : 'rgba(255,255,255,0.08)'; ctx.fillRect(ind + 14, y, 1, V.ROW); }
       ctx.fillStyle = C.nameDim;
-      const hid = ctlHidden(row.tool, r);
+      const hid = hidCtl.size > 0 && ctlHidden(row.tool, r);
       if (hid) { ctx.globalAlpha = 0.45; ctx.font = 'italic ' + FONT; }
       if (row.flat) {   // reveal mode: no tool rows, so the control carries its tool's name
         ctx.fillStyle = C.via; clipText(row.tool.name + ' ›', 10, cy, V.LW - 16 - navRoom(row));
         const w = ctx.measureText(row.tool.name + ' › ').width;
-        ctx.fillStyle = rowSel.has(rowKey(row)) ? C.nameSel : C.name;
-        clipText(r.label + (r.via && !r.path ? ' › ' + r.sub : ''), 10 + w, cy, V.LW - 16 - w - navRoom(row));
+        ctx.fillStyle = rs ? C.nameSel : C.name;
+        clipText(r.label + viaSub(r), 10 + w, cy, V.LW - 16 - w - navRoom(row));
         if (r.kind === 'expr') drawExtraTrack(row, y, cy);
       } else if (r.kind === 'static') { ctx.fillStyle = C.static; clipText(r.label, ctrlX, cy, V.LW - ctrlX - 6 - navRoom(row)); }
       else if (r.kind === 'expr' || r.kind === 'mod') {
@@ -269,7 +311,7 @@ function draw() {
       } else if (r.via) {
         clipText(r.label, ctrlX, cy, V.LW - ctrlX - 6 - navRoom(row));
         const w = ctx.measureText(r.label).width;
-        ctx.fillStyle = C.via; clipText((r.path ? '' : ' › ' + r.sub) + '  (' + r.via + ')', ctrlX + w, cy, V.LW - ctrlX - 6 - w - navRoom(row));
+        ctx.fillStyle = C.via; clipText(viaSub(r) + '  (' + r.via + ')', ctrlX + w, cy, V.LW - ctrlX - 6 - w - navRoom(row));
       } else clipText(r.label, ctrlX, cy, V.LW - ctrlX - 6 - navRoom(row));
       if (hid) { ctx.globalAlpha = dim ? C.dimAlpha || 0.45 : 1; ctx.font = FONT; }
     }
@@ -294,11 +336,22 @@ function draw() {
     ctx.restore();
     ctx.globalAlpha = 1;
   }
+  timesRow = null;
   ctx.restore();
 
   // divider between names and track
   ctx.fillStyle = C.divider; ctx.fillRect(V.LW - 1, 0, 1, H);
-
+}
+const rowOn = (row) => rowSel.size > 0 && rowSel.has(rowKey(row));
+let selOf = null, selNames = new Set();      // M.sel is replaced as a whole too
+const toolOn = (name) => { if (selOf !== M.sel) { selOf = M.sel; selNames = new Set(selOf); } return selNames.has(name); };
+// a row's key times, worked out once while it is drawn
+let timesRow = null, timesNow = null;
+function timesOf(row) { if (row !== timesRow) { timesNow = keyTimesOfRow(row); timesRow = row; } return timesNow; }
+// what lies over the rows. ctx.part (only when Fusion draws): what follows belongs to the right (1, 0) or lower (0, 1) edge
+function drawOver() {
+  const tx = TX();
+  if (NATIVE) ctx.part(0, 0);
   if (UI.stretch) drawStretch();
 
   // box select
@@ -311,6 +364,7 @@ function draw() {
   drawScrollbars();
 
   // playhead
+  if (NATIVE) ctx.part(0, 0);
   const px = (playing ? xOf(dispTime()) : Math.round(xOf(M.time))) + 0.5;
   if (C.playGlow) { ctx.save(); ctx.shadowColor = isHex6(C.playHead) ? rgbaOf(C.playHead, 0.55) : C.playHead; ctx.shadowBlur = 5; }   // skin option: the playhead glows
   if (px >= tx && px <= W && C.playStyle === 'flag') {
@@ -338,8 +392,6 @@ function draw() {
     head(); ctx.strokeStyle = C.playHeadStroke; ctx.lineWidth = 1; ctx.stroke();
   }
   if (C.playGlow) ctx.restore();
-  updateBottom();
-  syncZoom();
 }
 
 // native look: a cap at each end (flat top, slanted inner bottom) and a translucent band between them
@@ -399,17 +451,17 @@ const NAV_W = 44;   // from the first arrow to the right edge
 // room the arrows / key button take on a row: none where nothing is drawn there
 function navRoom(row) {
   if (row.type === 'ctrl') return row.r.kind === 'expr' || row.r.kind === 'mod' ? 0 : NAV_W;
-  return !row.open && keyTimesOfRow(row).length ? NAV_W : 0;   // an open tool row: its controls carry the arrows
+  return !row.open && timesOf(row).length ? NAV_W : 0;   // an open tool row: its controls carry the arrows
 }
 const navX = () => ({ prev: V.LW - 38, key: V.LW - 25, next: V.LW - 12 });
 function keyAtTime(s) { return (M.keys[s] || []).find((k) => Math.abs(k.t - M.time) < 1e-6); }
 function drawNav(row, cy, i) {
   if (row.type === 'ctrl' && (row.r.kind === 'expr' || row.r.kind === 'mod')) return;
   if (row.type === 'tool' && row.open) return;
-  const ts = keyTimesOfRow(row);
+  const ts = timesOf(row);
   if (!ts.length && row.type === 'tool') return;
   const n = navX();
-  if (C.navSel && i !== hoverRow && !rowSel.has(rowKey(row)) && !M.sel.includes(row.tool.name)) {
+  if (C.navSel && i !== hoverRow && !rowOn(row) && !toolOn(row.tool.name)) {
     // quiet: only a small key mark on control rows (accent when a key sits at the playhead)
     if (row.type === 'ctrl' && !isPathXY(row.r.s)) {
       const on = !!rowKeyAt(row);
@@ -467,15 +519,23 @@ function navClick(row, x) {
 }
 
 function drawSummaryKeys(row, cy, tx, onBar) {
-  const ss = splinesOfRow(row);
-  for (const t of keyTimesOfRow(row)) {
+  const ss = splinesOfRow(row), n = ss.length, some = sel.size > 0, R = KEY_R() * (onBar ? 0.85 : 1), all = [], at = [], plain = onBar ? C.keyOnBar : sumKeyColor(row);
+  for (const s of ss) { all.push(curveKeysOf(s)); at.push(0); }
+  for (const t of timesOf(row)) {
     const x = xOf(t); if (x < tx - 8 || x > W + 8) continue;
-    const ids = [], kinds = new Set();
-    for (const s of ss) { const k = (M.keys[s] || []).find((kk) => Math.abs(kk.t - t) < 1e-6); if (k) { ids.push(id(s, t)); kinds.add(kindOf(k, curveKeysOf(s))); } }
-    const allSel = ids.length && ids.every((x2) => sel.has(x2)), anySel = ids.some((x2) => sel.has(x2));
-    shape(x, cy, kinds.size === 1 ? [...kinds][0] : 'mixed', KEY_R() * (onBar ? 0.85 : 1), allSel ? C.keySel : anySel ? C.keySelPart : (onBar ? C.keyOnBar : sumKeyColor(row)));
+    let found = 0, on = 0, kind = '';
+    for (let i = 0; i < n; i++) {
+      const ks = M.keys[ss[i]] || NO_KEYS; let j = at[i];
+      while (j < ks.length && ks[j].t <= t - 1e-6) j++;      // the times come in order. A curve's keys do too
+      at[i] = j;
+      const k = j < ks.length && Math.abs(ks[j].t - t) < 1e-6 ? ks[j] : null; if (!k) continue;
+      const kd = kindOf(k, all[i]); kind = !found++ || kind === kd ? kd : 'mixed';
+      if (some && sel.has(id(ss[i], t))) on++;
+    }
+    shape(x, cy, kind || 'mixed', R, found && on === found ? C.keySel : on ? C.keySelPart : plain);
   }
 }
+const NO_KEYS = [];
 
 // ---------------- timeline mode: tool bars ----------------
 // bars take the node's colour: a custom tile colour if set, otherwise the category default
@@ -488,15 +548,15 @@ const barOfNode = (hex) => '#' + [1, 3, 5].map((i) => Math.round(parseInt(hex.sl
 const CAT_COLORS = {};
 for (const k in NODE_COLORS) CAT_COLORS[k] = barOfNode(NODE_COLORS[k]);
 const catColor = (cat) => CAT_COLORS[(cat || '').split('\\')[0]] || '#525252';
-const lum = (hex) => { const v = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255); return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]; };
+const lum = kept1((hex) => { const v = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255); return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]; });
 // key colours (one place, so a skin could change them per row)
 function keyColor(row) { return C.key; }
 function sumKeyColor(row) { const nc = C.sumByNode && nodeColOf(row.tool); return nc ? mixHex(nc, C.keySum, 0.65) : C.keySum; }
-const mixHex = (a, b, t) => '#' + [1, 3, 5].map((i) => { const x = parseInt(a.slice(i, i + 2), 16), y = parseInt(b.slice(i, i + 2), 16); return Math.round(x + (y - x) * t).toString(16).padStart(2, '0'); }).join('');
-const shade = (hex, f) => '#' + [1, 3, 5].map((i) => Math.max(0, Math.min(255, Math.round(parseInt(hex.slice(i, i + 2), 16) * f))).toString(16).padStart(2, '0')).join('');
+const mixed = kept2((ab, t) => { const [a, b] = ab.split('|'); return '#' + [1, 3, 5].map((i) => { const x = parseInt(a.slice(i, i + 2), 16), y = parseInt(b.slice(i, i + 2), 16); return Math.round(x + (y - x) * t).toString(16).padStart(2, '0'); }).join(''); }), mixHex = (a, b, t) => mixed(a + '|' + b, t);
+const shade = kept2((hex, f) => '#' + [1, 3, 5].map((i) => Math.max(0, Math.min(255, Math.round(parseInt(hex.slice(i, i + 2), 16) * f))).toString(16).padStart(2, '0')).join(''));
 function barColors(e) {
   let fill = catColor(e.cat);
-  if (e.tile) fill = '#' + e.tile.map((v) => Math.max(0, Math.min(255, Math.round(v * 255))).toString(16).padStart(2, '0')).join('');
+  if (e.tile) fill = tileCol(e.tile);
   return [fill, shade(fill, 1.25)];
 }
 // trim of a timeline entry in panel terms: s/e frames (untrimmed = +-1e9), plus the visible bar
@@ -550,7 +610,7 @@ function drawBar(row, y) {
   if (!(b1 >= b0)) {
     const g = ghostOf(row.tl); if (!g) return;
     const x0 = Math.round(xOf(g[0])), x1 = Math.round(xOf(g[1] + 1)), top = y + 2, h = V.ROW - 4;
-    ctx.save(); ctx.setLineDash([4, 3]); ctx.strokeStyle = rowSel.has(rowKey(row)) ? C.ghostSel : C.ghost;
+    ctx.save(); ctx.setLineDash([4, 3]); ctx.strokeStyle = rowOn(row) ? C.ghostSel : C.ghost;
     ctx.strokeRect(x0 + 0.5, top + 0.5, Math.max(4, x1 - x0) - 1, h - 1); ctx.restore();
     ctx.font = FONT_S; ctx.fillStyle = C.ghostText; ctx.textBaseline = 'middle';
     ctx.fillText(isOff(trimOf(row.tl)) ? 'cut off by its group (right-click: Reset trim)' : 'trim outside input (right-click: Reset trim)', x0 + 6, top + h / 2);
@@ -559,7 +619,7 @@ function drawBar(row, y) {
   let x0 = Math.round(xOf(b0)), x1 = Math.round(xOf(b1 + 1));
   if (x1 - x0 < 6) { const c = (x0 + x1) / 2; x0 = Math.round(c - 3); x1 = x0 + 6; }
   const [fill, edge] = barColors(row.tl);
-  const on = rowSel.has(rowKey(row));   // the panel selection = the bars that trim/move together
+  const on = rowOn(row);   // the panel selection = the bars that trim/move together
   const top = y + 2, h = V.ROW - 4;
   if (C.barStyle === 'neon') {   // skin option: a glowing outline in the node colour over a dark body
     const node = nodeColOf(row.tool) || C.barDefault, nc = on ? shade(node, 1.25) : node;
@@ -606,7 +666,7 @@ function drawBar(row, y) {
 function clearOfKeys(row, xa, xb) {
   if (row.open) return true;   // an open tool's keys are on the rows below
   const r = KEY_R() + 1;
-  return !keyTimesOfRow(row).some((t) => { const kx = xOf(t); return kx + r > xa && kx - r < xb; });
+  return !timesOf(row).some((t) => { const kx = xOf(t); return kx + r > xa && kx - r < xb; });
 }
 function barHit(row, x) {
   if (!row || !row.tl) return null;
@@ -670,7 +730,9 @@ const isOff = (t) => t.s > t.e;
 async function readKids(names) {
   const groups = names.filter((n) => isGroup(M.tl.find((e) => e.name === n)));
   if (!groups.length) return {};
-  const r = await ask('kids', { groups, comp: M.comp });
+  let r;
+  committing++;      // an undo waits for the edit that comes now
+  try { r = await ask('kids', { groups, comp: M.comp }); } finally { committing--; }
   if (!r.ok || !r.kids) { showWarn('Reading the group failed: ' + (r.err || 'no answer')); return null; }
   return r.kids;
 }
@@ -849,6 +911,46 @@ function moveTrim(x) {
   if (a.part === 'move') sel.clear();
   redraw();
 }
+// the start or the end of the selected bars to the playhead: its frame becomes their first / last one. Longer again too, as far
+// as the input reaches. A bar that would have nothing left stays as it is
+async function trimToPlayhead(part) {
+  if (!isTL()) { flashStatus('Trimming needs Timeline mode', 1500); return; }
+  const names = rows.filter((r) => r.type === 'tool' && rowSel.has(rowKey(r))).map((r) => r.tool.name);
+  if (!names.length) { flashStatus('Select a tool first', 1400); return; }
+  const comp = M.comp, T = Math.round(M.time), start = part === 'start';
+  const kids = await readKids(names); if (!kids || M.comp !== comp || act) return;
+  const members = [];
+  for (const n of dropKids(names, kids)) {
+    const row = rows.find((r) => r.type === 'tool' && r.tl && r.tool.name === n); if (!row) continue;
+    const [b0, b1] = barOf(row.tl), [r0, r1] = regionOf(row.tl);
+    members.push({ row, name: n, orig: Object.assign({}, trimOf(row.tl)), b0, b1, r0, r1 });
+  }
+  linkKids(members, kids);
+  // sources first: what comes after them can reach as far as they do now
+  const order = [], done = new Set();
+  const visit = (e) => { if (!e || done.has(e.name)) return; done.add(e.name); for (const s of e.src || []) visit(M.tl.find((x) => x.name === s)); const m = members.find((x) => x.name === e.name); if (m) order.push(m); };
+  for (const m of members) visit(m.row.tl);
+  const trims = [];
+  let outside = false;
+  for (const m of order) {
+    const e = m.row.tl, [b0, b1] = barOf(e), [r0, r1] = regionOf(e);
+    if (!(b1 >= b0) || (start ? T > b1 : T < b0)) { outside = true; continue; }
+    const free = e.gen || m.free, to = free ? T : start ? Math.max(T, r0) : Math.min(T, r1), was = start ? b0 : b1;
+    if (to === was) continue;
+    const tr = Object.assign({}, m.orig, start ? { s: to } : { e: to });
+    setLocalTrim(e, tr); if (m.free) freeRegion(m, tr);
+    trims.push(trimW(m.name, tr, m.orig));
+    for (const l of m.kids) {
+      const lt = linkedEdge(l, part, tr.s, tr.e);
+      linkedRegion(l, part, to - was, lt);
+      if (sameTrim(lt, l.orig)) continue;
+      l.cur = lt; keepOwn(l, 0); setLocalTrim(l.row.tl, lt); trims.push(trimW(l.name, lt, l.orig));
+    }
+  }
+  redraw();
+  if (trims.length) commit('Trim tool' + (order.length > 1 ? 's' : ''), {}, [], trims, false);
+  else if (outside) flashStatus('The playhead is outside the bar', 1500);
+}
 const trimW = (tool, tr, orig) => ({ tool, s: tr.s, e: tr.e, gen: !!tr.gen, orig: orig ? { s: orig.s, e: orig.e, gen: !!orig.gen } : null });
 // how far a tool may reach inside the groups around it, leaving out the groups in `skip`
 function groupLimits(name, skip) {
@@ -884,18 +986,32 @@ async function resetTrim(names) {
 }
 
 // ---------------- scrollbars (like the Spline view) ----------------
+// What the horizontal bar stands for: the render range and a tenth of it on each side, wherever the keys lie.
+// Outside of it the view gets by wheel, panning and zoom; the thumb then rests at that end.
 function hExtent() {
-  let a = M.range[0] != null ? M.range[0] : 0, b = M.range[1] != null ? M.range[1] : 100;
-  for (const s in M.keys) { const ks = M.keys[s]; if (ks.length) { a = Math.min(a, ks[0].t); b = Math.max(b, ks[ks.length - 1].t); } }
-  const va = tOf(TX()), vb = tOf(W);
-  const pad = (b - a) * 0.05 + 10;
-  return [Math.min(a - pad, va), Math.max(b + pad, vb)];
+  const [a, b] = renderRange(), pad = Math.max(1, b - a) * 0.1;
+  return [a - pad, b + pad];
 }
 function hBar() {
-  const [a, b] = (act && act.type === 'hscroll') ? act.ext : hExtent();
-  const x0 = TX() + 4, x1 = W - (vNeeded() ? SB + 6 : 4), tw = x1 - x0;
-  const va = tOf(TX()), vb = tOf(W);
-  return { x0, tw, a, b, tx: x0 + ((va - a) / (b - a)) * tw, tlen: Math.max(24, ((vb - va) / (b - a)) * tw), y: H - SB - 3 };
+  const drag = act && act.type === 'hscroll' ? act : null, [a, b] = drag ? drag.ext : hExtent();
+  const x0 = TX() + 4, x1 = W - (vNeeded() ? SB + 6 : 4), tw = Math.max(0, x1 - x0), view = TW() / V.ppf;
+  const tlen = Math.min(tw, Math.max(24, view / (b - a) * tw));
+  const free = tw - tlen, go = Math.max(0, b - a - view);   // how far the thumb and the view can go
+  const tx = drag ? drag.tx : x0 + (go > 0 ? Math.min(1, Math.max(0, (V.f0 - a) / go)) * free : 0);
+  return { x0, tw, a, b, tx, tlen, free, go, y: H - SB - 3 };
+}
+// drag the thumb: from a view outside the bar's span the way back in is eased over the first pixels, so nothing jumps
+function hDrag(d, x) {
+  const h = d.h;
+  if (!(h.go > 0 && h.free > 0)) return;
+  const tx = Math.min(h.x0 + h.free, Math.max(h.x0, h.tx + x - d.x0));
+  d.way += Math.abs(tx - d.tx); d.tx = tx;
+  V.f0 = h.a + (tx - h.x0) / h.free * h.go + d.out * Math.max(0, 1 - d.way / 24);
+  redrawView();
+}
+// a click beside the thumb: nearly one view further, up to the end of the span
+function hPage(h, dir) {
+  if (h.go > 0) { V.f0 = Math.min(h.a + h.go, Math.max(h.a, V.f0 + dir * TW() / V.ppf * 0.9)); redrawView(); }
 }
 function vNeeded() { return rows.length * V.ROW > H - V.RH - SB - 6; }
 function vBar() {
@@ -913,7 +1029,9 @@ function pill(x, y, w, h, col) {
 }
 function drawScrollbars() {
   const h = hBar();
+  if (NATIVE) ctx.part(0, 1);
   pill(h.tx, h.y, h.tlen, SB, (act && act.type === 'hscroll') ? C.scrollActive : C.scroll);
+  if (NATIVE) ctx.part(1, 0);
   if (vNeeded()) { const v = vBar(); pill(v.x, v.ty, SB, v.tlen, (act && act.type === 'vscroll') ? C.scrollActive : C.scroll); }
 }
 function scrollHit(x, y) {
@@ -925,13 +1043,20 @@ function scrollHit(x, y) {
 
 function clipText(s, x, y, maxW) {
   if (maxW <= 4) return;
+  ctx.fillText(NATIVE ? ctx.clipped(s, maxW, cutText) : cutText(s, maxW), x, y);
+}
+function cutText(s, maxW) {
   let t = s;
   if (ctx.measureText(t).width > maxW) {
     while (t.length > 1 && ctx.measureText(t + '…').width > maxW) t = t.slice(0, -1);
     t += '…';
   }
-  ctx.fillText(t, x, y);
+  return t;
 }
 
 // the canvas draws with the bundled font once it is loaded (canvas text does not wait for it by itself)
-window.addEventListener('load', () => { Promise.all([document.fonts.load(FONT), document.fonts.load(FONT_B), document.fonts.load(FONT_S)]).then(() => redraw()).catch(() => {}); });   // after every script is in
+const fontsIn = () => { if (NATIVE) ctx.fontsChanged(); redraw(); };
+window.addEventListener('load', () => {      // after every script is in
+  Promise.all([document.fonts.load(FONT), document.fonts.load(FONT_B), document.fonts.load(FONT_S)]).then(fontsIn).catch(() => {});
+  document.fonts.addEventListener('loadingdone', fontsIn);      // its second file comes with the first name that has a letter like ő
+});

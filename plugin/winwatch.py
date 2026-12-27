@@ -1,18 +1,16 @@
-# Keyframes panel - Resolve window tracker (by vizion1y)
+# Keyframes panel - Watches Resolve's window and the panel's process (by vizion1y)
 # A separate small process: the Fusion worker can stall inside Resolve's scripting calls (e.g. while Resolve's
-# window is dragged), and none of its threads run then. This process only asks Windows where Resolve's main window
-# is and prints every change as one JSON line. main.js sends the window handle on stdin; closing stdin ends it.
-# It also reports activity ({"act": true}): a click, key press or wheel in Resolve or the panel, a held mouse button,
+# window is dragged), and none of its threads run then. This process only asks Windows, and prints one JSON line for each
+# thing it sees. main.js sends the handle of Resolve's main window on stdin; closing stdin ends it.
+# It reports activity ({"act": true}): a click, key press or wheel in Resolve or the panel, a held mouse button,
 # another window coming to the front, Resolve minimized or restored. Without any of those nothing in Fusion changes
-# except while it plays, so the panel stops asking Fusion all the time.
-# And it guards the panel's process: the panel's window is a child of Resolve's, so Resolve's interface can wait for it.
-# If it stops answering, its process is ended (Resolve then goes on with its own view) and started again; if it crashed it
-# is only started again. After the third time in a row main.js puts it on top of the view instead of inside.
+# except while it plays, so the panel stops asking Fusion all the time. {"press": true}: a mouse button went down.
+# And it guards the panel's process: if it stops answering it is ended (Fusion's own view shows again then, native/win.c)
+# and started again; if it crashed it is only started again. After the third time in a row main.js lets it float.
 import sys, os, json, time, threading, subprocess, ctypes
 from ctypes import wintypes
 
 u = ctypes.windll.user32
-wm = ctypes.windll.winmm
 try:
     u.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))   # per-monitor v2: real pixels, like the worker
 except Exception:
@@ -24,7 +22,7 @@ except Exception:
 
 hwnd = [0]
 pids = set()   # the panel's processes and Resolve's
-guarded = [None]   # {hwnd, pid, cmd, msg}
+guarded = [None]   # {hwnd, pid, cmd}
 ended = [False]
 quitting = [False]
 
@@ -93,7 +91,6 @@ def reader():
     if p:
         k32.WaitForSingleObject(p, 10000)
         k32.GetExitCodeProcess(p, ctypes.byref(code))
-        uncover()
     if not quitting[0] and 0x80000000 <= code.value < 0xFFFFFFFF:   # Windows' crash codes; PowerShell's Stop-Process leaves 0xFFFFFFFF
         again()
     os._exit(0)
@@ -106,11 +103,6 @@ for f in (k32.WaitForSingleObject, k32.TerminateProcess):
 k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
 proc = [None]      # the panel's process: may be waited for, asked for its exit code and ended
 t_start = time.perf_counter()
-
-
-def uncover():      # Resolve's helper puts away what the panel's window sat on (kfworker.py, INSIDE_JOB: FOLLOW)
-    if guarded[0].get("msg"):
-        u.PostMessageW(wintypes.HWND(hwnd[0]), guarded[0]["msg"], ctypes.c_size_t(1 << 34), ctypes.c_ssize_t(0))
 
 
 def again():
@@ -146,7 +138,6 @@ def guard():
             if proc[0]:
                 k32.TerminateProcess(proc[0], 1)
                 k32.WaitForSingleObject(proc[0], 5000)
-                uncover()
             if not quitting[0]:
                 again()
         os._exit(0)
@@ -165,9 +156,7 @@ def say(o):
         os._exit(0)
 
 
-last = None
-last_down = None
-fine = was_held = False
+was_held = False
 t_act = 0.0
 while True:
     b = [u.GetAsyncKeyState(k) for k in (1, 2, 4)]
@@ -178,21 +167,7 @@ while True:
         say({"press": True})
     was_held = held
     if h:
-        rc = wintypes.RECT()
-        # where Resolve's window is, for the panel that lies on top of it (main-overlay.js)
-        if not guarded[0] and u.GetWindowRect(wintypes.HWND(h), ctypes.byref(rc)):
-            try:
-                sc = (u.GetDpiForWindow(wintypes.HWND(h)) or 96) / 96.0
-            except Exception:
-                sc = 1.0
-            r = (rc.left / sc, rc.top / sc, (rc.right - rc.left) / sc, (rc.bottom - rc.top) / sc)
-            if r != last or down != last_down:   # the button state counts too: holding still mid-drag is not the end
-                last, last_down = r, down
-                say({"x": r[0], "y": r[1], "w": r[2], "h": r[3], "down": down})
         if activity(h, down) and time.perf_counter() - t_act > 0.3:
             t_act = time.perf_counter()
             say({"act": True})
-    if (down and not guarded[0]) != fine:
-        fine = not fine   # 1 ms timer resolution only while the mouse is held
-        (wm.timeBeginPeriod if fine else wm.timeEndPeriod)(1)
-    time.sleep(0.004 if fine else 0.025)
+    time.sleep(0.025)

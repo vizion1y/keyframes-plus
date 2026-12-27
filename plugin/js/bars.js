@@ -1,4 +1,4 @@
-// Keyframes panel (by vizion1y) - Bottom bar fields, key edit box, mode switch, zoom slider, header and options menu
+// Keyframes panel (by vizion1y) - Bottom bar fields, key edit box, mode switch, zoom slider, header and its menu
 // loaded in order by index.html; all files share one scope
 'use strict';
 
@@ -244,8 +244,8 @@ function openKeyEdit(cx, cy) {
     (multi ? `<div class="kenote">${sel.size} keys: frame moves all, value sets all</div>` : '');
   kedit.hidden = false;
   const r = kedit.getBoundingClientRect();
-  kedit.style.left = Math.max(2, Math.min(cx - OX + 8, SW() - r.width - 4)) + 'px';
-  kedit.style.top = Math.max(2, Math.min(cy - OY + 8, SH() - r.height - 4)) + 'px';
+  kedit.style.left = Math.max(2, Math.min(cx + 8, SW() - r.width - 4)) + 'px';
+  kedit.style.top = Math.max(2, Math.min(cy + 8, SH() - r.height - 4)) + 'px';
   const keF = $('keF'), keV = $('keV');
   if (!valueSel()) keV.disabled = true;   // path position keys: the value comes from the path
   // after a drag the boxes show the keys as they are now (Value blank again when the keys differ)
@@ -274,15 +274,24 @@ function setMode() { tlNow = true; buildRows(); syncModeIcon(); redraw(); }
 function toggleMode() { UI.tlMode = !UI.tlMode; save('ui', UI); setMode(); }
 function syncModeIcon() { $('modeBtn').classList.toggle('on', isTL()); }
 $('modeBtn').onclick = () => toggleMode();
-// the switch to Fusion's Spline view and back (viewswitch.js). No icon while undocked, while both views are open, and where
-// this version of Resolve can't do it
+// the switch to Fusion's Spline view and back (viewswitch.js). No icon while both views are open, and where the panel isn't in Fusion or this
+// version of Resolve can't do it
 let canSwitch = false;
-function switchView() {
-  if (!$('viewSwitch').offsetParent) return;
-  // the splines to look at: those of the selected keys and of the selected rows
+// the splines to look at there: those of the selected keys and of the selected rows. Resolve's helper takes the shortcut itself
+// (viewswitch.lua), so they are told whenever they change
+let curvesSent = null;
+function tellCurves() {
   const names = new Set([...selectedBySpline().keys()]);
   for (const r of rows) if (rowSel.has(rowKey(r))) for (const s of splinesOfRow(r)) names.add(s);
-  window.kf.switchView([...new Set([...names].map((s) => (isPathXY(s) ? pathTwin(s) : s)))].filter(Boolean));
+  const list = [...new Set([...names].map((s) => (isPathXY(s) ? pathTwin(s) : s)))].filter(Boolean), k = list.join('\n');
+  if (k !== curvesSent) { curvesSent = k; window.kf.switchCurves(list); }
+}
+let curvesT = null;
+const curvesSoon = () => { if (!curvesT) curvesT = setTimeout(() => { curvesT = null; tellCurves(); }, 25); };
+function switchView(e) {
+  if (!$('viewSwitch').offsetParent) return;
+  tellCurves();
+  window.kf.switchView(!e);      // by a key: each press counts, while a double click is one click
 }
 function syncSwitch(s) {
   canSwitch = !!(s && s.on);
@@ -330,9 +339,8 @@ menu.addEventListener('click', (e) => {
 });
 document.addEventListener('mousedown', (e) => { if (!menu.contains(e.target) && e.target.id !== 'more') closeMenu(); });
 
-const UNDOCK_SVG = $('dockBtn').innerHTML;
-const DOCK_SVG = '<svg width="13" height="13" viewBox="0 0 13 13" fill="none" stroke="#7a7a7a" stroke-width="1"><path d="M4 0.5V4H0.5M4 4L0.5 0.5M9 0.5V4h3.5M9 4l3.5-3.5M9 12.5V9h3.5M9 9l3.5 3.5M4 12.5V9H0.5M4 9l-3.5 3.5"/></svg>';
-function syncDockBtn() { const b = $('dockBtn'); b.innerHTML = UI.dock ? UNDOCK_SVG : DOCK_SVG; b.title = UI.dock ? 'Undock' : 'Dock'; }
+// the same picture docked and undocked, as in Fusion's own views
+function syncDockBtn() { $('dockBtn').title = UI.dock ? 'Undock' : 'Dock'; }
 const showFocus = (on) => {
   document.body.classList.toggle('focused', on);
   if (on && window.kf.focusBar) window.kf.focusBar().then((bar) => document.body.classList.toggle('focusbar', !!bar), () => {});   // Resolve's own focus sign, if it is on
@@ -341,14 +349,16 @@ window.addEventListener('focus', () => showFocus(true));
 window.addEventListener('blur', () => showFocus(false));
 if (document.hasFocus()) showFocus(true);
 let hinting = false;   // docked but not connected: floating with the reason in the middle (see main.js)
-function applyDock(openView) { window.kf.setDock(UI.dock, openView !== false); document.body.classList.toggle('undocked', !UI.dock || hinting); syncDockBtn(); }
-$('dockBtn').onclick = () => { UI.dock = !UI.dock; save('ui', UI); syncMenu(); applyDock(); };
-// X on the floating window: close it; it comes back docked the next time Fusion's Keyframes view is opened
-$('floatX').onclick = () => { if (hinting) { window.kf.hintClose(); return; } UI.dock = true; save('ui', UI); syncMenu(); applyDock(false); };
-window.kf.onHint((on) => { hinting = on; document.body.classList.toggle('hint', on); document.body.classList.toggle('undocked', !UI.dock || on); });
-// the main process docks us again when Fusion's Keyframes view is opened while floating
-window.kf.onDocked(() => { fitted = false; UI.dock = true; save('ui', UI); syncMenu(); document.body.classList.remove('undocked'); syncDockBtn(); });
-// resizing the floating window (a transparent frameless window has no native resize border); the main process
+let cantDock = '';     // or it can't be shown in Fusion: floating with the reason in the status line
+function applyDock() { window.kf.setDock(UI.dock); document.body.classList.toggle('undocked', !UI.dock || hinting); syncDockBtn(); }
+let dockedAt = 0;      // a double click is one click: Fusion needs a moment to open or close its view
+$('dockBtn').onclick = () => { if (performance.now() - dockedAt < 400) return; dockedAt = performance.now(); UI.dock = !UI.dock; save('ui', UI); syncMenu(); applyDock(); };
+// X on the floating window: it opens again, undocked, with Resolve's button for the Keyframes view
+$('floatX').onclick = () => { if (hinting) window.kf.hintClose(); else window.kf.closeFloat(); };
+window.kf.onHint((on, cant) => { hinting = on; cantDock = cant ? 'Can\u2019t be shown inside Fusion: ' + cant : ''; baseStatus('dock', cantDock); document.body.classList.toggle('hint', on); document.body.classList.toggle('undocked', !UI.dock || on); });
+// Fusion didn't undock its view
+window.kf.onDocked(() => { flashStatus('Fusion can\u2019t undock the view here', 3000); UI.dock = true; save('ui', UI); syncMenu(); document.body.classList.remove('undocked'); syncDockBtn(); });
+// resizing the floating window (it has no border of Windows' to pull at); the main process
 // follows the cursor in screen units, so Windows' display scaling does not matter
 for (const g of document.querySelectorAll('#grips i')) {
   g.addEventListener('mousedown', (e) => {
@@ -358,21 +368,24 @@ for (const g of document.querySelectorAll('#grips i')) {
     window.addEventListener('mouseup', up, true);
   });
 }
-// docked the window covers the display and the main process places the panel (body) where Fusion's view is.
-// Popups are positioned in the panel's coordinates: event / getBoundingClientRect positions minus OX, OY.
-let OX = 0, OY = 0;
-const PW = () => document.body.clientWidth, PH = () => document.body.clientHeight;
-// room for popups and menus, in panel coordinates (left, top, right, bottom): docked they may reach past the panel over
-// Resolve (the window, or the one for popups, covers the display), floating they stay in the window
-const SW = () => (POP.win ? POP.win.innerWidth - POP.x : window.innerWidth - OX), SH = () => (POP.win ? POP.win.innerHeight - POP.y : window.innerHeight - OY);
-const SL = () => -(POP.win ? POP.x : OX), ST = () => -(POP.win ? POP.y : OY);
+// drawn by Fusion its window has no title bar of Windows' either: pulled at the title it moves
+if (NATIVE) $('header').addEventListener('mousedown', (e) => {
+  if (e.button || !document.body.classList.contains('undocked') || !['header', 'title', 'status'].includes(e.target.id)) return;
+  window.kf.resize('move');
+  const up = () => { window.removeEventListener('mouseup', up, true); window.kf.resize(null); };
+  window.addEventListener('mouseup', up, true);
+});
+// room for popups and menus, in panel coordinates (left, top, right, bottom): they may reach past the panel, their window
+// covers the display
+const SW = () => (POP.win ? POP.win.innerWidth - POP.x : window.innerWidth), SH = () => (POP.win ? POP.win.innerHeight - POP.y : window.innerHeight);
+const SL = () => -POP.x, ST = () => -POP.y;
 // tell the main process where clicks belong to us besides the panel: open menus / popups, and a drag that
-// started in the panel (with a window for popups: in one of them)
+// started in one of them
 let lastCap = '[[],false]', capAt = 0, touched = 0;   // popups open and close through a click or a key
 for (const ev of ['mousedown', 'mouseup', 'keydown', 'contextmenu']) window.addEventListener(ev, () => { touched = performance.now(); }, true);
 setInterval(() => {
-  if (!POP.win && !document.documentElement.classList.contains('placed')) return;
-  const now = performance.now(), held = POP.win ? POP.down : !!mouseDown;
+  if (!POP.win) return;
+  const now = performance.now(), held = POP.down;
   if (lastCap === '[[],false]' && !mouseDown && now - touched > 1000 && now - capAt < 500) return;
   capAt = now;
   const rs = [];
@@ -384,27 +397,12 @@ setInterval(() => {
   const k = JSON.stringify([rs, held]);
   if (k !== lastCap) { lastCap = k; window.kf.capture(rs, held); }
 }, 20);
-let placedWH = '';
-window.kf.onPlace((r) => {
-  const b = document.body.style;
-  // a pure move (dragging Resolve's window or a left / top splitter edge with the same size) only moves the body
-  const wh = r ? r.w + 'x' + r.h : '';
-  const same = r && wh === placedWH && (window.devicePixelRatio || 1) === dpr;
-  placedWH = wh;
-  if (!r) { document.documentElement.classList.remove('placed'); b.left = b.top = b.width = b.height = ''; OX = OY = 0; }
-  else {
-    document.documentElement.classList.add('placed');
-    b.left = r.x + 'px'; b.top = r.y + 'px'; b.width = r.w + 'px'; b.height = r.h + 'px';
-    OX = r.x; OY = r.y;
-  }
-  if (!same) resize();   // same task: the new place and the redrawn panel show in one frame
-  if (window.kf.inside) window.kf.placed();   // drawn: Resolve waits for this word before it shows its own picture, and both reach the screen together (kfworker.py, flushed)
-});
 let panelShown = true;
 window.kf.onDockState((s) => {
-  baseStatus('dock', s.err ? 'dock: ' + s.err : '');
+  baseStatus('dock', s.err ? 'dock: ' + s.err : cantDock);
   const was = panelShown; panelShown = s.shown !== false;
   if (panelShown !== was) shareSelSoon();
+  if (was && !panelShown && act && act.nudge) finishAct();      // Resolve took the key that would have ended it
   if (panelShown && !was) { tlNow = true; redraw(); wake(); }   // back on screen: catch up right away
   if (s.opened) { fitted = false; redraw(); }   // the Keyframes view was opened again: show the render range
 });

@@ -3,10 +3,12 @@
 'use strict';
 
 // ---------------- mouse ----------------
-// a key is hit only on its drawn icon (its own shape plus 1 px), not anywhere in its row, so a box select can
-// start right next to keys. The hourglass counts as its full width top to bottom, so its thin waist is easy to hit.
-function inKeyShape(kind, dx, dy, r) {
-  const e = 1; dx = Math.abs(dx); dy = Math.abs(dy);
+// a key is hit on its drawn icon (its own shape plus 1 px) and, a little easier, up to NEAR px around it. A press on that
+// rim can still begin a box select: the first pixels of the drag decide (see nearDrag). The hourglass counts as its full
+// width top to bottom, so its thin waist is easy to hit.
+const NEAR = 3;
+function inKeyShape(kind, dx, dy, r, e) {
+  dx = Math.abs(dx); dy = Math.abs(dy);
   if (kind === 'smooth') return Math.hypot(dx, dy) <= r * 0.78 + e;
   if (kind === 'ease') return dx <= r * 0.8 + e && dy <= r + e;
   if (kind === 'stepIn' || kind === 'stepOut') return dx <= r * 0.75 + e && dy <= r * 0.75 + e;
@@ -19,17 +21,18 @@ function hitKey(x, y) {
   const summary = row.type !== 'ctrl', onBar = summary && !!row.tl && C.barStyle !== 'slim';
   const cy = yOfRow(i) + V.ROW / 2 - (summary && row.tl && C.barStyle === 'slim' ? 3 : 0);   // as drawn
   const r = KEY_R() * (onBar ? 0.85 : 1), dy = y - cy;
-  if (Math.abs(dy) > r + 1) return null;
+  if (Math.abs(dy) > r + NEAR) return null;
   const ss = summary ? splinesOfRow(row) : [row.r.s];
-  let best = null, bd = Infinity;
+  let best = null, bd = Infinity, near = false;
   for (const t of keyTimesOfRow(row)) {
-    const dx = xOf(t) - x; if (Math.abs(dx) > r + 1 || Math.abs(dx) >= bd) continue;
+    const dx = xOf(t) - x; if (Math.abs(dx) > r + NEAR || Math.abs(dx) >= bd) continue;
     const kinds = new Set();
     for (const s2 of ss) { const ks = M.keys[s2] || [], k = ks.find((kk) => Math.abs(kk.t - t) < 1e-6); if (k) kinds.add(kindOf(k, ks)); }
-    if (!inKeyShape(kinds.size === 1 ? [...kinds][0] : 'mixed', dx, dy, r)) continue;
-    bd = Math.abs(dx); best = t;
+    const kind = kinds.size === 1 ? [...kinds][0] : 'mixed';
+    if (!inKeyShape(kind, dx, dy, r, NEAR)) continue;
+    bd = Math.abs(dx); best = t; near = !inKeyShape(kind, dx, dy, r, 1);
   }
-  return best == null ? null : { row, t: best, ids: idsAt(row, best) };
+  return best == null ? null : { row, t: best, ids: idsAt(row, best), near };
 }
 
 function snapDt(grabT, dt) {
@@ -44,7 +47,7 @@ function snapDt(grabT, dt) {
 
 let scrubPending = null, scrubBusy = false;
 async function scrubTo(t) {
-  scrubPending = t; M.time = t; redraw();
+  scrubPending = t; M.time = t; redrawView();
   if (scrubBusy) return;
   scrubBusy = true;
   while (scrubPending !== null) { const v = scrubPending; scrubPending = null; await ask('settime', { t: v }); }
@@ -60,11 +63,12 @@ cv.addEventListener('mousedown', (e) => {
   const sh = scrollHit(x, y);
   if (sh) {
     if (sh.type === 'h') {
-      const ext = [sh.h.a, sh.h.b];
-      if (!sh.onThumb) { const span = W - TX(); V.f0 += (x < sh.h.tx ? -1 : 1) * span / V.ppf * 0.9; redraw(); return; }
-      act = { type: 'hscroll', x0: x, f0: V.f0, ext, tw: sh.h.tw };
+      const h = sh.h;
+      if (!sh.onThumb) { hPage(h, x < h.tx ? -1 : 1); return; }
+      // out: how far the view lies outside of what the thumb shows
+      act = { type: 'hscroll', x0: x, h, ext: [h.a, h.b], tx: h.tx, way: 0, out: h.go > 0 ? V.f0 - h.a - (h.tx - h.x0) / Math.max(1, h.free) * h.go : 0 };
     } else {
-      if (!sh.onThumb) { V.y0 += (y < sh.v.ty ? -1 : 1) * sh.v.view * 0.9; buildRows(); redraw(); return; }
+      if (!sh.onThumb) { V.y0 += (y < sh.v.ty ? -1 : 1) * sh.v.view * 0.9; keepY(); redrawView(); return; }
       act = { type: 'vscroll', y0m: y, yv0: V.y0, v: sh.v };
     }
     return;
@@ -73,7 +77,7 @@ cv.addEventListener('mousedown', (e) => {
   if (x < V.LW) {
     const i = rowAtY(y);
     // empty space below the rows: clear the row selection (Ctrl / Shift keep it)
-    if (i < 0) { if (y > V.RH && !e.ctrlKey && !e.shiftKey && rowSel.size) { rowSel.clear(); rowAnchor = null; rowCur = null; redraw(); } return; }
+    if (i < 0) { if (y > V.RH && !e.ctrlKey && !e.shiftKey && rowSel.size) noRows(); return; }
     const row = rows[i];
     if (row.type === 'ctrl') focusS = targetOf(row);
     if (x > V.LW - NAV_W - 2 && navClick(row, x)) { redraw(); return; }
@@ -90,9 +94,9 @@ cv.addEventListener('mousedown', (e) => {
     rowCur = i; focusS = TO_ROWS;
     if (e.ctrlKey && e.shiftKey && rowAnchor != null) {
       // Ctrl+Shift+click: add the range from the anchor to this row, keep the rest of the selection
-      const [a2, b2] = [Math.min(rowAnchor, i), Math.max(rowAnchor, i)]; for (let j = a2; j <= b2; j++) if (rows[j]) rowSel.add(rowKey(rows[j]));
+      pickRange(rowAnchor, i);
     } else if (e.ctrlKey) { if (rowSel.has(k)) rowSel.delete(k); else rowSel.add(k); rowAnchor = i; }
-    else if (e.shiftKey && rowAnchor != null) { rowSel = new Set(); const [a, b] = [Math.min(rowAnchor, i), Math.max(rowAnchor, i)]; for (let j = a; j <= b; j++) if (rows[j]) rowSel.add(rowKey(rows[j])); }
+    else if (e.shiftKey && rowAnchor != null) { rowSel = new Set(); pickRange(rowAnchor, i); }
     else { rowSel = new Set([k]); rowAnchor = i; }
     // drag over more rows to extend the selection
     act = { type: 'rowdrag', a: i, last: i, base: e.ctrlKey ? new Set(rowSel) : new Set(), clicked: row, moved: false, clickSel: new Set(rowSel) };
@@ -134,35 +138,58 @@ cv.addEventListener('mousedown', (e) => {
     focusS = targetOf(hit.row);
     const add = e.shiftKey || e.ctrlKey;
     const allSel = hit.ids.every((x2) => sel.has(x2));
-    if (e.ctrlKey && allSel) { hit.ids.forEach((x2) => sel.delete(x2)); redraw(); return; }
+    // pressed on the rim: the box select it may turn into starts like one from an empty spot. Not on a bar, where none can start
+    const near = hit.near && !(isTL() && barHit(hit.row, x)) ? { type: 'box', x0: x, y0: y, x1: x, y1: y, moved: false, base: new Set(add ? sel : []), baseRows: new Set(add || !isTL() ? rowSel : []) } : null;
+    if (e.ctrlKey && allSel) { if (near) act = { type: 'near', x0: x, y0: y, near }; hit.ids.forEach((x2) => sel.delete(x2)); redraw(); return; }
     if (!allSel) { if (!add) sel.clear(); hit.ids.forEach((x2) => sel.add(x2)); }
     const bys0 = selectedBySpline();
     redraw();
     whenFlags([...bys0.keys()], () => {
       const bys = selectedBySpline();
-      act = { type: 'drag', x0: x, grabT: hit.t, dt: 0, moved: false, splines: [...bys.keys()], selOrig: bys, orig: snapshot([...bys.keys()]) };
+      act = { type: 'drag', near, x0: x, grabT: hit.t, dt: 0, moved: false, splines: [...bys.keys()], selOrig: bys, orig: snapshot([...bys.keys()]) };
       redraw();
     });
     return;
   }
   if (!e.shiftKey && !e.ctrlKey) sel.clear();
   if (!e.shiftKey && !e.ctrlKey && isTL()) rowSel.clear();
-  act = { type: 'box', x0: x, y0: y, x1: x, y1: y, moved: false, base: new Set(sel), baseRows: new Set(rowSel) };
+  act = { type: 'box', x0: x, y0: y, x1: x, y1: y, moved: false, base: new Set(sel), baseRows: new Set(rowSel), plain: !e.shiftKey && !e.ctrlKey && !UI.stretch };
   redraw();
 });
+function noRows() { rowSel.clear(); rowAnchor = null; rowCur = null; redraw(); }
 
-// mouse gone from the panel (floating: mouseleave; docked: main says so, the overlay window gets no mouseleave)
-function mouseOut() { if (hoverRow !== -1) { hoverRow = -1; redraw(); } }
-document.documentElement.addEventListener('mouseleave', mouseOut);
-if (window.kf && window.kf.onMouseOut) window.kf.onMouseOut(mouseOut);
+// Drawn by Fusion, a move of the mouse counts as soon as it is there. Chromium keeps 'mousemove' back until its own next
+// picture (3 to 4 ms, more when the page is busy), but not 'pointerrawupdate'. The newest one is used when the next list can
+// go, so a fast mouse makes no more work than there are pictures. 'mousemove' comes as ever, before every press and release,
+// and does what hasn't been done by then: all else in the page only knows that one
+let rawMove = null, moveDone = null, held = 0;      // held: the buttons as of the last press or release
+const moveWaits = () => !!rawMove, hovering = () => !act || act.nudge;
+function takeMove() { const e = rawMove; if (!e) return; rawMove = null; mouseMoved(e); moveDone = { x: e.clientX, y: e.clientY, buttons: e.buttons, act }; }
+if (NATIVE) {
+  window.addEventListener('mouseup', () => takeMove(), true);      // in case none came
+  for (const t of ['mousedown', 'mouseup', 'mousemove', 'wheel']) window.addEventListener(t, (e) => { held = e.buttons; rawMove = null; if (t !== 'mousemove') moveDone = null; }, true);
+  window.addEventListener('pointerrawupdate', (e) => {
+    rawMove = null; if (e.buttons !== held || (hovering() && (held || e.target !== cv))) return;
+    rawMove = e;
+    if (nativeFree(performance.now())) { takeMove(); if (drawQueued) draw(); } else nativeSoon();
+  });
+}
+// mouse gone from the panel
+document.documentElement.addEventListener('mouseleave', () => { rawMove = null; if (hoverRow !== -1) { hoverRow = -1; redrawView(); } });
 window.addEventListener('mousemove', (e) => {
-  const r = cv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
-  if (!act || act.nudge) {
+  if (moveDone && moveDone.x === e.clientX && moveDone.y === e.clientY && moveDone.buttons === e.buttons && moveDone.act === act) return;
+  moveDone = null; mouseMoved(e);
+});
+const cvAt = () => (NATIVE ? { left: 0, top: N_.top } : cv.getBoundingClientRect());      // the latter works out the page's layout
+function mouseMoved(e) {
+  const r = cvAt(), x = e.clientX - r.left, y = e.clientY - r.top;
+  if (hovering()) {
     let cur = Math.abs(x - V.LW) <= 4 ? 'col-resize' : (x > TX() && Math.abs(x - xOf(M.time)) <= 4 ? 'ew-resize' : '');
+    if (UI.stretch && x > TX() && stretchHit(x, y)) cur = 'ew-resize';
     if (!cur && isTL() && x > TX()) { const ri = rowAtY(y); const p = barHit(ri >= 0 ? rows[ri] : null, x); if (p === 'start' || p === 'end') cur = 'ew-resize'; }
     cv.style.cursor = cur;
     const hr = x < V.LW ? rowAtY(y) : -1;
-    if (hr !== hoverRow) { hoverRow = hr; redraw(); }
+    if (hr !== hoverRow) { hoverRow = hr; redrawView(); }
     return;
   }
   if (act.type === 'rowdrag') {
@@ -171,18 +198,19 @@ window.addEventListener('mousemove', (e) => {
     if (i !== act.last) {
       act.last = i; act.moved = true;
       rowSel = new Set(act.base);
-      for (let j = Math.min(act.a, i); j <= Math.max(act.a, i); j++) if (rows[j]) rowSel.add(rowKey(rows[j]));
+      pickRange(act.a, i);
       // auto-scroll at the edges
-      if (y < V.RH + 6) { V.y0 -= V.ROW; buildRows(); } else if (y > H - 6) { V.y0 += V.ROW; buildRows(); }
+      if (y < V.RH + 6) { V.y0 -= V.ROW; keepY(); } else if (y > H - 6) { V.y0 += V.ROW; keepY(); }
       redraw();
     }
     return;
   }
-  if (act.type === 'divider') { V.LW = Math.max(120, Math.min(W - 120, Math.round(x))); try { localStorage.setItem('kf.lw', String(V.LW)); } catch (e) {} redraw(); return; }
-  if (act.type === 'hscroll') { const [a, b] = act.ext; V.f0 = act.f0 + ((x - act.x0) / act.tw) * (b - a); redraw(); return; }
-  if (act.type === 'vscroll') { V.y0 = act.yv0 + ((y - act.y0m) / act.v.th) * act.v.total; buildRows(); redraw(); return; }
-  if (act.type === 'pan') { V.f0 = act.f0 - (x - act.x0) / V.ppf; V.y0 = act.yv0 - (y - act.y0); buildRows(); redraw(); return; }
+  if (act.type === 'divider') { V.LW = Math.max(120, Math.min(W - 120, Math.round(x))); try { localStorage.setItem('kf.lw', String(V.LW)); } catch (e) {} redrawView(); return; }
+  if (act.type === 'hscroll') { hDrag(act, x); return; }
+  if (act.type === 'vscroll') { V.y0 = act.yv0 + ((y - act.y0m) / act.v.th) * act.v.total; keepY(); redrawView(); return; }
+  if (act.type === 'pan') { V.f0 = act.f0 - (x - act.x0) / V.ppf; V.y0 = act.yv0 - (y - act.y0); keepY(); redrawView(); return; }
   if (act.type === 'scrub') { scrubTo(Math.round(tOf(Math.max(TX(), x)))); return; }
+  if (act.near && nearDrag(x, y)) return;
   if (act.type === 'box') {
     act.x1 = x; act.y1 = y; act.moved = act.moved || Math.abs(x - act.x0) + Math.abs(y - act.y0) > 3;
     if (act.moved) {
@@ -198,7 +226,15 @@ window.addEventListener('mousemove', (e) => {
     redraw(); return;
   }
   if (SNAP_DRAGS[act.type]) { act.x = x; SNAP_DRAGS[act.type](x); }
-});
+}
+// a drag that began on the rim of a key: keys only move sideways, so clearly sideways moves the key, else it is a box select.
+// true: not decided yet
+function nearDrag(x, y) {
+  const dx = Math.abs(x - act.near.x0), dy = Math.abs(y - act.near.y0);
+  if (dx + dy < 4) return true;
+  if (act.type === 'near' || dx < 2 * dy) act = act.near; else act.near = null;
+  return false;
+}
 function moveDrag(x) {
   let dt = Math.round((x - act.x0) / V.ppf);
   if (!act.moved && Math.abs(x - act.x0) < 3) return;
@@ -239,15 +275,25 @@ function cancelAct() {
 // focus taken away mid-drag (e.g. hover focus handing it back to Resolve): the drag is not finished, so cancel it
 window.addEventListener('blur', () => { if (act && act.nudge) finishAct(); else if (act) cancelAct(); });
 // a drag whose mouseup got lost (released outside the panel) ends as if released
-window.addEventListener('mousemove', (e) => { if (act && e.buttons === 0 && act.type !== 'kedit' && !act.nudge) finishAct(); }, true);
+window.addEventListener('mousemove', (e) => { if (act && e.buttons === 0 && act.type !== 'kedit' && !act.nudge) letGo(); }, true);
 // a click ends a run of nudges
 window.addEventListener('mousedown', () => { if (act && act.nudge) finishAct(); }, true);
-window.addEventListener('mouseup', () => finishAct());
+window.addEventListener('mouseup', () => letGo());
+// the edit first, then what is selected now goes to Fusion. After the 'click' that follows, a menu entry may change it too
+async function letGo() {
+  const a = act;
+  await finishAct();
+  const again = !!a && (['rowdrag', 'drag', 'trim'].includes(a.type) || a.type === 'box' && a.moved);
+  const row = a && a.type === 'rowdrag' && a.clickSel.has(rowKey(a.clicked)) ? a.clicked : null;      // not one that Ctrl+click just took off
+  setTimeout(() => pickTools(row, again), 0);
+}
 async function finishAct() {
   const a = act; act = null;
   if (!a) return;
-  // row selection stays in the panel: Fusion's selection and Flow view only change via right-click > Select tool in Fusion
   if (a.type === 'rowdrag') { redraw(); return; }
+  // a plain click on an empty spot between the keys lets go of the rows as well. A box select doesn't, nor a click beside the
+  // lines of Time stretch
+  if (a.type === 'box' && !a.moved && a.plain) { noRows(); return; }
   if (a.type === 'box' && a.moved && isTL() && rowSel.size) focusS = TO_ROWS;   // the box selected bars
   if (a.nudge && !a.dt) { act = a; cancelAct(); return; }   // back where it started
   if (a.type === 'num') { await numEnd(a); redraw(); return; }   // a dragged number box: one undo step
@@ -276,9 +322,9 @@ cv.addEventListener('wheel', (e) => {
     // Alt+wheel = left / right like Fusion's own views (Shift+wheel kept as well)
     V.f0 += (e.deltaY || e.deltaX) / V.ppf;
   } else {
-    V.y0 += e.deltaY; buildRows();
+    V.y0 += e.deltaY; keepY();
   }
-  redraw();
+  redrawView();
 }, { passive: false });
 
 // ---------------- keyboard ----------------
@@ -286,6 +332,7 @@ function comboOf(e) {
   const k = e.key;
   if (['Control', 'Shift', 'Alt', 'Meta'].includes(k)) return null;
   let name = k === ' ' ? 'Space' : k.length === 1 ? k.toUpperCase() : k;
+  if (e.shiftKey && (k === '{' || k === '}')) name = k === '{' ? '[' : ']';   // Shift+[ like Resolve writes it
   // non-Latin keyboard layouts: use the physical letter / digit so the default shortcuts still work
   if (k.length === 1 && /[^\x00-\x7f]/.test(k) && /^(Key[A-Z]|Digit[0-9])$/.test(e.code || '')) name = e.code.slice(e.code.startsWith('Key') ? 3 : 5);
   // AltGr (Ctrl+Alt on Windows) only types the character, e.g. [ and ] on German keyboards
@@ -304,7 +351,7 @@ function resolveKey(e) {
   }
   return null;
 }
-// ---- every key the panel has no use for goes to Resolve (viewswitch.lua) ----
+// ---- every key the panel has no use for goes to Resolve while it is drawn there (nativepage.js, keyTable) ----
 // Fusion's own Keyframes view behind the panel gets it first, so what does something there stays here: it could change keys
 // nobody sees. That is what is bound to that view (read by hotkeys.js) and what its program code has built in (read from
 // Fusion 21.1.1, in no list of Resolve's): flat, smooth, linear, step, reverse, moving keys, rename and the like. The built-in
@@ -316,19 +363,19 @@ let HK = { ok: false, view: new Set() };
 const readHotkeys = () => { if (window.kf && window.kf.hotkeys) window.kf.hotkeys().then((h) => { HK = { ok: !!h.ok, view: new Set(h.view) }; }).catch(() => {}); };
 readHotkeys(); window.addEventListener('focus', readHotkeys);
 const US_KEYS = { Backquote: '`', Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Backslash: '\\', Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/', Space: 'Space' };
-function passable(e) {      // { vk, mods } or null; mods: 1 Shift, 2 Ctrl, 4 Alt
+function passable(e) {
   const vk = e.keyCode, k = e.key;
-  if (e.metaKey || e.repeat || (e.getModifierState && e.getModifierState('AltGraph'))) return null;
-  if (!(vk === 0x09 || vk === 0x1B || vk === 0x20 || vk === 0x23 || vk === 0x24 || (vk >= 0x25 && vk <= 0x28) || (vk >= 0x30 && vk <= 0x39) || (vk >= 0x41 && vk <= 0x5A) || (vk >= 0x60 && vk <= 0x7B) || (vk >= 0xBA && vk <= 0xC0) || (vk >= 0xDB && vk <= 0xDE) || vk === 0xE2)) return null;
+  if (e.metaKey || e.repeat || (e.getModifierState && e.getModifierState('AltGraph'))) return false;
+  if (!(vk === 0x09 || vk === 0x1B || vk === 0x20 || vk === 0x23 || vk === 0x24 || (vk >= 0x25 && vk <= 0x28) || (vk >= 0x30 && vk <= 0x39) || (vk >= 0x41 && vk <= 0x5A) || (vk >= 0x60 && vk <= 0x7B) || (vk >= 0xBA && vk <= 0xC0) || (vk >= 0xDB && vk <= 0xDE) || vk === 0xE2)) return false;
   const mods = (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0);
   // a key goes by what it types and by what it types without Shift, on this keyboard and on an American one
   const names = new Set([k === ' ' ? 'Space' : k.length === 1 ? k.toUpperCase() : k]);
   if (vk >= 0x30 && vk <= 0x5A) names.add(String.fromCharCode(vk));
   if (US_KEYS[e.code]) names.add(US_KEYS[e.code]);
   const all = [...names], sym = (n) => n.length === 1 && !/[A-Z0-9]/.test(n);
-  if (all.some((n) => NEVER.test(mods + '|' + n))) return null;
-  if (!HK.ok) return all.some((n) => SAFE.test(mods + '|' + n)) ? { vk, mods } : null;
-  return all.some((n) => VIEW_FIXED.has(n) || HK.view.has(mods + '|' + n) || (sym(n) && HK.view.has((mods ^ 1) + '|' + n))) ? null : { vk, mods };
+  if (all.some((n) => NEVER.test(mods + '|' + n))) return false;
+  if (!HK.ok) return all.some((n) => SAFE.test(mods + '|' + n));
+  return !all.some((n) => VIEW_FIXED.has(n) || HK.view.has(mods + '|' + n) || (sym(n) && HK.view.has((mods ^ 1) + '|' + n)));
 }
 // Escape: one thing per press, the topmost first
 function deselect() {
@@ -344,10 +391,17 @@ const ACTIONS = {
   smooth: () => setInterp('smooth'), flat: () => setInterp('flat'), linear: () => setInterp('linear'), hold: () => cycleHold(),
   del: () => deleteSelected(), fit: () => fit(), undo: () => undo(), redo: () => redo(),
   all: () => { sel.clear(); for (const row of rows) if (row.type === 'ctrl' || !row.open) for (const s2 of splinesOfRow(row)) if (s2) for (const kk of M.keys[s2] || []) sel.add(id(s2, kk.t)); redraw(); },
+  keysAfter: () => {
+    sel.clear();
+    for (const row of rows) if (row.type === 'ctrl' || !row.open) for (const s2 of splinesOfRow(row)) if (s2) for (const kk of M.keys[s2] || []) if (kk.t > M.time + 1e-6) sel.add(id(s2, kk.t));
+    if (!sel.size) flashStatus('No keys after the playhead', 1500);
+    redraw();
+  },
+  trimStart: () => trimToPlayhead('start'), trimEnd: () => trimToPlayhead('end'),
   deselect: () => deselect(),
   copy: () => copyKeys(), paste: () => pasteKeys(), ease: () => toggleEase(), reverse: () => reverseKeys(),
   stretch: () => toggleStretch(), mode: () => toggleMode(), viewSwitch: () => switchView(),
-  snap: () => { UI.snap = !UI.snap; save('ui', UI); syncMenu(); },
+  snap: () => { UI.snap = !UI.snap; save('ui', UI); syncMenu(); flashStatus(UI.snap ? 'Snapping on' : 'Snapping off', 900); },
   play: () => ask('play', {}), playRev: () => ask('play', { reverse: true }),
   prevFrame: () => scrubTo(Math.round(M.time) - 1), nextFrame: () => scrubTo(Math.round(M.time) + 1),
   search: () => openSearch(),
@@ -362,7 +416,8 @@ const ACTIONS = {
     else reveal = [];   // follows the Fusion selection live (see inReveal)
     rowSel.clear(); buildRows(); redraw();
   },
-  expand: () => toggleExpand(),
+  expand: () => toggleExpand(), toFusion: () => syncFusionSelection(),
+  rowKeys: () => { sel.clear(); for (const row of rows) if (rowSel.has(rowKey(row))) for (const s2 of splinesOfRow(row)) for (const kk of M.keys[s2] || []) sel.add(id(s2, kk.t)); redraw(); },
   rowUp: () => moveRowSel(-1, false), rowDown: () => moveRowSel(1, false),
   rowUpExt: () => moveRowSel(-1, true), rowDownExt: () => moveRowSel(1, true),
   rowTop: () => moveRowSel(-Infinity, false), rowBottom: () => moveRowSel(Infinity, false),
@@ -392,7 +447,7 @@ window.addEventListener('keydown', (e) => {
   const rk = resolveKey(e);
   if (rk) {
     e.preventDefault();
-    if (!e.repeat) window.kf.passKey(rk.vk, (rk.shift ? 1 : 0) | (rk.ctrl ? 2 : 0)).then((ok) => { if (!ok) ask('passkey', { vk: rk.vk, ctrl: !!rk.ctrl, shift: !!rk.shift }); });
+    if (!e.repeat) ask('passkey', { vk: rk.vk, ctrl: !!rk.ctrl, shift: !!rk.shift });
     return;
   }
   const c = comboOf(e); if (!c) return;
@@ -404,11 +459,14 @@ window.addEventListener('keydown', (e) => {
   for (const a in BIND) if (ACTIONS[a] && BIND[a].includes(c)) {
     e.preventDefault();
     if (a === 'stop') { if (e.repeat) return; stopHeld = e.code; }
+    if (a === 'viewSwitch' && e.repeat) return;      // held in the Spline view, its repeats come here
     ACTIONS[a](); return;
   }
-  const pk = passable(e);
-  if (pk) { e.preventDefault(); window.kf.passKey(pk.vk, pk.mods); }
+  if (passable(e)) e.preventDefault();      // of no use here
 });
+// shortcuts change what is selected as well. A held key once, when it is let go
+window.addEventListener('keydown', (e) => { if (!e.repeat) setTimeout(() => pickTools(), 0); });
+window.addEventListener('keyup', () => setTimeout(() => pickTools(), 0));
 let stopHeld = null;   // e.code of the held stop key
 window.addEventListener('keyup', (e) => { if (stopHeld && e.code === stopHeld) stopHeld = null; });
 window.addEventListener('blur', () => { stopHeld = null; });

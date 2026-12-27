@@ -12,11 +12,11 @@ import sys, os, re, json, shutil, zipfile, fnmatch, py_compile, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 ALLOW = [
-    "manifest.xml", "package.json", "main.js", "main-overlay.js", "inside.js", "preload.js", "ncfix.js", "index.html",
-    "kfworker.py", "winwatch.py", "autostart.scriptlib", "viewswitch.js", "viewswitch.lua", "hotkeys.js",
+    "package.json", "main.js", "nativeview.js", "kfview.dll", "preload.js", "ncfix.js", "index.html",
+    "kfworker.py", "winwatch.py", "autostart.scriptlib", "viewswitch.js", "viewswitch.lua", "hotkeys.js", "fusionicons.js",
     "icons/spline.svg", "icons/spline-over.svg", "icons/keyframes.svg", "icons/keyframes-over.svg",
     "js/core.js", "js/draw.js", "js/fusion.js", "js/keys.js", "js/input.js", "js/bars.js", "js/tools.js",
-    "js/controls.js", "js/extras.js", "js/menus.js", "js/popup.js", "js/skins.js",
+    "js/controls.js", "js/extras.js", "js/menus.js", "js/popup.js", "js/skins.js", "js/native.js", "js/nativepage.js",
     "fonts/OpenSans-latin.woff2", "fonts/OpenSans-latin-ext.woff2", "fonts/OFL-OpenSans.txt",
     "node_modules/koffi/index.cjs", "node_modules/koffi/package.json", "node_modules/koffi/LICENSE.txt",
     "node_modules/koffi/src/koffi/index.cjs", "node_modules/koffi/src/koffi/src/static.cjs",
@@ -27,7 +27,11 @@ ALLOW = [
 # files that may sit in a live plugin folder but are never shipped
 IGNORE = ["__pycache__/*", "*/__pycache__/*", "*.pyc", "*.log", "*.tmp", "_*/*", "*.png",
           # left by an installed copy (the build writes its own LICENSE/README/notices)
-          "unins*.exe", "unins*.dat", "LICENSE.txt", "README.txt", "THIRD-PARTY-NOTICES.txt", "keyframes.ico"]
+          "unins*.exe", "unins*.dat", "LICENSE.txt", "README.txt", "THIRD-PARTY-NOTICES.txt", "keyframes.ico",
+          "manifest.xml"]   # up to 1.0.5: it made Resolve list the panel under Workflow Integrations
+# the script for Workspace > Scripts, and where the zip puts it and the plugin (seen from ...\Blackmagic Design\DaVinci Resolve)
+MENU = "Keyframes+.lua"
+ZIP_MENU, ZIP_PLUGIN = "Fusion/Scripts/Utility", "Support/Workflow Integration Plugins"
 # text that must not appear in shipped JS
 BANNED_JS = [r"--remote-debugging", r"\bdebugger\s*;", r"\bconsole\.log\s*\("]
 
@@ -88,12 +92,7 @@ def main():
             except py_compile.PyCompileError as e:
                 fail(f"{rel} does not compile: {e.msg}")
 
-    # 4. one version (and name) everywhere
-    mp = os.path.join(stage, "manifest.xml")
-    m = open(mp, encoding="utf-8").read()
-    m = re.sub(r"<Version>[^<]*</Version>", f"<Version>{cfg['version']}</Version>", m)
-    m = re.sub(r"<Name>[^<]*</Name>", f"<Name>{cfg['ui_name']}</Name>", m)   # the name shown inside Resolve
-    open(mp, "w", encoding="utf-8", newline="\n").write(m)
+    # 4. the version
     pp = os.path.join(stage, "package.json")
     pkg = json.load(open(pp, encoding="utf-8"))
     pkg["version"] = cfg["version"]
@@ -121,14 +120,15 @@ def main():
     open(os.path.join(stage, "THIRD-PARTY-NOTICES.txt"), "w", encoding="utf-8", newline="\r\n").write(notices)
     open(os.path.join(stage, "README.txt"), "w", encoding="utf-8", newline="\r\n").write(fill(tmpl("README.txt")))
 
-    # 6. zip (one top folder, the plugin id, so it unzips straight into Workflow Integration Plugins)
+    # 6. zip: unzips straight into ProgramData\Blackmagic Design\DaVinci Resolve
     safe = cfg.get("file_name") or re.sub(r"[^A-Za-z0-9._-]+", "-", cfg["name"]).strip("-")
     zpath = os.path.join(out, f"{safe}-{cfg['version']}.zip")
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for root, _dirs, files in os.walk(stage):
             for f in sorted(files):
                 full = os.path.join(root, f)
-                z.write(full, os.path.relpath(full, os.path.dirname(stage)))
+                z.write(full, ZIP_PLUGIN + "/" + os.path.relpath(full, os.path.dirname(stage)).replace(os.sep, "/"))
+        z.write(os.path.join(HERE, "menu", MENU), ZIP_MENU + "/" + MENU)
 
     # 7. defines for the Inno Setup script
     with open(os.path.join(out, "defines.iss"), "w", encoding="utf-8") as f:

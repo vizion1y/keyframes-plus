@@ -1,0 +1,20 @@
+LIBRARY kernel32.dll
+EXPORTS
+GetModuleHandleA
+GetProcAddress
+GetModuleHandleExA
+GetModuleFileNameA
+GetCurrentProcessId
+QueryPerformanceCounter
+QueryPerformanceFrequency
+GetProcessHeap
+HeapAlloc
+HeapFree
+CreateFileMappingA
+MapViewOfFile
+OpenProcess
+WaitForSingleObject
+CloseHandle
+CreateFileA
+WriteFile
+GetEnvironmentVariableA

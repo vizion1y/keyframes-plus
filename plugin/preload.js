@@ -1,13 +1,31 @@
 const { contextBridge, ipcRenderer } = require('electron/renderer');
+// Drawing lists go by a port of their own, from the page's code straight to main.js: what goes through this file is copied
+// twice more on its way
+if (process.argv.includes('--kf-native')) {
+    const { port1, port2 } = new MessageChannel();
+    ipcRenderer.postMessage('kf:listPort', null, [port2]);
+    window.addEventListener('DOMContentLoaded', () => window.postMessage('kf:listPort', '*', [port1]));
+}
 contextBridge.exposeInMainWorld('kf', {
-    // inside Fusion's Keyframes view (main.js), not a window on top of it (main-overlay.js)
-    inside: process.argv.includes('--kf-inside'),
+    // Fusion draws the panel (js/native.js), this page's window is on no screen
+    native: process.argv.includes('--kf-native'),
+    pieces: (l, w, h) => ipcRenderer.send('kf:pieces', l, w, h),
+    keyTable: (t) => ipcRenderer.send('kf:keyTable', t),
+    typing: (on) => ipcRenderer.send('kf:typing', on),
+    onSize: (fn) => ipcRenderer.on('kf:size', (_e, w, h, hz) => fn(w, h, hz)),
+    onAgain: (fn) => ipcRenderer.on('kf:again', () => fn()),
+    onTipAt: (fn) => ipcRenderer.on('kf:tipAt', (_e, x, y) => fn(x, y)),
+    tip: (text, r) => ipcRenderer.send('kf:tip', text, r),
+    onKeyNames: (fn) => ipcRenderer.on('kf:keyNames', (_e, n) => fn(n)),
+    onKey: (fn) => ipcRenderer.on('kf:key', (_e, down, vk, mods, repeat) => fn(down, vk, mods, repeat)),
+    onKept: (fn) => ipcRenderer.on('kf:kept', (_e, k) => fn(k)),
     grab: () => ipcRenderer.invoke('kf:grab'),
     onFocused: (fn) => ipcRenderer.on('kf:focused', (_e, on) => fn(on)),
     onPop: (fn) => ipcRenderer.on('kf:pop', (_e, r) => fn(r)),
     popFocus: (on) => ipcRenderer.invoke('kf:popFocus', on),
     ask: (cmd, extra) => ipcRenderer.invoke('kf:ask', cmd, extra),
-    setDock: (on, openView) => ipcRenderer.invoke('kf:setDock', on, openView),
+    setDock: (on) => ipcRenderer.invoke('kf:setDock', on),
+    closeFloat: () => ipcRenderer.invoke('kf:closeFloat'),
     focus: (on) => ipcRenderer.invoke('kf:focus', on),
     busy: (b) => ipcRenderer.invoke('kf:busy', b),
     hoverFocus: (on) => ipcRenderer.invoke('kf:hoverFocus', on),
@@ -18,26 +36,24 @@ contextBridge.exposeInMainWorld('kf', {
     autoSet: (on) => ipcRenderer.invoke('kf:autoSet', on),
     onDockState: (fn) => ipcRenderer.on('kf:dockState', (_e, s) => fn(s)),
     accent: (c) => ipcRenderer.send('kf:accent', c),
-    placed: () => ipcRenderer.send('kf:placed'),
-    onPlace: (fn) => ipcRenderer.on('kf:place', (_e, r) => fn(r)),
     onWake: (fn) => ipcRenderer.on('kf:wake', () => fn()),
-    onHint: (fn) => ipcRenderer.on('kf:hint', (_e, on) => fn(on)),
+    onHint: (fn) => ipcRenderer.on('kf:hint', (_e, on, cant) => fn(on, cant)),
     hintClose: () => ipcRenderer.invoke('kf:hintClose'),
-    onMouseOut: (fn) => ipcRenderer.on('kf:mouseOut', () => fn()),
     capture: (rects, drag) => ipcRenderer.invoke('kf:capture', rects, drag),
     version: () => ipcRenderer.invoke('kf:version'),
     checkUpdate: () => ipcRenderer.invoke('kf:checkUpdate'),
     openRelease: (url) => ipcRenderer.invoke('kf:openRelease', url),
+    fusionIcons: (names) => ipcRenderer.invoke('kf:fusionIcons', names),
     greyUi: () => ipcRenderer.invoke('kf:greyUi'),
     focusBar: () => ipcRenderer.invoke('kf:focusBar'),
     onGreyUi: (fn) => ipcRenderer.on('kf:greyUi', (_e, v) => fn(v)),
     keysRead: () => ipcRenderer.sendSync('kf:keysRead'),
     keysWrite: (text) => ipcRenderer.invoke('kf:keysWrite', text),
     shareSelection: (o) => ipcRenderer.invoke('kf:shareSelection', o),
-    switchView: (curves) => ipcRenderer.invoke('kf:switchView', curves),
+    switchView: (byKey) => ipcRenderer.invoke('kf:switchView', byKey),
+    switchCurves: (list) => ipcRenderer.send('kf:switchCurves', list),
     switchState: () => ipcRenderer.invoke('kf:switchState'),
     onSwitchState: (fn) => ipcRenderer.on('kf:switchState', (_e, s) => fn(s)),
-    passKey: (vk, mods) => ipcRenderer.invoke('kf:passKey', vk, mods),
     hotkeys: () => ipcRenderer.invoke('kf:hotkeys'),
     switchKeys: (list) => ipcRenderer.invoke('kf:switchKeys', list),
     onKeysChanged: (fn) => ipcRenderer.on('kf:keysChanged', (_e, t) => fn(t)),
